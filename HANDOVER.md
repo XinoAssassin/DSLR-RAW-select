@@ -404,7 +404,7 @@ flaws inside a burst, then flag near-duplicate groups for manual choice. High pr
 required. The learned taste ranker is shelved (see §8.5).
 
 Next, in order:
-1. **Use `tools/cull.py` on real shoots** and have the user review its reject sheets; tune with
+1. **Use `tools/cull.py` on real shoots** (after `tools/category.py`, §8.9) and have the user review its reject sheets; tune with
    `cull.py tune --portrait` as more decisions come in. Its known weak spot is motion blur that
    changes a frame's appearance (missed, not wrongly rejected).
 2. **Selection happens in `tools/viewer.py`** (model stars + the user's own marks, stored only in the index; nothing written to files or Lightroom). If results ever need to reach Lightroom: XMP only beside ARW targets with no existing sidecar
@@ -540,3 +540,21 @@ viewer as an explanatory breakdown only. A personal score (`tools/personal.py`) 
 user's viewer marks (ordinary frames, unlike the loop's hardest pairs) and is published only if
 it beats the current score on the random test set. Ranking single shots against each other is not
 needed (user).
+
+### 8.9 Three categories, different culling (2026-10-14)
+
+User: portraits are culled fully; for documentary/street and landscape only the bad (out-of-focus)
+frames need marking. `tools/category.py` labels each frame by CLIP ViT-B/16 zero-shot (best of
+4–6 prompts per category; still life counts as documentary), then takes the scene majority.
+On 60 hand-labelled 2025 frames (P 30 / L 19 / D 11 — **provisional, n=60**): CLIP 56/60 per
+frame, 57/60 after the scene vote; a person-box heuristic (dominant person = portrait) 51/60 —
+crowds behind a subject and stage talks broke it. 2025 result: portrait 1,784, documentary 666
+(mostly 2025-07-12's stage sessions — checked, not a smoothing artefact), landscape 1,201.
+
+`cull.py` now keeps, for documentary and landscape frames, only focus rejects and focus checks
+(`only_focus`). 2025: reject 31 (portrait 14 / documentary 10 / landscape 7), check 4, 258 groups
+(portrait only); suggested deletes 168 (5%, was 340); 0 of the user's 28 exported frames
+suggested (was 1). Group-photo focus flags were checked at 1:1 — the flagged frames really are
+softer than their best sibling. Wrong categories are fixed per scene with `K` in the viewer
+(`category.manual=1`, survives re-smoothing).
+
