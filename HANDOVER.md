@@ -412,8 +412,9 @@ Next, in order:
 
 **Housekeeping:** experiment scripts (`experiments/`) and their JSON (`results/`) are kept on disk
 but not versioned. The paired dataset lives in `%TEMP%\imgtests_n300` (34 GB, regenerable with
-`experiments/build.py`). Working caches: `%TEMP%\rawscreen_al` (2025, 7 shoots, user decisions),
-`D:\rawscreen_nas` (NAS training set).
+`experiments/build.py`). Working caches live on `D:`, never in `%TEMP%`: `D:\rawscreen_al`
+(2025, 7 shoots, **the user's decisions**, weak_labels*.json) and `D:\rawscreen_nas` (NAS
+training set). The old `%TEMP%\rawscreen_al.migrated` copy is a backup only.
 
 ---
 
