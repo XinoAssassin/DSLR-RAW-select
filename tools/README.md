@@ -145,7 +145,10 @@ $PY tools/viewer.py --cache C [--host 0.0.0.0] [--port 8770]  # review in the br
 one of the previous few (DINOv2 cos ≥ 0.85). Inside a scene, frames at cos ≥ 0.97 form a
 near-duplicate group. Frames with no comparable sibling are "single shots".
 
-**Model stars** (a hint — they track the user only moderately):
+**Model stars + score** (a hint — they track the user only moderately). The viewer shows e.g.
+`★★★★☆ 78`: the **score N/100** is the frame's own quality (shoot percentile of topiq_nr +
+musiq ×100); the **stars** are the recommendation, so a near-duplicate can score 80 and still
+get 1★ 🗑 when its group has a clearly better frame.
 
 | Stars | Meaning |
 |---|---|
