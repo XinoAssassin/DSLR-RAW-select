@@ -1,0 +1,70 @@
+# Project instructions — DSLR-RAW-select
+
+Screen DSLR (Sony A7R3) RAW libraries with CV / IQA / embedding / VLM models.
+
+## Start here
+
+**Read [`HANDOVER.md`](HANDOVER.md) before doing anything.** It holds every measurement taken so
+far, the experiment log, the environment gotchas, and the concrete next steps. `README.md` is the
+short index.
+
+## Current phase
+
+Exploratory / measurement phase is complete. **No production code exists yet** — `tools/` is empty.
+The next milestone is the pipeline described in `HANDOVER.md` §6.
+
+Do not re-derive conclusions that are already measured. In particular, re-read these before
+proposing an architecture, because they overturn the intuitive design:
+
+- The embedded RAW preview is near-lossless for **ranking**, but **blind to slight misfocus**
+  (σ ≤ 1 px full-res is undetectable) and it **shifts absolute quality thresholds**
+  (BRISQUE 48.1 on preview vs 20.8 on full decode).
+- Therefore: cheap preview pass for everything, real `rawpy` decode only for the shortlist.
+- The user's Lightroom catalog has **no usable labels** (50,139 of 50,173 images unrated).
+  "Train on the user's ratings" is not viable as written — supervision must be bootstrapped.
+
+## Conventions
+
+- **Python scripts must use UTF-8 encoding.** Pass `encoding="utf-8"` explicitly to every
+  `open()` / `json.load()` / `json.dump()` / `Path.read_text()`. Save new `.py` files as UTF-8.
+- **Call `sys.stdout.reconfigure(encoding="utf-8")` at the top of any script that prints**, and/or
+  run with `PYTHONUTF8=1`. This is a Windows box whose default console encoding is GBK/cp936;
+  Chinese output is otherwise mojibake and measurements get misread.
+- Write throwaway scripts and caches under `%TEMP%`, not in the repo. Keep the repo to source
+  and small JSON results.
+- Do not commit the rendered PNG datasets — they are regenerable in ~3 minutes via
+  `experiments/build.py`.
+- Keep conclusions honest about sample size. Most numbers in `HANDOVER.md` rest on **24 images**;
+  label anything derived from a small n as provisional.
+
+## Environment (this machine — verified working)
+
+See [`ENVIRONMENT.md`](ENVIRONMENT.md) for the pinned versions and the exact install command.
+The two failure modes that cost the most time:
+
+- **RTX 5080 is `sm_120` (Blackwell).** A plain `pip install torch` yields a **CPU-only** build here.
+  PyTorch must come from the cu128 index — use the command in `ENVIRONMENT.md`.
+- **`opencv-python-headless` 5.x removed `cv2.CascadeClassifier`.** Pin `<5`, or use `FaceDetectorYN`
+  (YuNet) instead.
+- **`MUSIQ` and other transformer IQA models blow up VRAM on full 8K images** (tried to allocate
+  39 GB). Always cap the long side (≤1024 px for IQA) before inference.
+- Cap GPU memory with `torch.cuda.set_per_process_memory_fraction(0.80, 0)` so a mistake degrades
+  into an exception instead of spilling into system RAM.
+
+## Data locations
+
+| What | Where |
+|---|---|
+| Test corpus | `D:\Pictures\DSLRs\2025` (498 GB, 5,530 `.ARW`, 1,386 `.DNG`) |
+| Lightroom catalog | `C:\Users\phnjs\Pictures\Lightroom\Lightroom Catalog-v13-3.lrcat` (726 MB) |
+| NAS shares | `L:` `M:` `P:` `S:` → `\\192.168.2.33` |
+| ffmpeg | `T:\ffmpeg\ffmpeg.exe` |
+
+Read the Lightroom catalog **read-only** — it may be open in Lightroom:
+
+```python
+sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+```
+
+Never key photos by filename alone: ARW and its LR-converted DNG can share a basename
+(491 such pairs exist in `2025-05-17`). Key by basename, and prefer the DNG when both exist.
