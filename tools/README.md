@@ -167,6 +167,20 @@ from the half decode, `C` compare with the group's best, `G` next scene with a g
 suggested deletes. Exports: your picks, or the delete list (your rejects + suggestions you did not
 override) as plain file paths. Your marks live only in the index (table `marks`).
 
+**Breakdown panel.** Under each frame's rating: technical (topiq_nr + musiq), aesthetic
+(NIMA + LAION), sharpness and face sharpness (shoot percentiles), exposure (penalised for blown
+highlights and for being off the shoot's brightness), and for faces >= 250 px eyes open and gaze
+to camera. **Explanation only** — measured against the user's random test pairs, none of them
+beats the main score (aesthetic and portrait measures were at chance), so they do not change
+the stars.
+
+**Personal score** (`tools/personal.py`, or the viewer's *train personal score* button). Learns
+from your own viewer marks: pairs inside a scene you rated differently (pick vs reject, or
+different stars). Marks copied from the model with `A` are excluded. It is **shown only once you
+have >= 100 such pairs AND it beats the model score on the random test set** (`label --test`);
+otherwise the viewer says why it is off. When on, the badge shows `personal N/100` (rank inside
+the scene).
+
 **Colour management.** The embedded previews carry no ICC profile; the RAW header says what
 they are: the A7R3 ARWs here are **Adobe RGB** (EXIF ColorSpace uncalibrated + Interop R03),
 Lightroom DNG previews are sRGB. `rawscreener.py colorspace` records it (`photos.prev_cs`) and
