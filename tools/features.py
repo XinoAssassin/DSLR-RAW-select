@@ -79,6 +79,12 @@ COLUMNS = [
     ("lapvar_half_tile_med", "REAL"),   # log1p, median tile (tile_max - tile_med = isolation)
     ("tile_max_cx", "REAL"), ("tile_max_cy", "REAL"),   # sharpest tile centre, 0..1
     ("lapvar_face", "REAL"),            # log1p, largest face crop; NULL if no face
+    # log1p var(Laplacian) on a small patch around each YuNet eye landmark (radius 0.12 x face
+    # width), sharper / softer eye. The whole-face crop is fooled by sharp props and hair near the
+    # face (2025-05-17 _NJS2637-2642: face crop ranked a soft frame 3rd of 6; eye patches separate
+    # the 4 soft frames, 8.7-10.3, from the 2 sharp ones, 30.6-34.2). NULL if no face.
+    ("lapvar_eye_max", "REAL"), ("lapvar_eye_min", "REAL"),
+    ("eyes_v", "REAL"),                 # set when the eye-patch features were computed
     ("face_count", "REAL"),
     ("face_max_px", "REAL"),            # largest face width, FULL-frame px; 0 if none
     ("face_area_frac", "REAL"),         # largest face area / frame area; 0 if none
@@ -214,9 +220,19 @@ def _half_worker(args):
             if x1 - x0 >= 8 and y1 - y0 >= 8:
                 crop = g[y0:y1, x0:x1]
                 out["lapvar_face"] = math.log1p(float(cv2.Laplacian(crop, cv2.CV_32F).var()))
+            r = max(12, int(fw * 0.12))
+            eyes = []
+            for ex, ey in ((f[4], f[5]), (f[6], f[7])):
+                cx, cy = int(float(ex) / ds), int(float(ey) / ds)
+                patch = g[max(0, cy - r): cy + r, max(0, cx - r): cx + r]
+                if patch.shape[0] >= 8 and patch.shape[1] >= 8:
+                    eyes.append(math.log1p(float(cv2.Laplacian(patch, cv2.CV_32F).var())))
+            if eyes:
+                out["lapvar_eye_max"], out["lapvar_eye_min"] = max(eyes), min(eyes)
         else:
             out["face_max_px"] = 0.0
             out["face_area_frac"] = 0.0
+        out["eyes_v"] = 1.0
         out["t_half_f"] = time.time() - t0
         return pid, out, None
     except Exception as e:
@@ -302,7 +318,8 @@ def main(argv=None):
         half_work = list(con.execute(
             f"""SELECT p.id, p.src_path FROM photos p
                  LEFT JOIN features f ON f.id=p.id
-                WHERE {where} AND f.half_ok IS NULL ORDER BY p.id{lim}""", params))
+                WHERE {where} AND (f.half_ok IS NULL OR (f.half_ok = 1 AND f.eyes_v IS NULL))
+                ORDER BY p.id{lim}""", params))
     print(f"features: iqa {len(iqa_work)} to do, half {len(half_work)} to do "
           f"({a.workers} decode workers)")
     if not iqa_work and not half_work:
