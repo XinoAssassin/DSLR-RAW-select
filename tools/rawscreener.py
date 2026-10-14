@@ -414,7 +414,7 @@ def _tiff_tags(buf):
     return out
 
 
-def preview_colorspace(path, head_bytes=DNG_HEAD_BYTES):
+def preview_colorspace(path, head_bytes=262_144):   # tag tables sit early: 0 diffs vs 2.5 MB on 120 files
     """'sRGB' | 'AdobeRGB' | 'ProPhoto' | 'unknown' -- header-only."""
     try:
         with open(path, "rb") as fh:
