@@ -6,13 +6,12 @@ RAW file is never read twice.
 
 ## Interpreter
 
-Use the **system Python 3.12** (`C:\Users\phnjs\AppData\Local\Programs\Python\Python312`),
-which has torch cu128 (RTX 5080 / sm_120), rawpy, pyiqa and `opencv-python-headless<5`.
-Do **not** use the repo-root venv (`E:\Develop\DSLR-RAW-select\Scripts\python.exe`) — it has
-no torch and no rawpy. See `ENVIRONMENT.md` for the install command.
+Use the **repo-root venv** (`E:\Develop\DSLR-RAW-select\Scripts\python.exe`). It has torch
+cu128 (RTX 5080 / sm_120), rawpy, pyiqa, timm and lightgbm — everything under `tools/` runs in
+it. See `ENVIRONMENT.md` for the verified versions.
 
 ```bash
-PY=/c/Users/phnjs/AppData/Local/Programs/Python/Python312/python.exe
+PY=./Scripts/python.exe          # from the repo root
 PYTHONUTF8=1 $PY tools/rawscreener.py report
 ```
 
