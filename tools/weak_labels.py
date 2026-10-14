@@ -252,8 +252,12 @@ def heic_gray(path, scale=8):
 
 
 def dhash_dist(export_img, preview_img):
-    """Min dHash distance over the 4 rotations of the export (previews carry no orientation)."""
-    import imagehash
+    """Min dHash distance over the 4 rotations of the export (previews carry no orientation).
+    Audit only -- matches are decided by capture time -- so it is skipped without imagehash."""
+    try:
+        import imagehash
+    except ImportError:
+        return None
     hp = imagehash.dhash(preview_img)
     return min(hp - imagehash.dhash(export_img.rotate(a, expand=True)) for a in (0, 90, 180, 270))
 
