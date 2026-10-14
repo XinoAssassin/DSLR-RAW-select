@@ -57,9 +57,17 @@ PHOTO_COLS = ["iqa_prev", "aes_prev", "lapvar_prev", "clip_hi_prev", "clip_lo_pr
 # Never features: timings and image geometry are not quality, and the finalist-only S6 columns
 # (photos.iqa_half / lapvar_half) exist only where the old score was already high -- their mere
 # presence leaks the old ranking. features.py recomputes half-size sharpness for every frame.
-# Stage markers (eyes_v, content_v) are constant 1.0 -- not features.
+# Stage markers (eyes_v, content_v, ...) are constants -- not features.
 EXCLUDE = {"iqa_half", "lapvar_half", "aes_half", "mean_half_photos", "t_iqa_f", "t_half_f",
-           "half_ok", "half_w", "half_h", "eyes_v", "content_v"}
+           "half_ok", "half_w", "half_h", "eyes_v", "content_v", "people_v", "pdet_v", "person_v"}
+# Feature freeze (2026-10-14): ~60 columns vs ~106 decided pairs. Both companion/bystander
+# heuristics failed visual review (face-based: wrong main subject; person-based: companions
+# right in ~4 of 12 hard cases), so their columns are stored but kept out of the model until
+# `curve` on many more decisions can show they move held-out accuracy.
+SHELVED = {"companions", "bystanders", "bystander_salience", "bystander_lookcam", "main_yaw5",
+           "p_count", "p_main_h", "p_main_sharp", "p_main_facing", "p_companions",
+           "p_bystanders", "p_byst_salience", "p_byst_lookcam", "p_byst_central"}
+EXCLUDE |= SHELVED
 # Columns that are monotone "higher is better" quality judgements; the prior averages these.
 # Only those present are used. Heavy-tailed sharpness values are log-transformed first.
 PRIOR_COMPONENTS = ["iqa_prev", "aes_prev", "topiq_nr", "musiq", "clipiqa",
