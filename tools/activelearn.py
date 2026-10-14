@@ -408,8 +408,11 @@ def ranks(data: Data, s):
 # labels: user decisions + weak supervision
 # ---------------------------------------------------------------------------
 
+TEST_REASON = "test"   # decisions on the fixed random test set: never trained on, never re-asked
+
+
 def user_pairs(con, data: Data, upto=None):
-    q = "SELECT a, b, choice FROM decisions WHERE choice IN ('a','b') ORDER BY id"
+    q = f"SELECT a, b, choice FROM decisions WHERE choice IN ('a','b') AND COALESCE(reason,'') != '{TEST_REASON}' ORDER BY id"
     out = []
     for a, b, c in con.execute(q):
         if a in data.row and b in data.row:
@@ -417,12 +420,45 @@ def user_pairs(con, data: Data, upto=None):
     return out[:upto] if upto is not None else out
 
 
+def test_pairs(con, data: Data):
+    """Decided pairs of the fixed random test set (see `label --test`)."""
+    out = []
+    for a, b, c in con.execute("SELECT a, b, choice FROM decisions WHERE choice IN ('a','b') AND reason=? ORDER BY id",
+                               (TEST_REASON,)):
+        if a in data.row and b in data.row:
+            out.append((data.row[a], data.row[b], 1 if c == "a" else 0, 1.0))
+    return out
+
+
+def select_test_batch(data: Data, seen: set, n=60, seed=12345):
+    """Uniformly random within-burst pairs, NOT chosen by any model: bursts drawn uniformly, then
+    a random pair inside, near-duplicates (cosine >= SIM_SKIP) excluded, each image once.
+    Accuracy on these is an unbiased progress measure -- the actively selected pairs get harder
+    as the model improves, so accuracy on them understates progress."""
+    rng = np.random.default_rng(seed)
+    bursts = list(data.groups.values())
+    picked, used, tries = [], set(), 0
+    while len(picked) < n and tries < 50 * n:
+        tries += 1
+        idx = bursts[rng.integers(len(bursts))]
+        a, b = (int(x) for x in rng.choice(idx, 2, replace=False))
+        key = (min(data.ids[a], data.ids[b]), max(data.ids[a], data.ids[b]))
+        if key in seen or a in used or b in used:
+            continue
+        if data.emb.shape[1] and float(data.emb[a] @ data.emb[b]) >= SIM_SKIP:
+            continue
+        picked.append((a, b, 0.0, TEST_REASON, 0.5))
+        used.update((a, b))
+        seen.add(key)
+    return picked
+
+
 def tie_pairs(con, data: Data):
     """'Too similar' answers (stored as choice='tie'): the user judged the two frames
     interchangeable. Trained as a soft tie -- the pair in both directions at half weight,
     i.e. a target of P(a beats b) = 0.5 -- so the model learns those differences don't matter."""
     out = []
-    for a, b in con.execute("SELECT a, b FROM decisions WHERE choice='tie' ORDER BY id"):
+    for a, b in con.execute(f"SELECT a, b FROM decisions WHERE choice='tie' AND COALESCE(reason,'') != '{TEST_REASON}' ORDER BY id"):
         if a in data.row and b in data.row:
             ra, rb = data.row[a], data.row[b]
             out += [(ra, rb, 1, 0.5), (ra, rb, 0, 0.5)]
@@ -600,7 +636,7 @@ def weak_report(data: Data, path, scores):
     return out
 
 
-def learning_curve(data: Data, upairs, wpairs, steps=None, test_frac=0.25, kind="auto"):
+def learning_curve(data: Data, upairs, wpairs, steps=None, test_frac=0.25, kind="auto", fixed=None):
     """Fit on the first n user decisions (+ weak), test on the LAST test_frac of decisions."""
     n_all = len(upairs)
     n_test = max(10, int(n_all * test_frac))
@@ -614,6 +650,7 @@ def learning_curve(data: Data, upairs, wpairs, steps=None, test_frac=0.25, kind=
         m = PairModel(data, kind).fit(train_pool[:n] + wpairs)
         s = m.scores()
         rows.append({"n_user": n, "acc_heldout": pair_accuracy(m, test),
+                     "acc_test": pair_accuracy(m, fixed) if fixed else float("nan"),
                      "pick_vs_final": pick_agreement(data, s, full),
                      "pick_vs_prev": pick_agreement(data, s, prev) if prev is not None else float("nan"),
                      "model": m.kind})
@@ -924,6 +961,12 @@ def cmd_fit(con, data, args, quiet=False):
     prior, _ = data.prior_scores()
     if not quiet:
         print(f"fit: model={m.kind} user_pairs={len(up)} weak_positives={npos} weak_pairs={len(wp)}")
+        fx = test_pairs(con, data)
+        if fx:
+            k = int(round(pair_accuracy(m, fx) * len(fx)))
+            pk = sum(int((prior[a] > prior[b]) == y) for a, b, y, _ in fx)
+            print(f"fit: fixed random test set (n={len(fx)}): learned {k}/{len(fx)} = {k/len(fx):.0%}, "
+                  f"unlabelled prior {pk}/{len(fx)} = {pk/len(fx):.0%}")
         print(f"fit: burst picks that differ from the unlabelled prior: "
               f"{1 - pick_agreement(data, s, prior):.0%} of {len(data.groups)} bursts")
         wh_p = weak_hits(data, prior, args.weak); wh_l = weak_hits(data, s, args.weak)
@@ -941,11 +984,15 @@ def cmd_curve(con, data, args):
     if len(up) < 30:
         print(f"curve: only {len(up)} user decisions; need >= 30 for a held-out curve")
         return
-    rows, n_test = learning_curve(data, up, wp, kind=args.model)
+    fixed = test_pairs(con, data)
+    rows, n_test = learning_curve(data, up, wp, kind=args.model, fixed=fixed)
     print(f"curve: held-out = the last {n_test} decided pairs (time order); extra training pairs (weak + too-similar): {len(wp)}")
-    print(f"  {'n_user':>7}{'acc_heldout':>13}{'pick_vs_prev':>14}{'pick_vs_final':>15}  model")
+    print(f"curve: fixed random test set: {len(fixed)} decided pairs"
+          + ("" if fixed else " -- none yet; label one with `label --test 60` (unbiased progress measure)"))
+    print(f"  {'n_user':>7}{'acc_heldout':>13}{'acc_test':>10}{'pick_vs_prev':>14}{'pick_vs_final':>15}  model")
     for r in rows:
-        print(f"  {r['n_user']:>7}{r['acc_heldout']:>13.3f}{r['pick_vs_prev']:>14.3f}{r['pick_vs_final']:>15.3f}  {r['model']}")
+        print(f"  {r['n_user']:>7}{r['acc_heldout']:>13.3f}{r['acc_test']:>10.3f}{r['pick_vs_prev']:>14.3f}"
+              f"{r['pick_vs_final']:>15.3f}  {r['model']}")
     n = plateau(rows)
     print(f"curve: plateau at ~{n} decisions" if n is not None else
           "curve: no plateau yet -- keep labelling")
@@ -956,6 +1003,12 @@ def cmd_curve(con, data, args):
 
 def cmd_label(con, db, data, args):
     batch_no = (con.execute("SELECT MAX(batch) FROM decisions").fetchone()[0] or 0) + 1
+    if args.test:
+        batch = select_test_batch(data, seen_pairs(con, data), n=args.test)
+        print(f"label: fixed random TEST batch of {len(batch)} pairs (never trained on)")
+        serve(LabelSession(db, data, batch, batch_no), args.port, args.host)
+        cmd_fit(con, data, args)
+        return
     for rnd in range(args.rounds):
         batch, model = cmd_select(con, data, args)
         if not batch:
@@ -1084,6 +1137,8 @@ def main(argv=None):
             p.add_argument("--host", default="127.0.0.1",
                            help="bind address; 0.0.0.0 serves the page to the LAN (no authentication)")
             p.add_argument("--rounds", type=int, default=1, help="batches in a row (refit between)")
+            p.add_argument("--test", type=int, default=0,
+                           help="serve N uniformly random pairs as the fixed test set instead")
     sub.add_parser("fit", help="fit on decisions + weak labels, write learned scores")
     sub.add_parser("curve", help="learning curve over the user's decisions")
     p = sub.add_parser("simulate", help="synthetic-user run to size the label budget")
