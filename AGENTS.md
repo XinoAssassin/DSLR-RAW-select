@@ -21,12 +21,15 @@ Data rules: labels come from the Lightroom catalog and `D:\GoogleDrive\Lightroom
 Do not re-derive conclusions that are already measured. In particular, re-read these before
 proposing an architecture, because they overturn the intuitive design:
 
-- The embedded RAW preview is near-lossless for **ranking**, but **blind to slight misfocus**
-  (σ ≤ 1 px full-res is undetectable) and it **shifts absolute quality thresholds**
-  (BRISQUE 48.1 on preview vs 20.8 on full decode).
+- The embedded RAW preview is good for **ranking and grouping** (IQA ρ vs full 0.75–0.92; burst
+  grouping AUC 0.978) but **blind to slight misfocus** (no response below ~2 full-res px of blur)
+  and it **shifts absolute scores** — mostly on Lightroom-DNG previews (BRISQUE 1.84× DNG, 1.05× ARW).
 - Therefore: cheap preview pass for everything, real `rawpy` decode only for the shortlist.
-- The user's Lightroom catalog has **no usable labels** (50,139 of 50,173 images unrated).
-  "Train on the user's ratings" is not viable as written — supervision must be bootstrapped.
+- The user's Lightroom catalog has **no ratings** (50,139 of 50,173 unrated). Supervision comes
+  from the user's pairwise decisions (`tools/activelearn.py`) plus individual edits/exports.
+- **Features are frozen** until the label count supports more: ~60 columns vs ~106 decided pairs.
+  Add a feature only if `activelearn.py curve` shows held-out accuracy move.
+- The numbers above are n=426 (31 shoots); HANDOVER §8 has the details.
 
 ## Conventions
 
@@ -81,4 +84,6 @@ sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
 ```
 
 Never key photos by filename alone: ARW and its LR-converted DNG can share a basename
-(491 such pairs exist in `2025-05-17`). Key by basename, and prefer the DNG when both exist.
+(653 such pairs in 2025, 491 in `2025-05-17`), and the camera counter repeats across years. Key by
+(folder, basename). When both exist, the DNG is the photo's identity in the catalog, but pixels
+come from the ARW (larger preview) — and an XMP sidecar must never be written beside a DNG.
