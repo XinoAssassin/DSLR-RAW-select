@@ -2,18 +2,20 @@
 # -*- coding: utf-8 -*-
 """Burst viewer with model-assisted ratings -- a browser app over the rawscreener index.
 
-Shows each shoot burst by burst with the cull verdict and the model's coarse star rating
-(tools/cull.py: 1 = rejected flaw, 2 = near-duplicate group member, 3 = unique keep,
-4 = suggested frame of its group). You mark your own picks / rejects / stars; they are stored
-ONLY in the index (table `marks`). Nothing is written to image files, sidecars or Lightroom.
+Shows each shoot scene by scene (frames chained by time and look, tools/cull.py) with the
+model's rating: single shots are rated 2-5 stars on their own quality; inside near-duplicate
+groups the clearly worse frames are marked deletable (1 star, trash badge). You mark your own
+picks / rejects / stars; they are stored ONLY in the index (table `marks`). Nothing is written
+to image files, sidecars or Lightroom.
 
     python tools/viewer.py --cache D:\\rawscreen_al [--port 8770] [--host 0.0.0.0]
 
-Keys:  <- -> frame   up/down burst   P pick   X reject   U clear   0-5 your stars
-       Z zoom 1:1 at centre (or click the image)   C compare with the group's suggestion
-       G next choose-group   F toggle "hide model rejects"
-Export (button): plain list of file paths of your picks -- use it however you like
-(e.g. build a Lightroom collection yourself); the viewer never touches Lightroom.
+Keys:  <- -> frame   up/down scene   P pick   X reject   U clear   0-5 your stars
+       A accept the model's delete suggestions for this scene (your own marks win)
+       Z zoom 1:1 at centre (or click the image)   C compare with the group's best
+       G next scene with a group   F toggle "hide deletable"
+Export (buttons): plain lists of file paths -- your picks, or the delete list (your rejects plus
+model suggestions you did not override). The viewer never touches Lightroom or the files.
 """
 from __future__ import annotations
 
@@ -69,8 +71,8 @@ class Store:
     # ---- data -------------------------------------------------------------------------
     def shoots(self):
         c = self.con()
-        rows = c.execute("""SELECT p.shoot, COUNT(*) n, SUM(k.verdict='reject') rej, SUM(k.verdict='choose') ch,
-                                   COUNT(DISTINCT p.burst) bursts, SUM(m.pick=1) picks
+        rows = c.execute("""SELECT p.shoot, COUNT(*) n, SUM(k.deletable=1) dele, SUM(k.verdict='choose') ch,
+                                   COUNT(DISTINCT k.scene) scenes, SUM(m.pick=1) picks
                               FROM photos p JOIN cull k ON k.id=p.id LEFT JOIN marks m ON m.id=p.id
                              GROUP BY p.shoot ORDER BY p.shoot""").fetchall()
         c.close()
@@ -78,9 +80,10 @@ class Store:
 
     def bursts(self, shoot):
         c = self.con()
-        rows = c.execute("""SELECT p.id, p.base, p.burst, p.capture_time, p.target_path, p.src_path,
+        rows = c.execute("""SELECT p.id, p.base, k.scene AS burst, p.capture_time, p.target_path, p.src_path,
                                    k.verdict, k.reasons, k.grp, k.focus, k.stars, k.suggest,
-                                   COALESCE(m.pick,0) pick, m.stars mystars
+                                   k.quality, COALESCE(k.deletable,0) deletable,
+                                   COALESCE(m.pick,0) pick, m.stars mystars, m.id IS NOT NULL marked
                               FROM photos p JOIN cull k ON k.id=p.id LEFT JOIN marks m ON m.id=p.id
                              WHERE p.shoot=? ORDER BY p.capture_time, p.base""", (shoot,)).fetchall()
         c.close()
@@ -104,13 +107,28 @@ class Store:
         c.close()
         return {"id": pid, "pick": p1, "mystars": s1}
 
+    def accept_deletes(self, scene):
+        """Copy the model's delete suggestions of one scene into the user's marks, without
+        touching frames the user has already marked."""
+        c = self.con()
+        ids = [r[0] for r in c.execute("""SELECT k.id FROM cull k LEFT JOIN marks m ON m.id=k.id
+                                          WHERE k.scene=? AND k.deletable=1 AND m.id IS NULL""", (scene,))]
+        now = time.time()
+        c.executemany("INSERT INTO marks(id,pick,stars,ts) VALUES(?,-1,NULL,?)", [(i, now) for i in ids])
+        c.commit()
+        c.close()
+        return ids
+
     def export(self, shoot, kind="picks"):
         """File paths (the catalog identity: the DNG when an ARW/DNG twin exists) for
         kind = picks | rejects | stars4 (your rating >= 4)."""
-        cond = {"picks": "m.pick = 1", "rejects": "m.pick = -1", "stars4": "m.stars >= 4"}.get(kind, "m.pick = 1")
+        cond = {"picks": "m.pick = 1", "rejects": "m.pick = -1", "stars4": "m.stars >= 4",
+                # your rejects + model suggestions you did not override (no mark at all)
+                "delete": "(m.pick = -1 OR (m.id IS NULL AND k.deletable = 1))"}.get(kind, "m.pick = 1")
         c = self.con()
         rows = [r[0] for r in c.execute(
-            f"""SELECT COALESCE(p.target_path, p.src_path) FROM photos p JOIN marks m ON m.id = p.id
+            f"""SELECT COALESCE(p.target_path, p.src_path) FROM photos p LEFT JOIN marks m ON m.id = p.id
+                 LEFT JOIN cull k ON k.id = p.id
                  WHERE p.shoot = ? AND {cond} ORDER BY p.capture_time, p.base""", (shoot,))]
         c.close()
         return rows
@@ -190,38 +208,39 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>rawscreener v
 .star{color:#ffd54f}.mine{color:#80cbc4}
 </style></head><body>
 <div id="top"><b>rawscreener viewer</b><select id="shoot"></select>
-<label><input type="checkbox" id="hiderej"> hide model rejects</label>
+<label><input type="checkbox" id="hiderej"> hide deletable</label>
 <label><input type="checkbox" id="onlygrp"> groups only</label>
-<button id="exp">export my picks</button><span id="stat"></span>
-<span id="help">&larr;&rarr; frame &uarr;&darr; burst &middot; P pick X reject U clear 0-5 stars &middot; Z/click zoom C compare G next group F filter</span></div>
+<button id="exp">export picks</button><button id="expd">export delete list</button><span id="stat"></span>
+<span id="help">&larr;&rarr; frame &uarr;&darr; scene &middot; P pick X reject U clear 0-5 stars &middot; A accept model deletes &middot; Z/click zoom C compare G next group F filter</span></div>
 <div id="main"><div id="side"></div><div id="view">
 <div id="stage"><img id="big"><div id="badge"></div><div id="zoom"><div><img id="z1"><div id="z1t"></div></div><div><img id="z2"><div id="z2t"></div></div></div></div>
 <div id="strip"></div></div></div>
 <script>
 let shoots=[],bursts=[],bi=0,fi=0,zoomOn=false,cmpOn=false,zx=.5,zy=.4;
 const $=id=>document.getElementById(id);
-const STARLBL={1:'1★ reject',2:'2★ in group',3:'3★ keep',4:'4★ group suggestion'};
+function modelLbl(f){if(f.deletable)return '🗑 suggest delete'+(f.reasons?' ('+f.reasons+')':' (clearly worse than its group\'s best)');
+ if(f.verdict==='check')return '⚠ check: '+f.reasons;return f.verdict==='choose'?'near-duplicate group':'single shot / unique'}
 function stars(n){return n?'★'.repeat(n):''}
 async function j(u,o){return (await fetch(u,o)).json()}
-function visible(b){return b.frames.filter(f=>!($('hiderej').checked&&f.verdict==='reject'))}
+function visible(b){return b.frames.filter(f=>!($('hiderej').checked&&f.deletable&&f.pick!==1))}
 function vbursts(){return bursts.filter(b=>visible(b).length&&(!$('onlygrp').checked||b.frames.some(f=>f.verdict==='choose')))}
 async function loadShoots(){shoots=await j('/api/shoots');$('shoot').innerHTML=shoots.map(s=>`<option value="${s.shoot}">${s.shoot} (${s.n})</option>`).join('');
  const last=localStorage.getItem('shoot');if(last&&shoots.some(s=>s.shoot===last))$('shoot').value=last;await loadBursts()}
 async function loadBursts(){localStorage.setItem('shoot',$('shoot').value);bursts=await j('/api/bursts?shoot='+encodeURIComponent($('shoot').value));bi=0;fi=0;render()}
 function cur(){const vb=vbursts();if(!vb.length)return null;bi=Math.max(0,Math.min(bi,vb.length-1));const fr=visible(vb[bi]);fi=Math.max(0,Math.min(fi,fr.length-1));return {vb,b:vb[bi],fr,f:fr[fi]}}
 function render(){const c=cur();if(!c){$('side').innerHTML='';$('strip').innerHTML='';$('big').src='';$('badge').innerHTML='nothing to show';return}
- $('side').innerHTML=c.vb.map((b,i)=>{const n=b.frames.length,r=b.frames.filter(f=>f.verdict==='reject').length,g=new Set(b.frames.filter(f=>f.grp).map(f=>f.grp)).size,p=b.frames.filter(f=>f.pick===1).length;
-  return `<div class="b ${i===bi?'cur':''}" onclick="bi=${i};fi=0;render()">${b.burst.split('#')[1]||b.burst}<br><small>${n} frames${g?' · '+g+' group'+(g>1?'s':''):''}${r?' · '+r+' rej':''}${p?' · <span class=mine>'+p+' picked</span>':''}</small></div>`}).join('');
+ $('side').innerHTML=c.vb.map((b,i)=>{const n=b.frames.length,r=b.frames.filter(f=>f.deletable).length,g=new Set(b.frames.filter(f=>f.grp).map(f=>f.grp)).size,p=b.frames.filter(f=>f.pick===1).length;
+  return `<div class="b ${i===bi?'cur':''}" onclick="bi=${i};fi=0;render()">${b.burst.split('#')[1]||b.burst}<br><small>${n} frame${n>1?'s':''}${g?' · '+g+' group'+(g>1?'s':''):''}${r?' · 🗑'+r:''}${p?' · <span class=mine>'+p+' picked</span>':''}</small></div>`}).join('');
  const gid={};c.b.frames.forEach(f=>{if(f.grp&&!(f.grp in gid))gid[f.grp]=Object.keys(gid).length%4});
- $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=320"><span class="s star">${stars(f.stars)}</span><span class="m">${f.pick===1?'✅':f.pick===-1?'❌':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
+ $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=320"><span class="s star">${stars(f.stars)}</span><span class="m">${f.pick===1?'✅':f.pick===-1?'❌':f.deletable?'🗑':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
  const t=$('strip').children[fi];if(t)t.scrollIntoView({block:'nearest',inline:'center'});
  const f=c.f;$('big').src='/img/'+f.id;
- $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length}<br><span class=star>model: ${STARLBL[f.stars]||''}</span>${f.reasons?' — '+f.reasons:''}${f.focus!=null?'<br><small>focus vs same-shot best: '+f.focus.toFixed(2)+'</small>':''}<br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`;
+ $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length}<br><span class=star>model: ${stars(f.stars)}</span> ${modelLbl(f)}${f.quality!=null?'<br><small>own quality: top '+Math.max(1,Math.round((1-f.quality)*100))+'% of the shoot':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`;
  $('stat').textContent=`${shoots.find(s=>s.shoot===$('shoot').value)?.n||''} frames · burst ${bi+1}/${c.vb.length}`;
  if(zoomOn)showZoom()}
-function suggestionOf(c){if(!c.f.grp)return null;return c.b.frames.filter(x=>x.grp===c.f.grp).sort((a,b)=>(b.stars-a.stars))[0]}
+function suggestionOf(c){if(!c.f.grp)return null;return c.b.frames.filter(x=>x.grp===c.f.grp).sort((a,b)=>((b.suggest??-9)-(a.suggest??-9)))[0]}
 function showZoom(){const c=cur();if(!c)return;$('zoom').style.display='flex';$('z1').src=`/zoom/${c.f.id}?x=${zx}&y=${zy}`;$('z1t').textContent=c.f.base+' 1:1';
- const s=cmpOn?suggestionOf(c):null;if(s&&s.id!==c.f.id){$('z2').parentElement.style.display='';$('z2').src=`/zoom/${s.id}?x=${zx}&y=${zy}`;$('z2t').textContent=s.base+' (suggestion)'}else{$('z2').parentElement.style.display='none'}}
+ const s=cmpOn?suggestionOf(c):null;if(s&&s.id!==c.f.id){$('z2').parentElement.style.display='';$('z2').src=`/zoom/${s.id}?x=${zx}&y=${zy}`;$('z2t').textContent=s.base+' (group best)'}else{$('z2').parentElement.style.display='none'}}
 function hideZoom(){zoomOn=false;cmpOn=false;$('zoom').style.display='none'}
 async function mark(body){const c=cur();if(!c)return;const r=await j('/api/mark',{method:'POST',body:JSON.stringify(Object.assign({id:c.f.id},body))});Object.assign(c.f,r);render()}
 $('big').addEventListener('click',e=>{const r=e.target.getBoundingClientRect();zx=(e.clientX-r.left)/r.width;zy=(e.clientY-r.top)/r.height;zoomOn=true;showZoom()});
@@ -232,12 +251,14 @@ document.addEventListener('keydown',e=>{if(e.target.tagName==='SELECT')return;co
  else if(k==='u'||k==='U'){mark({pick:0,clear_stars:true});return}else if(/^[0-5]$/.test(k)){mark({stars:+k});return}
  else if(k==='z'||k==='Z'){if(zoomOn)hideZoom();else{zx=.5;zy=.4;zoomOn=true;showZoom()}return}
  else if(k==='c'||k==='C'){cmpOn=!cmpOn;zoomOn=true;showZoom();return}
+ else if(k==='a'||k==='A'){fetch('/api/accept',{method:'POST',body:JSON.stringify({scene:c.b.burst})}).then(r=>r.json()).then(r=>{c.b.frames.forEach(f=>{if(r.marked.includes(f.id))f.pick=-1});render()});return}
  else if(k==='g'||k==='G'){for(let i=bi+1;i<c.vb.length;i++){if(c.vb[i].frames.some(f=>f.verdict==='choose')){bi=i;fi=0;break}}}
  else if(k==='f'||k==='F'){$('hiderej').checked=!$('hiderej').checked}
  else if(k==='Escape'){hideZoom();return}else return;
  e.preventDefault();render()});
 $('shoot').onchange=loadBursts;$('hiderej').onchange=()=>{fi=0;render()};$('onlygrp').onchange=()=>{bi=0;fi=0;render()};
 $('exp').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=picks');
+$('expd').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=delete');
 loadShoots();
 </script></body></html>"""
 
@@ -281,6 +302,9 @@ def serve(store: Store, host, port):
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}")
+            if self.path == "/api/accept":
+                ids = store.accept_deletes(body["scene"])
+                return self.send(200, json.dumps({"marked": ids}).encode(), "application/json")
             if self.path == "/api/mark":
                 r = store.mark(int(body["id"]), body.get("pick"), body.get("stars"), bool(body.get("clear_stars")))
                 return self.send(200, json.dumps(r).encode(), "application/json")
