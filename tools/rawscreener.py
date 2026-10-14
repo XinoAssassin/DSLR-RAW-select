@@ -80,6 +80,7 @@ SOI = b"\xff\xd8\xff"
 EOI = b"\xff\xd9"
 # A7R3 previews sit at ~0.14 MB; LR DNGs at ~0.35 MB. 1.5 MB covers both with margin.
 HEAD_BYTES = 1_500_000
+DNG_HEAD_BYTES = 2_500_000   # LR DNG previews sit up to ~2.5 MB in (HANDOVER 3.2)
 # 34 of 5,530 ARW (0.6%) keep the preview past 1 MB -- they need a second, larger read.
 ESCALATED_HEADS = (4_000_000, 16_000_000)
 
@@ -234,23 +235,41 @@ def extract_preview(path: str, min_w: int = 320, head_bytes: int = HEAD_BYTES):
 
     Returns the largest *decodable* embedded JPEG at least `min_w` wide. Raises the
     read size for the ~0.6% of ARW whose preview sits deeper than HEAD_BYTES.
+
+    Tiles are not previews: Lightroom DNGs also hold 12 baseline-JPEG tiles of 512x448.
+    With a 1.5 MB head 181 of 13,075 NAS DNGs returned a tile, because the real 1024x683
+    preview lay past the head and a tile counted as "usable". DNGs now start at a 2.5 MB
+    head (HANDOVER's measured requirement) and any size occurring 3+ times in one file is
+    treated as a tile set and skipped.
     """
-    for head in (head_bytes, *ESCALATED_HEADS):
+    if path.lower().endswith(".dng"):
+        head_bytes = max(head_bytes, DNG_HEAD_BYTES)
+    heads = (head_bytes, *[h for h in ESCALATED_HEADS if h > head_bytes])
+    fallback = None
+    for hi, head in enumerate(heads):
         with open(path, "rb") as fh:
             buf = fh.read(head)
         best, best_d = None, None
-        for seg in sorted(_segments(buf), key=len, reverse=True):
-            d = _jpeg_size(seg)
-            if not d or d[0] < min_w:
+        segs = _segments(buf)
+        sizes = [_jpeg_size(s) for s in segs]
+        tiles = {d for d in sizes if d and sizes.count(d) >= 3}
+        for seg, d in sorted(zip(segs, sizes), key=lambda t: len(t[0]), reverse=True):
+            if not d or d[0] < min_w or d in tiles:
                 continue
             d2 = _decodes(seg)
             if d2:
                 best, best_d = seg, d2
                 break
         if best is not None:
-            return best, best_d, min(head, os.path.getsize(path))
-        if not buf:
+            got = (best, best_d, min(head, os.path.getsize(path)))
+            # a DNG's 512-px thumbnail is a whole frame but not the preview: read further once
+            if best_d[0] >= 1000 or hi == len(heads) - 1 or not path.lower().endswith(".dng"):
+                return got
+            fallback = fallback or got
+        if not buf or len(buf) < head:
             break
+    if fallback:
+        return fallback
     raise ValueError(f"no usable embedded preview in {path}")
 
 
