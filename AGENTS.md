@@ -34,6 +34,10 @@ proposing an architecture, because they overturn the intuitive design:
   and small JSON results.
 - Do not commit the rendered PNG datasets — they are regenerable in ~3 minutes via
   `experiments/build.py`.
+- **One change, one commit.** Each logical change (a bug fix, a doc correction, a new stage,
+  a config tweak) gets its own commit as soon as it is done. Do not batch unrelated changes,
+  and do not leave finished work uncommitted. Stage files explicitly and check `git status`
+  before committing; `tmp/`, the in-repo venv and renders are gitignored and must stay out.
 - Keep conclusions honest about sample size. Most numbers in `HANDOVER.md` rest on **24 images**;
   label anything derived from a small n as provisional.
 
