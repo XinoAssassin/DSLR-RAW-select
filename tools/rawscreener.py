@@ -993,13 +993,17 @@ XMP_TMPL = """<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
 
 
 def cmd_xmp(con, dry_run=True, force=False, limit=None):
-    """S8: write one sidecar next to the TARGET file (the DNG when an ARW/DNG twin
-    exists), so Lightroom reads it without a re-import.
+    """S8: write one sidecar next to the ARW of each finalist -- ARW-only shots only.
 
+    Never beside a DNG (user rule, see tools/README.md "Known limitations"): Lightroom keeps a
+    DNG's metadata inside the file, and a sidecar beside a DNG would replace, not merge, its
+    settings on "Read Metadata from Files". Shots with a DNG (twin or DNG-only) are skipped and
+    counted; use the viewer's export lists for those.
     The 44 pre-existing .xmp files in the corpus are never overwritten unless --force.
     """
-    q = """SELECT id, shoot, base, target_path, src_path, burst, score, rank_in_burst
-             FROM photos WHERE finalist=1"""
+    q = """SELECT id, shoot, base, arw_path, src_path, burst, score, rank_in_burst
+             FROM photos WHERE finalist=1 AND dng_path IS NULL"""
+    n_dng = con.execute("SELECT COUNT(*) FROM photos WHERE finalist=1 AND dng_path IS NOT NULL").fetchone()[0]
     if limit:
         q += f" LIMIT {int(limit)}"
     rows = list(con.execute(q))
@@ -1035,7 +1039,7 @@ def cmd_xmp(con, dry_run=True, force=False, limit=None):
         except Exception as e:
             print(f"  FAIL {path}: {e}")
     print(f"S8: {'would write' if dry_run else 'wrote'} {written}, skipped {skipped} existing"
-          f"{'' if force else ' (use --force to overwrite)'}")
+          f"{'' if force else ' (use --force to overwrite)'}; {n_dng} finalists with a DNG not written")
     return written
 
 
