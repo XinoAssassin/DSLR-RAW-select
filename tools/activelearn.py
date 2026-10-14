@@ -295,7 +295,8 @@ class PairModel:
         self.l2 = 2.0
 
     def fit(self, pairs, n_boot=0, seed=0):
-        """pairs: list of (row_a, row_b, y in {0,1}, weight)."""
+        """pairs: list of (row_a, row_b, y in {0,1}, weight[, "tie"]). Pairs tagged "tie"
+        (see tie_pairs) are trained on but never scored as cross-validation test items."""
         pairs = [p for p in pairs if p[3] > 0]          # weight-0 pairs carry no information
         if len(pairs) < 8 or len({p[2] for p in pairs}) < 2:
             self.models = []
@@ -305,17 +306,23 @@ class PairModel:
         y = np.array([p[2] for p in pairs], dtype=int)
         w = np.array([p[3] for p in pairs], dtype=float)
         X = self.d.pair_x(a, b)
+        # CV folds are whole bursts (Data.burst; personal.SceneData stores the cull scene there):
+        # pairs of one burst share frames, so pair-level folds leak a frame into its own test fold
+        grp = [self.d.burst[int(i)] for i in a]
+        testable = np.array([not (len(p) > 4 and p[4] == "tie") for p in pairs])
         # mirror every pair: (b, a) with the opposite label
         X2 = np.vstack([X, -X]); y2 = np.r_[y, 1 - y]; w2 = np.r_[w, w]
         rng = np.random.default_rng(seed)
         want = self.want
         # Shrinkage chosen by cross-validation inside every fit: at 142 decided pairs LOO went
         # 55% (l2=2) -> 62% (l2=500), i.e. the signal is weak and spread over many columns.
-        self.l2 = self._cv_l2(X, y, w, seed) if len(y) >= 30 else 2.0
+        self.l2, self.cv_acc = (self._cv_l2(X, y, w, grp, testable, seed) if len(y) >= 30
+                                else (2.0, float("nan")))
         if want == "auto":
             # threshold on effective label mass, so down-weighted weak pairs cannot by themselves
             # push a few dozen real decisions into tree-model territory
-            want = "linear" if w.sum() < GBM_MIN_PAIRS else self._cv_choose(X, y, w, seed)
+            want = ("linear" if w.sum() < GBM_MIN_PAIRS
+                    else self._cv_choose(X, y, w, grp, testable, seed))
         self.models = []
         for k in range(max(1, n_boot)):
             if n_boot:
@@ -329,15 +336,23 @@ class PairModel:
         return self
 
     @staticmethod
-    def _cv_l2(X, y, w, seed, folds=5):
-        """Pick the linear model's L2 strength by k-fold CV over ORIGINAL pairs (a pair and its
-        mirror always stay in the same fold)."""
-        fold = np.random.default_rng(seed).integers(0, folds, len(y))
+    def _folds(grp, folds, seed):
+        """Fold id per pair; each burst (group) goes to one fold as a whole."""
+        keys = sorted(set(grp), key=str)
+        g = dict(zip(keys, np.random.default_rng(seed).integers(0, folds, len(keys))))
+        return np.array([g[k] for k in grp])
+
+    @staticmethod
+    def _cv_l2(X, y, w, grp, testable, seed, folds=5):
+        """Pick the linear model's L2 strength by k-fold CV over ORIGINAL pairs, folded by burst
+        (a pair, its mirror and every other pair of its burst stay in one fold); only testable
+        (non-tie) pairs are scored. Returns (l2, its CV accuracy)."""
+        fold = PairModel._folds(grp, folds, seed)
         best, best_acc = L2_GRID[0], -1.0
         for l2 in L2_GRID:
             hits = []
             for f in range(folds):
-                tr, te = fold != f, fold == f
+                tr, te = fold != f, (fold == f) & testable
                 if te.sum() == 0 or len(set(y[tr])) < 2:
                     continue
                 clf = _Logit(l2).fit(np.vstack([X[tr], -X[tr]]), np.r_[y[tr], 1 - y[tr]],
@@ -347,19 +362,19 @@ class PairModel:
             acc = float(np.mean(hits)) if hits else 0.0
             if acc > best_acc + 1e-9:
                 best, best_acc = l2, acc
-        return best
+        return best, best_acc
 
     @staticmethod
-    def _cv_choose(X, y, w, seed, folds=4):
+    def _cv_choose(X, y, w, grp, testable, seed, folds=4):
         """Pick linear vs GBM by mirrored-pair cross-validated accuracy (the real taste may or
-        may not be linear in the components; let the user's own decisions decide)."""
-        rng = np.random.default_rng(seed)
-        fold = rng.integers(0, folds, len(y))
+        may not be linear in the components; let the user's own decisions decide). Folded by
+        burst, ties never scored -- as in _cv_l2."""
+        fold = PairModel._folds(grp, folds, seed)
         acc = {}
         for kind in ("linear", "gbm"):
             hits = []
             for f in range(folds):
-                tr, te = fold != f, fold == f
+                tr, te = fold != f, (fold == f) & testable
                 if te.sum() == 0 or len(set(y[tr])) < 2:
                     continue
                 clf, _ = _make_clf(seed, int(tr.sum()), kind)
@@ -456,12 +471,13 @@ def select_test_batch(data: Data, seen: set, n=60, seed=12345):
 def tie_pairs(con, data: Data):
     """'Too similar' answers (stored as choice='tie'): the user judged the two frames
     interchangeable. Trained as a soft tie -- the pair in both directions at half weight,
-    i.e. a target of P(a beats b) = 0.5 -- so the model learns those differences don't matter."""
+    i.e. a target of P(a beats b) = 0.5 -- so the model learns those differences don't matter.
+    Tagged "tie" (5th element): PairModel trains on them but never scores them in CV."""
     out = []
     for a, b in con.execute(f"SELECT a, b FROM decisions WHERE choice='tie' AND COALESCE(reason,'') != '{TEST_REASON}' ORDER BY id"):
         if a in data.row and b in data.row:
             ra, rb = data.row[a], data.row[b]
-            out += [(ra, rb, 1, 0.5), (ra, rb, 0, 0.5)]
+            out += [(ra, rb, 1, 0.5, "tie"), (ra, rb, 0, 0.5, "tie")]
     return out
 
 
