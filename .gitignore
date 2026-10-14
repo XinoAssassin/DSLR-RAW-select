@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Virtual environment created in the repo root (python -m venv .)
+/Include/
+/Lib/
+/Scripts/
+/share/
+/pyvenv.cfg
+/.lock
+.venv/
+venv/
+
+# Large regenerable renders — rebuild with experiments/build.py
+*_prev.png
+*_half.png
+*_full.png
+*_fullatprev.png
+
+# Scratch scripts / models / intermediate JSON (user-requested staging area)
+tmp/
+
+# Measurement-phase experiment scripts and their outputs: kept on disk, not versioned.
+# The repo tracks plans/docs and the production pipeline under tools/ only.
+/experiments/
+/results/
+
+# Pipeline cache + index (lives on D: by default, but never commit one)
+rawscreen_cache/
+index.sqlite
+index.sqlite-*
+
+# Model weights
+*.onnx
+*.task
+*.pth
+*.safetensors
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Claude Code local settings
+.claude/settings.local.json
