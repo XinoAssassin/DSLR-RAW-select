@@ -57,8 +57,9 @@ PHOTO_COLS = ["iqa_prev", "aes_prev", "lapvar_prev", "clip_hi_prev", "clip_lo_pr
 # Never features: timings and image geometry are not quality, and the finalist-only S6 columns
 # (photos.iqa_half / lapvar_half) exist only where the old score was already high -- their mere
 # presence leaks the old ranking. features.py recomputes half-size sharpness for every frame.
+# Stage markers (eyes_v, content_v) are constant 1.0 -- not features.
 EXCLUDE = {"iqa_half", "lapvar_half", "aes_half", "mean_half_photos", "t_iqa_f", "t_half_f",
-           "half_ok", "half_w", "half_h"}
+           "half_ok", "half_w", "half_h", "eyes_v", "content_v"}
 # Columns that are monotone "higher is better" quality judgements; the prior averages these.
 # Only those present are used. Heavy-tailed sharpness values are log-transformed first.
 PRIOR_COMPONENTS = ["iqa_prev", "aes_prev", "topiq_nr", "musiq", "clipiqa",
@@ -152,6 +153,7 @@ class Data:
 
     def _within_burst(self):
         import warnings
+        from scipy.stats import rankdata
         warnings.filterwarnings("ignore", category=RuntimeWarning)
         z = np.zeros_like(self.raw)
         pct = np.full_like(self.raw, 0.5)
@@ -165,7 +167,10 @@ class Data:
             z[idx] = zz
             for j in range(x.shape[1]):
                 col = np.where(np.isfinite(x[:, j]), x[:, j], np.nanmedian(x[:, j]) if np.isfinite(x[:, j]).any() else 0)
-                order = np.argsort(np.argsort(col))
+                # average ranks: tied values (constant columns, counts, missing -> median) must
+                # get equal pct. A plain argsort-of-argsort ranks ties by row order, i.e. by
+                # frame order inside the burst -- that leaked capture order as a "feature".
+                order = rankdata(col, method="average") - 1.0
                 pct[idx, j] = order / max(1, len(idx) - 1)
         return z, pct
 
