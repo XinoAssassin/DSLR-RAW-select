@@ -399,16 +399,18 @@ Done since the first handover: NAS re-measured (§8.1), paired dataset rebuilt a
 EXP 4b/4c/5d answered, EXP 6 (VLM) run and dropped, production pipeline `tools/` built, active
 learning loop running with real user decisions (§8.3), weak labels from all catalog years (§8.4).
 
+**Direction change (user, 2026-10-14):** the tool is for *rapid initial screening* — reject obvious
+flaws inside a burst, then flag near-duplicate groups for manual choice. High precision is not
+required. The learned taste ranker is shelved (see §8.5).
+
 Next, in order:
-1. **Person-detector subject analysis** (in progress): find the main subject as the person in
-   focus, separate intended companions from unrelated-but-eye-catching bystanders (user's
-   definition). The face-only heuristic (`features.people_analysis`) is documented as unreliable.
-2. **Train on the NAS years, test on 2025.** Index of 28 NAS folders is built (`D:\rawscreen_nas`,
-   14,049 photos, 343 strong user choices); compute half-size/content features for bursts that
-   contain a choice, train on 2021–2024, evaluate on the user's 2025 decisions and exports.
-3. **More user decisions** (target ~500 decided pairs; 106 so far).
-4. **Wire the learned score into the pipeline**: S6 re-rank, finalist budget, XMP only for ARW
-   targets (sidecars beside DNGs are read as the DNG's metadata — see `tools/README.md`).
+1. **Use `tools/cull.py` on real shoots** and have the user review its reject sheets; tune with
+   `cull.py tune --portrait` as more decisions come in. Its known weak spot is motion blur that
+   changes a frame's appearance (missed, not wrongly rejected).
+2. **Deliver results to Lightroom safely**: XMP only beside ARW targets with no existing sidecar
+   (sidecars beside DNGs are read as the DNG's metadata); otherwise a list/collection.
+3. Optional: the cross-year test (NAS index `D:\rawscreen_nas` ready: 14,049 photos, 343 strong
+   user choices) — only if the ranker is revived.
 
 **Housekeeping:** experiment scripts (`experiments/`) and their JSON (`results/`) are kept on disk
 but not versioned. The paired dataset lives in `%TEMP%\imgtests_n300` (34 GB, regenerable with
@@ -484,3 +486,21 @@ choices. Individual edits/exports give **424 strong labels** (2023: 214, 2024: 9
 1,963 choice-vs-sibling pairs in 237 bursts. Since the user moved to an Apple workflow, 2025 picks
 show up only as exports in `D:\GoogleDrive\Lightroom_Output` (53 files, Apr–Oct 2025). The Immich
 library is **not** used (user decision).
+
+### 8.5 Fixed random test set and the switch to culling (2026-10-14)
+
+- **Test set:** 60 uniformly random within-burst pairs (`label --test`), 41 decided. The model
+  trained on 142 loop-selected decisions: **41–49%**; trained on catalog weak labels only: 59%;
+  unlabelled fused prior: 59%; best single scores: topiq_nr 68% (28/41), preview brightness 66%,
+  musiq 63% (best-of-43 on 41 pairs — optimistic). The loop's hardest-pair decisions did not
+  transfer to ordinary pairs; the ranker is shelved.
+- **`tools/cull.py`** (rules in `tools/README.md`), tuned on the user's portrait frames
+  (face >= 250 px; `tune --portrait`): the eye-patch focus measure rejected an exported frame at
+  every setting and agreed with the user 44–64%; the sharpest-tile measure at 0.15 rejected ~1%
+  and no exported frame. Visual review of the rejects showed two failure modes, both fixed: focus
+  compared across different compositions in one burst (stage wide shot vs close-ups), and an
+  absolute clipping rule firing on bright skies. Final 2025 run: 23 rejects (12 focus, 11 eyes),
+  **0 of 28 exported frames rejected**; 557 choose-groups contain 53 of the user's 71 "too similar"
+  pairs. Neither DINOv2 similarity nor person-head sharpness separates "blurred copy of the same
+  shot" from "different framing" (cos 0.57–0.73 vs 0.54–0.68), so some motion-blurred frames are
+  missed by design.
