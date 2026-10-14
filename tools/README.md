@@ -110,3 +110,37 @@ The preview is always taken from the ARW even when a DNG twin exists (larger, le
 - Until the above is fixed, prefer `xmp --write` only on ARW-only shots, or use the dry-run
   list to apply ratings inside Lightroom.
 - Most thresholds rest on n=24–426 images; treat them as provisional.
+
+## Teaching it your taste — `features.py`, `weak_labels.py`, `activelearn.py`
+
+The component scores do not encode the user's taste: on the 25 bursts that contain a frame
+the user exported or individually edited, the equal-weight fused score puts that frame first
+in 32% of bursts against 20% for a random pick (n=25, ±9 pts). So the fused score is learned
+from the user's own pairwise decisions.
+
+```bash
+PY=./Scripts/python.exe
+$PY tools/rawscreener.py --cache C run --shoot 2025-07-12   # S0..S6 for the shoot
+$PY tools/features.py    --cache C                          # + topiq/musiq/clipiqa, half-size focus, faces
+$PY tools/weak_labels.py --out C/weak_labels.json           # exports + individual edits (free labels)
+$PY tools/activelearn.py --cache C --weak C/weak_labels.json prior          # baseline vs your picks
+$PY tools/activelearn.py --cache C --weak C/weak_labels.json label --rounds 4
+#   opens http://127.0.0.1:8765/ : ← left better, → right better, ↓ can't tell, s skip,
+#   Backspace undo, click a point = 1:1 crops of both frames from the half-size decode
+$PY tools/activelearn.py --cache C --weak C/weak_labels.json curve          # learning curve + plateau
+$PY tools/activelearn.py --cache C --weak C/weak_labels.json fit            # write learned scores
+```
+
+- Every decision is stored in `index.sqlite` (`decisions`) the moment it is made; stopping
+  early loses nothing, and `label` resumes where you left off.
+- Pairs are within-burst only. Each batch mixes uniformly random pairs (50% for the first 100
+  decisions, then 10%) with the pairs the model is least sure of: near-ties, component
+  disagreement (e.g. sharp but weak aesthetics), bootstrap-committee spread. Pairs that decide
+  a burst's pick count more.
+- Model: linear pairwise logistic below 150 decisions, then linear vs LightGBM chosen by
+  cross-validation. Weak labels enter as down-weighted pairs (`--weak-scale`, default 0.5;
+  0 keeps them as an independent yardstick).
+- **Budget (simulation, not your taste):** against synthetic users over 555 bursts with 10%
+  random answers, the loop is within 2 pts of its plateau (~92% burst-pick accuracy) after
+  ~300 decisions; random pairs reach only ~85% at 500. `curve` reports the real number from
+  your own decisions: held-out accuracy on your latest 25% of answers plus pick stability.
