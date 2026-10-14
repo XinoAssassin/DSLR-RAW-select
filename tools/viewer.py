@@ -89,10 +89,12 @@ class Store:
                                    COALESCE(m.pick,0) pick, m.stars mystars, m.id IS NOT NULL marked
                               FROM photos p JOIN cull k ON k.id=p.id LEFT JOIN marks m ON m.id=p.id
                              WHERE p.shoot=? ORDER BY p.capture_time, p.base""", (shoot,)).fetchall()
+        sub = breakdown(c, shoot)
         c.close()
         out, idx = [], {}
         for r in rows:
             d = dict(r)
+            d["sub"] = sub.get(d["id"], {})
             if d["burst"] not in idx:
                 idx[d["burst"]] = len(out)
                 out.append({"burst": d["burst"], "frames": []})
@@ -250,6 +252,53 @@ def colortest_image(kind):
     return _encode(bgr, iccprofiles.adobe_rgb_icc(), 95)
 
 
+def _pct(vals):
+    """{id: value} -> {id: 0..100 percentile within the given set} (None values skipped)."""
+    items = [(i, v) for i, v in vals.items() if v is not None]
+    if len(items) < 2:
+        return {i: 50 for i, _ in items}
+    items.sort(key=lambda t: t[1])
+    n = len(items) - 1
+    return {i: round(100 * k / n) for k, (i, _) in enumerate(items)}
+
+
+def breakdown(c, shoot):
+    """Display-only sub-scores (0-100) per frame; they do NOT change the stars. Measured against
+    the user's random test pairs, none of them beats the main score on its own (aesthetic and
+    portrait measures were at chance) -- they explain a rating, they do not improve it."""
+    import math
+    rows = c.execute("""SELECT p.id, f.topiq_nr, f.musiq, p.iqa_prev, p.aes_prev, f.lapvar_half_tile_max,
+                               f.lapvar_face, f.clip_hi_half, f.mean_half, f.face_max_px, f.lm_fit,
+                               f.blink, f.gaze_offcenter
+                          FROM photos p LEFT JOIN features f ON f.id=p.id WHERE p.shoot=?""", (shoot,)).fetchall()
+    col = lambda k: {r["id"]: r[k] for r in rows}
+    tq, mq, ni, la = _pct(col("topiq_nr")), _pct(col("musiq")), _pct(col("iqa_prev")), _pct(col("aes_prev"))
+    sh, fs = _pct(col("lapvar_half_tile_max")), _pct(col("lapvar_face"))
+    means = sorted(r["mean_half"] for r in rows if r["mean_half"])
+    med = means[len(means) // 2] if means else None
+    out = {}
+    for r in rows:
+        i, d = r["id"], {}
+        if i in tq and i in mq:
+            d["technical"] = round((tq[i] + mq[i]) / 2)
+        if i in ni and i in la:
+            d["aesthetic"] = round((ni[i] + la[i]) / 2)
+        if i in sh:
+            d["sharpness"] = sh[i]
+        if i in fs:
+            d["face sharpness"] = fs[i]
+        if r["clip_hi_half"] is not None and r["mean_half"] and med:
+            stops = abs(math.log2(r["mean_half"] / med))
+            d["exposure"] = round(100 * (1 - min(1.0, 3 * r["clip_hi_half"])) * (1 - min(1.0, stops / 2)))
+        if (r["face_max_px"] or 0) >= 250 and r["lm_fit"] == 1:
+            if r["blink"] is not None:
+                d["eyes open"] = round(100 * (1 - min(1.0, r["blink"])))
+            if r["gaze_offcenter"] is not None:
+                d["gaze to camera"] = round(100 * max(0.0, 1 - r["gaze_offcenter"] / 0.5))
+        out[i] = d
+    return out
+
+
 def _encode(bgr, icc, quality):
     """BGR uint8 -> JPEG bytes with the ICC profile embedded (cv2 cannot embed profiles)."""
     from PIL import Image
@@ -280,6 +329,8 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>rawscreener v
 .t .m{position:absolute;right:3px;top:3px;font-size:16px}
 .rej{opacity:.45}.g0{box-shadow:0 -5px 0 #ffa000 inset}.g1{box-shadow:0 -5px 0 #e040fb inset}.g2{box-shadow:0 -5px 0 #00b8d4 inset}.g3{box-shadow:0 -5px 0 #c6c600 inset}
 #help{color:#888}
+.bd{display:grid;grid-template-columns:auto 90px 28px;gap:1px 6px;font-size:12px;margin-top:6px;align-items:center}
+.bd .bar{height:7px;background:#333;border-radius:3px;overflow:hidden}.bd .bar i{display:block;height:100%;background:#8ab}
 .star{color:#ffd54f}.mine{color:#80cbc4}
 </style></head><body>
 <div id="top"><b>rawscreener viewer</b><select id="shoot"></select>
@@ -299,6 +350,8 @@ function modelLbl(f){if(f.deletable)return '🗑 suggest delete'+(f.reasons?' ('
 function stars(n){return n?'★'.repeat(n)+'<span style="opacity:.25">'+'★'.repeat(5-n)+'</span>':''}
 // score N/100 = own quality (shoot percentile of topiq_nr + musiq) x 100
 function score(f){return f.quality==null?'':Math.round(f.quality*100)}
+function breakdownHtml(f){const s=f.sub||{};const k=Object.keys(s);if(!k.length)return '';
+ return '<div class=bd title="explanation only - does not change the stars">'+k.map(n=>`<span>${n}</span><span class=bar><i style="width:${s[n]}%"></i></span><span>${s[n]}</span>`).join('')+'</div>'}
 async function j(u,o){return (await fetch(u,o)).json()}
 function visible(b){return b.frames.filter(f=>!($('hiderej').checked&&f.deletable&&f.pick!==1))}
 function vbursts(){return bursts.filter(b=>visible(b).length&&(!$('onlygrp').checked||b.frames.some(f=>f.verdict==='choose')))}
@@ -313,7 +366,7 @@ function render(){const c=cur();if(!c){$('side').innerHTML='';$('strip').innerHT
  $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=${TW}"><span class="s"><span class="star">${stars(f.stars)}</span> ${score(f)}</span><span class="m">${f.pick===1?'✅':f.pick===-1?'❌':f.deletable?'🗑':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
  const t=$('strip').children[fi];if(t)t.scrollIntoView({block:'nearest',inline:'center'});
  const f=c.f;$('big').src='/img/'+f.id;
- $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length}<br><span class=star>model: ${stars(f.stars)}</span> <b>${score(f)}</b>/100 &nbsp; ${modelLbl(f)}${f.quality!=null?'<br><small>score = own quality vs the rest of this shoot (top '+Math.max(1,Math.round((1-f.quality)*100))+'%)':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`;
+ $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length}<br><span class=star>model: ${stars(f.stars)}</span> <b>${score(f)}</b>/100 &nbsp; ${modelLbl(f)}${f.quality!=null?'<br><small>score = own quality vs the rest of this shoot (top '+Math.max(1,Math.round((1-f.quality)*100))+'%)':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`+breakdownHtml(f);
  $('stat').textContent=`${shoots.find(s=>s.shoot===$('shoot').value)?.n||''} frames · burst ${bi+1}/${c.vb.length}`;
  if(zoomOn)showZoom()}
 function suggestionOf(c){if(!c.f.grp)return null;return c.b.frames.filter(x=>x.grp===c.f.grp).sort((a,b)=>((b.suggest??-9)-(a.suggest??-9)))[0]}
