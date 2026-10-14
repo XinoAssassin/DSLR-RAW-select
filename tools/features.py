@@ -48,16 +48,20 @@ Every half / content (re)run writes the stage's FULL column set, NULL for what i
 compute this time, so values from an earlier run cannot survive a recompute.
 
 Idempotent per stage: a stage is skipped for a row once its marker column is non-null
-(`topiq_nr` for iqa, `half_ok` for half, `content_v` for content; half_ok=0 / content_v=0
-record a failed decode so it is not retried forever -- reset the marker to NULL to retry).
+(`topiq_nr` for iqa, `half_ok` for half, `content_v` for content, `pdet_v` / `person_v` for
+person). Failures are recorded so they are not retried on every run: half_ok=0, content_v=0,
+pdet_v=0, person_v=0; iqa has no marker of its own (topiq_nr is a feature), so its failed ids
+are kept in meta['features_iqa_failed'] (JSON list). Each run prints how many earlier failures
+it skipped; --retry-failed retries them.
 
 Usage:
     python tools/features.py --cache <dir> [--shoot X] [--limit N] [--workers 6]
-                             [--stage all|iqa|half|content]
+                             [--stage all|iqa|half|content|person] [--retry-failed]
 """
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sqlite3
@@ -201,7 +205,28 @@ def ensure_table(con):
     for name, typ in COLUMNS:
         if name not in have:
             con.execute(f"ALTER TABLE features ADD COLUMN {name} {typ}")
+    con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")   # as rawscreener
     con.commit()
+
+
+IQA_FAILED = "features_iqa_failed"     # meta key: JSON list of photo ids the iqa stage failed on
+
+
+def iqa_failed(con):
+    r = con.execute("SELECT v FROM meta WHERE k=?", (IQA_FAILED,)).fetchone()
+    return set(json.loads(r[0])) if r and r[0] else set()
+
+
+def save_iqa_failed(con, ids):
+    con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", (IQA_FAILED, json.dumps(sorted(ids))))
+
+
+def report_skipped(con, stage, where, params, cond, extra=()):
+    """Print how many earlier failures of `stage` (rows matching cond) this run skips."""
+    n = con.execute(f"""SELECT COUNT(*) FROM photos p LEFT JOIN features f ON f.id=p.id
+                        WHERE {where} AND {cond}""", (*params, *extra)).fetchone()[0]
+    if n:
+        print(f"features: {stage}: skipping {n} frames that failed before (--retry-failed retries them)")
 
 
 def upsert(con, pid, vals: dict):
@@ -775,12 +800,32 @@ class PersonDetector:
         return res
 
 
-def run_person_detect(con, where, params, lim):
-    """pass A: Keypoint R-CNN on every cached preview without pdet_v; GPU, main process."""
+def _person_failed(con, pid, marker, dt):
+    """Record a pass A (marker pdet_v) / pass B (person_v) failure: marker 0, so the frame is
+    not retried on every run, and no person columns or rows of an earlier run survive."""
+    vals = {c: None for c in P_AGG_COLS}
+    vals["person_v"] = 0.0 if marker == "person_v" else None
+    if marker == "pdet_v":
+        vals.update(pdet_v=0.0, t_pdet_f=dt)
+        con.execute("DELETE FROM persons WHERE id=?", (pid,))
+    else:
+        vals["t_person_f"] = dt
+        con.execute("UPDATE persons SET role=NULL, catch=NULL WHERE id=?", (pid,))
+    upsert(con, pid, vals)
+
+
+def run_person_detect(con, where, params, lim, retry=False):
+    """pass A: Keypoint R-CNN on every cached preview without pdet_v; GPU, main process.
+    pdet_v=0 marks a failure (unreadable preview / detector error), skipped unless retry."""
     from concurrent.futures import ThreadPoolExecutor
+    if retry:
+        cond = "(f.pdet_v IS NULL OR f.pdet_v < ?)"
+    else:
+        cond = "(f.pdet_v IS NULL OR (f.pdet_v > 0 AND f.pdet_v < ?))"
+        report_skipped(con, "person pass A", where, params, "f.pdet_v = 0")
     work = list(con.execute(
         f"""SELECT p.id, p.prev_cache, p.orient FROM photos p LEFT JOIN features f ON f.id=p.id
-            WHERE {where} AND (f.pdet_v IS NULL OR f.pdet_v < ?) ORDER BY p.id{lim}""",
+            WHERE {where} AND {cond} ORDER BY p.id{lim}""",
         (*params, PDET_V)))
     print(f"features: person pass A (detect) {len(work)} to do")
     if not work:
@@ -800,10 +845,20 @@ def run_person_detect(con, where, params, lim):
             for r, im in zip(bt, imgs):
                 if im is None:
                     err += 1
+                    since += 1
                     print(f"  person FAIL {r[0]}: unreadable preview")
+                    _person_failed(con, r[0], "pdet_v", None)
             if not good:
                 continue
-            dets = det([im for _, im in good])
+            try:
+                dets = det([im for _, im in good])
+            except Exception as e:
+                for r, _ in good:
+                    err += 1
+                    since += 1
+                    print(f"  person FAIL {r[0]}: {type(e).__name__}: {e}")
+                    _person_failed(con, r[0], "pdet_v", None)
+                continue
             dt = (time.time() - tb) / len(good)
             for (r, _), D in zip(good, dets):
                 pid = r[0]
@@ -995,15 +1050,21 @@ def classify_frame(con, pid):
     upsert(con, pid, vals)
 
 
-def run_person(con, where, params, lim, workers):
+def run_person(con, where, params, lim, workers, retry=False):
     """--stage person: pass A (GPU detect) then pass B (CPU head sharpness + classification).
-    Frames whose persons all have head sharpness already are only re-classified (no decode)."""
+    Frames whose persons all have head sharpness already are only re-classified (no decode).
+    person_v=0 marks a failed half decode, skipped unless retry."""
     from concurrent.futures import as_completed
     ensure_persons(con)
-    run_person_detect(con, where, params, lim)
+    run_person_detect(con, where, params, lim, retry)
+    if retry:
+        cond = "(f.person_v IS NULL OR f.person_v < ?)"
+    else:
+        cond = "(f.person_v IS NULL OR (f.person_v > 0 AND f.person_v < ?))"
+        report_skipped(con, "person pass B", where, params, "f.pdet_v > 0 AND f.person_v = 0")
     todo = list(con.execute(
         f"""SELECT p.id, p.src_path FROM photos p JOIN features f ON f.id=p.id
-            WHERE {where} AND f.pdet_v IS NOT NULL AND (f.person_v IS NULL OR f.person_v < ?)
+            WHERE {where} AND f.pdet_v > 0 AND {cond}
             ORDER BY p.id{lim}""", (*params, PERSON_V)))
     need = {pid for (pid,) in con.execute("SELECT DISTINCT id FROM persons WHERE head_src IS NULL")}
     decode = [(pid, src) for pid, src in todo if pid in need]
@@ -1024,7 +1085,7 @@ def run_person(con, where, params, lim, workers):
                 if e:
                     err += 1
                     print(f"  person FAIL {pid}: {e}")
-                    upsert(con, pid, {"person_v": 0.0, "t_person_f": dt})
+                    _person_failed(con, pid, "person_v", dt)
                 else:
                     con.executemany("UPDATE persons SET head_lap=?, head_src=? WHERE id=? AND k=?",
                                     [(l if math.isfinite(l) else None, s, pid, k) for k, l, s in res])
@@ -1060,12 +1121,16 @@ def run_person(con, where, params, lim, workers):
 # driver
 # ===========================================================================
 
-def run_content(con, where, params, lim, workers):
-    """content stage: own process pool (mediapipe per worker), resumable on content_v."""
+def run_content(con, where, params, lim, workers, retry=False):
+    """content stage: own process pool (mediapipe per worker), resumable on content_v
+    (content_v=0 = failed decode, skipped unless retry)."""
     from concurrent.futures import as_completed
+    if not retry:
+        report_skipped(con, "content", where, params, "f.content_v = 0")
     work = list(con.execute(
         f"""SELECT p.id, p.src_path FROM photos p LEFT JOIN features f ON f.id=p.id
-            WHERE {where} AND (f.content_v IS NULL OR (f.content_v = 1 AND (f.people_v IS NULL OR f.people_v < ?)))
+            WHERE {where} AND (f.content_v IS NULL OR (f.content_v = 1 AND (f.people_v IS NULL OR f.people_v < ?))
+                              {"OR f.content_v = 0" if retry else ""})
             ORDER BY p.id{lim}""", (*params, PEOPLE_V)))
     print(f"features: content {len(work)} to do ({workers} workers)")
     if not work:
@@ -1111,6 +1176,8 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=6, help="half-decode processes")
     ap.add_argument("--stage", choices=["all", "iqa", "half", "content", "person"], default="all",
                     help="all = iqa + half; content / person run only when asked for explicitly")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="also retry frames a stage failed on before (unreadable preview / RAW)")
     a = ap.parse_args(argv)
 
     db = os.path.join(a.cache, "index.sqlite")
@@ -1126,21 +1193,32 @@ def main(argv=None):
         where += " AND p.shoot=?"
         params.append(a.shoot)
     lim = f" LIMIT {int(a.limit)}" if a.limit else ""
+    retry = a.retry_failed
     if a.stage == "content":
-        return run_content(con, where, params, lim, a.workers)
+        return run_content(con, where, params, lim, a.workers, retry)
     if a.stage == "person":
-        return run_person(con, where, params, lim, a.workers)
+        return run_person(con, where, params, lim, a.workers, retry)
     iqa_work = half_work = []
+    failed = iqa_failed(con)          # iqa failures (no marker column; see IQA_FAILED)
     if a.stage in ("all", "iqa"):
+        skip = "[]" if retry else json.dumps(sorted(failed))
+        if not retry:
+            report_skipped(con, "iqa", where, params,
+                           "f.topiq_nr IS NULL AND p.id IN (SELECT value FROM json_each(?))", (skip,))
         iqa_work = list(con.execute(
             f"""SELECT p.id, p.prev_cache, p.orient FROM photos p
                  LEFT JOIN features f ON f.id=p.id
-                WHERE {where} AND f.topiq_nr IS NULL ORDER BY p.id{lim}""", params))
+                WHERE {where} AND f.topiq_nr IS NULL
+                  AND p.id NOT IN (SELECT value FROM json_each(?)) ORDER BY p.id{lim}""",
+            (*params, skip)))
     if a.stage in ("all", "half"):
+        if not retry:
+            report_skipped(con, "half", where, params, "f.half_ok = 0")
         half_work = list(con.execute(
             f"""SELECT p.id, p.src_path FROM photos p
                  LEFT JOIN features f ON f.id=p.id
-                WHERE {where} AND (f.half_ok IS NULL OR (f.half_ok = 1 AND f.eyes_v IS NULL))
+                WHERE {where} AND (f.half_ok IS NULL OR (f.half_ok = 1 AND f.eyes_v IS NULL)
+                                   {"OR f.half_ok = 0" if retry else ""})
                 ORDER BY p.id{lim}""", params))
     print(f"features: iqa {len(iqa_work)} to do, half {len(half_work)} to do "
           f"({a.workers} decode workers)")
@@ -1209,9 +1287,16 @@ def main(argv=None):
                     st[0] += 1
                     st[3] += vals["t_iqa_f"]
                     since_commit += 1
+                    if pid in failed:          # a --retry-failed success
+                        failed.discard(pid)
+                        save_iqa_failed(con, failed)
                 except Exception as e:
                     st[1] += 1
                     print(f"  iqa FAIL {pid}: {type(e).__name__}: {e}")
+                    upsert(con, pid, {**dict.fromkeys(IQA.NAMES), "t_iqa_f": time.time() - ti})
+                    failed.add(pid)
+                    save_iqa_failed(con, failed)
+                    since_commit += 1
                 if k % 25 == 0:
                     drain()
                 if st[0] and st[0] % 500 == 0:
