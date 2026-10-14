@@ -12,6 +12,8 @@ to image files, sidecars or Lightroom.
 
 Keys:  <- -> frame   up/down scene   P pick   X reject   U clear   0-5 your stars
        A accept the model's delete suggestions for this scene (your own marks win)
+       Stars and pick are independent (5 on your own reject keeps the reject), except on a frame
+       rejected only by A: rating it clears that copied reject -- only X confirms a delete.
        Z zoom 1:1 at centre (or click the image)   C compare with the group's best
        G next scene with a group   F toggle "hide deletable"
        K change the scene's category (portrait -> documentary -> landscape); the shoot is re-culled
@@ -119,7 +121,10 @@ class Store:
         # own threads, and a read-then-write lets a quick P then 5 lose the pick
         r = c.execute("""INSERT INTO marks(id,pick,stars,ts,source) VALUES(:id,COALESCE(:pick,0),:stars,:ts,'user')
                          ON CONFLICT(id) DO UPDATE SET
-                           pick = COALESCE(:pick, marks.pick),
+                           -- stars alone on an accepted model delete drop that reject: rating a
+                           -- frame must not confirm a delete the user never chose (X does)
+                           pick = CASE WHEN :pick IS NOT NULL THEN :pick
+                                       WHEN marks.source = 'accept' THEN 0 ELSE marks.pick END,
                            stars = CASE WHEN :clr THEN NULL ELSE COALESCE(:stars, marks.stars) END,
                            ts = excluded.ts, source = 'user'
                          RETURNING pick, stars""",
