@@ -32,12 +32,12 @@ Lightroom is running, and nothing is ever written back to it.
 | Stage | Command | What it does |
 |---|---|---|
 | S0 | `index [--shoot D] [--limit N]` | worklist + captureTime from the catalog (no NAS walk); keyed by (shoot, basename); for an ARW/DNG twin the DNG is the catalog identity, the pixels come from the ARW |
-| S1/S2 | `preview [--limit N]` | header-only read of the embedded JPEG into the cache |
+| S1/S2 | `preview [--limit N]` | header-only read of the embedded JPEG into the cache; also redoes rows whose extractor version is older, whose source file changed or whose preview is a 512×448 tile, and clears everything computed from the old pixels when they change |
 | S3 | `cv` | Laplacian variance, highlight/shadow clipping |
 | S4 | `embed [--limit N] [--batch 16]` | DINOv2-S embeddings of previews |
 | S4b | `bursts [--gap 2.0] [--cos 0.55]` | burst grouping by captureTime gap + cosine |
 | S5 | `score wide` | nima / aesthetics on previews — ranks **within a burst** only |
-| — | `finalize [--frac 0.15]` | pick finalists per burst, rank in burst |
+| — | `finalize [--frac 0.15]` | finalists for S6: a budget of ceil(frac × in-burst frames), each burst keeping its best frame first — on this library the floor dominates (973 of 3,651 = 26.7% at 0.15) |
 | S6 | `score final` | `rawpy` half_size re-read of finalists: focus + IQA |
 | S7 | `vlm [--limit 20] [--model ...]` | placeholder, off by default; runs nothing yet |
 | S8 | `xmp [--write] [--force] [--limit N]` | sidecars for finalists (dry run by default) |
@@ -86,8 +86,10 @@ on DNG, 1.05× on ARW), so never threshold on them — rank within bursts only.
 | S6 half_size decode | ~0.3 s ARW / ~1.2 s DNG (full decode 1.2 / 2.1 s — no ranking gain) |
 | NAS | header reads 69 files/s with 16 threads (55 at 8, 13 serial); 13,075 previews in 297 s |
 
-The preview is taken from the ARW when a DNG twin exists, for resolution. (On 24 twins the DNG
-preview actually tracked full-decode rankings slightly better for nima — provisional.) LR DNGs
+The preview is taken from the ARW when a DNG twin exists, for resolution; S0 finds the ARW on
+disk even when only the DNG is in the catalog (455 such twins in 2025, all in 2025-05-17 — they
+were scored on the DNG preview until 2026-10-15). (On 24 twins the DNG preview actually tracked
+full-decode rankings slightly better for nima — provisional.) LR DNGs
 also contain 512×448 JPEG *tiles*; the extractor skips any size that occurs 3+ times in a file.
 
 ## Working from the NAS
@@ -150,13 +152,16 @@ near-duplicate group. Frames with no comparable sibling are "single shots".
 **Categories** (`tools/category.py`). Each scene is a *portrait*, *documentary* (street, stage,
 events, group photos, still life) or *landscape*: CLIP ViT-B/16 zero-shot on the preview (best
 prompt per category), then the majority of the scene. 57/60 right on 60 2025 frames labelled by
-the agent (in-sample: the prompts were tuned on them; a person-box rule got 51/60 — it called
-stage talks and group photos portraits). They route the cull:
+the agent (in-sample: the prompts were tuned on them; unchanged by the twin-preview fix; a
+person-box rule got 51/60 — it called stage talks and group photos portraits). They route the cull:
 
 | Category | What the cull does |
 |---|---|
 | portrait | everything below: near-duplicate groups, suggested deletes, eyes/exposure checks |
 | documentary, landscape | **only out-of-focus frames are marked** (focus reject or focus check); no groups, no other flags |
+
+A frame `category.py` has not seen yet is **uncategorised**: it gets the conservative treatment
+(out-of-focus marks only) and `cull run` warns until you run cull → category → cull.
 
 Stars and the N/100 score are shown for every category. A wrong category: press `K` in the viewer
 on that scene (cycles portrait → documentary → landscape, stored as manual and never
@@ -171,20 +176,24 @@ get 1★ 🗑 when its group has a clearly better frame.
 |---|---|
 | 5 / 4 / 3 / 2 | own quality: shoot percentile of topiq_nr + musiq — top 10% / 35% / 70% / rest. Group members are capped one below their group's best (min 2) |
 | 2 ⚠ check | single shot with a possible flaw (focus? eyes? exposure?) and nothing to compare it with — look, never auto-deleted |
-| 1 🗑 | **suggested delete**: a confirmed flaw (much softer than a same-composition sibling, eyes closed while open in a sibling, or > 1.5 stops off the burst's median brightness), or a group member whose score (quality − focus penalty) is ≥ 0.20 below the group's best |
+| 1 🗑 | **suggested delete**: a confirmed flaw (much softer than a same-composition sibling, eyes closed while open in a sibling, or > 1 stop off the median brightness of its same-composition siblings — a rule that has never fired on 3,651 frames, because the half-decode brightness is auto-brightened by rawpy), or a group member whose score (quality − focus penalty) is ≥ 0.20 below the group's best |
 
-Validation on 2025 (3,651 frames; 1,784 portrait / 666 documentary / 1,201 landscape): 168
-suggested deletes (5%) — before the category routing, 340 (9%); 0 of the user's 28 exported/edited
-frames among them (1 before — the margin was chosen to keep this near zero, so it is a tuning
-constraint, not a test); where a suggestion hit one frame of a pair the user judged, the user kept the
-other in 6/7 loop pairs and 4/5 random test pairs (the same pairs the score was selected on). Marking *every* non-best group member instead
+Validation on 2025 (3,651 frames; 1,787 portrait / 663 documentary / 1,201 landscape, re-run
+2026-10-15 after the twin-preview fix): 196 suggested deletes (5%) — before the category routing,
+340 (9%); 0 of the user's 28 exported/edited frames among them (the margin was chosen to keep this
+near zero, so it is a tuning constraint, not a test); where a suggestion hit one frame of a pair
+the user judged, the user kept the other in 5/7 decided pairs (4/5 of them random test pairs —
+the same pairs the score was selected on). Marking *every* non-best group member instead
 hit 12 of 28 exported frames at chance agreement — the model cannot pick among near-equals.
 
 **Viewer keys:** ←/→ frame, ↑/↓ scene, `P` pick, `X` reject, `U` clear (removes your mark, so
-the model's suggestion applies again), `0`–`5` your stars, `A` accept the model's delete
-suggestions for the scene (your own marks win), `Z`/click 1:1 zoom from the half decode, `C`
-compare with the group's best, `G` next scene with a group, `F` hide suggested deletes, `K`
-change the scene's category (re-culls the shoot with the thresholds of your last `cull.py run`).
+the model's suggestion applies again), `0`–`5` your stars (rating a frame that is on the delete
+list only because you pressed `A` takes it off again — only `X` confirms a delete; stars on your
+own reject keep it), `A` accept the model's delete suggestions for the scene (your own marks win;
+accepted deletes follow the model, so a re-cull drops any it no longer suggests), `Z`/click 1:1
+zoom from the half decode, `C` compare with the group's best, `G` next scene with a group, `F`
+hide suggested deletes, `K` change the scene's category (re-culls the shoot with the thresholds of
+your last `cull.py run`). Keys held with Ctrl/Alt/Cmd are ignored.
 Exports: your picks, or the delete list (your rejects + suggestions you did not override) as
 plain file paths; the delete list names **both** files of an ARW/DNG twin, the others name the
 catalog identity (the DNG). Your marks live only in the index (table `marks`).
@@ -200,14 +209,17 @@ the stars.
 from your own viewer marks: pairs inside a scene you rated differently (pick vs reject, or
 different stars). Marks copied from the model with `A` are excluded. It is **shown only once you
 have >= 100 such pairs AND it beats the model score on the random test set** (`label --test`);
-otherwise the viewer says why it is off. When on, the badge shows `personal N/100` (rank inside
+otherwise the viewer says why it is off (`37 of 100 pairs`, `no random test pairs yet`, or
+`test accuracy X% vs baseline Y%`). When on, the badge shows `personal N/100` (rank inside
 the scene).
 
 **Colour management.** The embedded previews carry no ICC profile; the RAW header says what
 they are: the A7R3 ARWs here are **Adobe RGB** (EXIF ColorSpace uncalibrated + Interop R03),
-Lightroom DNG previews are sRGB. `rawscreener.py colorspace` records it (`photos.prev_cs`) and
-caches an sRGB copy of each Adobe RGB preview, so all scoring sees correct sRGB (models are
-trained on sRGB). The viewer sends Adobe RGB previews **unconverted, tagged Adobe RGB** and all
+Lightroom DNG previews are sRGB. `preview` records it (`photos.prev_cs`) and caches an sRGB copy
+of each Adobe RGB preview, so all scoring sees correct sRGB (models are trained on sRGB);
+`rawscreener.py colorspace` backfills old rows and, like a preview redo, clears every result
+computed from the old pixels (bursts, finalists, features, persons, category except manual
+labels, cull). The viewer sends Adobe RGB previews **unconverted, tagged Adobe RGB** and all
 else tagged sRGB, so Edge/Chrome map them to the Windows display profile (`--display srgb`
 converts everything instead). Windows has no usable Adobe RGB profile here, so
 `tools/iccprofiles.py` builds one (verified against LittleCMS). Open `/colortest` in the viewer to
@@ -243,13 +255,16 @@ $PY tools/activelearn.py --cache C --weak C/weak_labels.json fit            # wr
 |---|---|---|
 | `iqa` | `topiq_nr` | topiq_nr, musiq, clipiqa on the preview (GPU) |
 | `half` | `half_ok`, `eyes_v` | half-size Laplacian focus (whole, 4×4 tiles, sharpest tile position), face count/size, face-crop focus, **eye-patch focus** (`lapvar_eye_max/min`), exposure clipping, subject-position proxy |
-| `content` | `content_v`, `people_v` | for the main face ≥ 250 px: gaze, head yaw/pitch, blink, EAR (mediapipe FaceLandmarker); companions / bystanders / bystander eye-catch; occluder proxy |
+| `content` | `content_v`, `people_v` (3) | for the **largest** face ≥ 250 px — the same face the `half` stage's eye patches use: gaze, head yaw/pitch, blink, EAR (mediapipe FaceLandmarker); occluder proxy. Only the shelved companion / bystander columns use the focus-chosen subject |
 | `person` | `pdet_v`, `person_v` | Keypoint R-CNN people on the preview (table `persons`), head sharpness on the half decode, main subject = person in focus, companions vs unrelated bystanders (`p_*`) |
 
 `--stage all` runs `iqa` + `half`; `content` and `person` run only when asked. Every stage is
-resumable.
+resumable and writes its full column set on every run (NULL for what it did not compute).
+Failures are recorded (`half_ok` / `content_v` / `pdet_v` / `person_v` = 0; iqa in
+`meta['features_iqa_failed']`), skipped with a printed count, and retried only with
+`--retry-failed`.
 
-**Feature freeze (2026-10-14).** ~60 columns against ~106 decided pairs. Both companion/bystander
+**Feature freeze (2026-10-14).** ~60 columns against 183 decided pairs. Both companion/bystander
 heuristics are stored but **shelved** (`activelearn.SHELVED`, excluded from the model): the
 face-based one picks the wrong main subject; the person-based one gets the main subject right in
 8 of 12 hard cases but the companion/bystander split in only ~4 (group photos, shallow-focus
@@ -283,8 +298,10 @@ Immich is deliberately not a source.
   the pairs the model finds hardest, so accuracy on those understates progress. Label a test set
   once with `label --test 60`: uniformly random within-burst pairs, never trained on or re-asked;
   `curve` and `fit` then report `acc_test` next to the unlabelled prior.
-- The linear model chooses its L2 strength by 5-fold CV inside every fit (heavy shrinkage won at
-  142 pairs: the signal is weak and spread over many columns).
+- The linear model chooses its L2 strength by 5-fold CV inside every fit, folded by burst so
+  pairs sharing frames never straddle train and test; too-similar ties are trained on but never
+  scored. (With pair-level folds heavy shrinkage had won; by burst the choice is l2=2 at 59%
+  burst-CV accuracy — informational, the ranker is shelved.)
 - **Budget:** the user agreed with themselves on 75% of repeated hard pairs, i.e. ~30% effectively
   random answers. Simulated at that noise, the loop plateaus around **500 decided pairs** (~83%
   burst-pick accuracy vs ~75% for random pairs). `curve` reports the real number from your answers.
