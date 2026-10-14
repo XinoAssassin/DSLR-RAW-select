@@ -115,15 +115,19 @@ class Store:
             c.commit()
             c.close()
             return {"id": pid, "pick": 0, "mystars": None, "marked": 0}
-        cur = c.execute("SELECT pick, stars FROM marks WHERE id=?", (pid,)).fetchone()
-        p0, s0 = (cur["pick"], cur["stars"]) if cur else (0, None)
-        p1 = p0 if pick is None else pick
-        s1 = None if clear_stars else (s0 if stars is None else stars)
-        c.execute("INSERT OR REPLACE INTO marks(id,pick,stars,ts,source) VALUES(?,?,?,?,'user')",
-                  (pid, p1, s1, time.time()))
+        # one UPSERT that touches only the columns this request carries: requests run on their
+        # own threads, and a read-then-write lets a quick P then 5 lose the pick
+        r = c.execute("""INSERT INTO marks(id,pick,stars,ts,source) VALUES(:id,COALESCE(:pick,0),:stars,:ts,'user')
+                         ON CONFLICT(id) DO UPDATE SET
+                           pick = COALESCE(:pick, marks.pick),
+                           stars = CASE WHEN :clr THEN NULL ELSE COALESCE(:stars, marks.stars) END,
+                           ts = excluded.ts, source = 'user'
+                         RETURNING pick, stars""",
+                      {"id": pid, "pick": pick, "stars": None if clear_stars else stars,
+                       "clr": int(bool(clear_stars)), "ts": time.time()}).fetchone()
         c.commit()
         c.close()
-        return {"id": pid, "pick": p1, "mystars": s1, "marked": 1}
+        return {"id": pid, "pick": r["pick"], "mystars": r["stars"], "marked": 1}
 
     def accept_deletes(self, scene):
         """Copy the model's delete suggestions of one scene into the user's marks, without
