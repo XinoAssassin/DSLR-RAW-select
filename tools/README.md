@@ -62,11 +62,11 @@ default and `--write` turns it off.
 ## S6 is on by default — do not skip it
 
 `run` always ends with the S6 half_size re-read. `--skip-final` exists but is discouraged:
-the embedded preview is **blind to misfocus below ~1.5 full-res px** (measured focus
-sensitivity at σ=1.0 full-res px: 0.350 on half_size vs 1.000 — i.e. no change — on the
-preview). Without S6 the ranking is a sharpness-blind ordering. Preview scores also shift
-absolute quality thresholds (BRISQUE 48.1 preview vs 20.8 full decode), so never threshold on
-them — rank within bursts only.
+the embedded preview is **blind to slight misfocus** — native Laplacian on the preview does not
+react until ~2 full-res px of blur (median ratio at σ=1.0: 0.350 on half_size vs 1.000 — no
+change — on the preview; n=426). Without S6 the ranking is a sharpness-blind ordering. Preview
+scores also shift absolute values, mostly on Lightroom-DNG previews (BRISQUE preview/full 1.84×
+on DNG, 1.05× on ARW), so never threshold on them — rank within bursts only.
 
 ## XMP safety
 
