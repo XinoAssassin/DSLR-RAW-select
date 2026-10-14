@@ -53,12 +53,16 @@ sys.path.insert(0, HERE)
 import rawscreener as rs  # noqa: E402
 
 # Raw per-image columns taken from `photos`. Anything numeric in `features` is added on top.
-PHOTO_COLS = ["iqa_prev", "aes_prev", "lapvar_prev", "clip_hi_prev", "clip_lo_prev",
-              "mean_prev", "iqa_half", "lapvar_half"]
+PHOTO_COLS = ["iqa_prev", "aes_prev", "lapvar_prev", "clip_hi_prev", "clip_lo_prev", "mean_prev"]
+# Never features: timings and image geometry are not quality, and the finalist-only S6 columns
+# (photos.iqa_half / lapvar_half) exist only where the old score was already high -- their mere
+# presence leaks the old ranking. features.py recomputes half-size sharpness for every frame.
+EXCLUDE = {"iqa_half", "lapvar_half", "aes_half", "mean_half_photos", "t_iqa_f", "t_half_f",
+           "half_ok", "half_w", "half_h"}
 # Columns that are monotone "higher is better" quality judgements; the prior averages these.
 # Only those present are used. Heavy-tailed sharpness values are log-transformed first.
 PRIOR_COMPONENTS = ["iqa_prev", "aes_prev", "topiq_nr", "musiq", "clipiqa",
-                    "lapvar_half_tile_max", "lapvar_half_log", "lapvar_half"]
+                    "lapvar_half_tile_max", "lapvar_half_log"]
 LOG_COLS = {"lapvar_prev", "lapvar_half"}
 LOWER_IS_BETTER = {"clip_hi_prev", "clip_lo_prev", "brisque"}
 
@@ -98,7 +102,8 @@ class Data:
         has_feat = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='features'").fetchone()
         if has_feat:
             for _, name, typ, *_ in con.execute("PRAGMA table_info(features)"):
-                if name != "id" and (typ or "").upper() in ("REAL", "INTEGER", "NUMERIC", ""):
+                if (name != "id" and name not in EXCLUDE and not name.startswith("t_")
+                        and (typ or "").upper() in ("REAL", "INTEGER", "NUMERIC", "")):
                     feat_cols.append(name)
         sel = ", ".join([f"p.{c}" for c in PHOTO_COLS] + [f"f.{c}" for c in feat_cols])
         join = "LEFT JOIN features f ON f.id = p.id" if has_feat else ""
@@ -137,6 +142,8 @@ class Data:
         self.z, self.pct = self._within_burst()
 
     def _within_burst(self):
+        import warnings
+        warnings.filterwarnings("ignore", category=RuntimeWarning)
         z = np.zeros_like(self.raw)
         pct = np.full_like(self.raw, 0.5)
         for idx in self.groups.values():
@@ -460,6 +467,22 @@ def weak_hits(data: Data, s, path, min_weight=0.8):
     return {"n": len(rr), "mrr": float(np.mean(rr)), "top1": float(np.mean(hits))}
 
 
+def weak_report(data: Data, path, scores):
+    """Top-1 / MRR of weak positives under several scorings, plus the random baseline."""
+    out = {}
+    for name, sc in scores.items():
+        out[name] = weak_hits(data, sc, path)
+    labels = json.load(open(path, encoding="utf-8")).get("labels", [])
+    key = {(sh, b): k for k, (sh, b) in enumerate(zip(data.shoot, data.base))}
+    sizes = [len(data.groups[data.burst[key[(L["shoot"], L["base"])]]])
+             for L in labels if L.get("label") == 1 and float(L.get("weight", 0)) >= 0.8
+             and (L["shoot"], L["base"]) in key and data.burst[key[(L["shoot"], L["base"])]] in data.groups]
+    if sizes:
+        out["random (chance)"] = {"n": len(sizes), "top1": float(np.mean([1 / n for n in sizes])),
+                                  "mrr": float(np.mean([np.mean([1 / r for r in range(1, n + 1)]) for n in sizes]))}
+    return out
+
+
 def learning_curve(data: Data, upairs, wpairs, steps=None, test_frac=0.25, kind="auto"):
     """Fit on the first n user decisions (+ weak), test on the LAST test_frac of decisions."""
     n_all = len(upairs)
@@ -726,7 +749,7 @@ def fit_model(con, data, weak, weak_scale, n_boot=5, upto=None, kind="auto"):
     return m, up, wp, npos
 
 
-def cmd_prior(con, data):
+def cmd_prior(con, data, weak=None):
     s, comps = data.prior_scores()
     sizes = [len(v) for v in data.groups.values()]
     print(f"prior: {len(data.ids)} frames in {len(data.groups)} bursts with >=2 frames "
@@ -743,6 +766,15 @@ def cmd_prior(con, data):
         print("    " + "".join(f"{c[:10]:>11}" for c in comps))
         for i, c in enumerate(comps):
             print(f"    {c[:10]:<10}" + "".join(f"{R[i, j]:>11.2f}" for j in range(len(comps))))
+    if weak:
+        sc = {"fused prior": s}
+        for c in data.cols:
+            sc[c] = data.z[:, data.cols.index(c)]
+        rep = weak_report(data, weak, sc)
+        print("prior: how often each scoring puts the user's exported/edited frame (w>=0.8) first in its burst:")
+        for name, r in sorted(rep.items(), key=lambda kv: -(kv[1] or {"mrr": -1})["mrr"]):
+            if r:
+                print(f"    {name:<24} top-1 {r['top1']:>5.0%}   MRR {r['mrr']:.2f}   (n={r['n']})")
 
 
 def cmd_select(con, data, args, model=None):
@@ -937,7 +969,7 @@ def main(argv=None):
     if not len(data.groups):
         sys.exit("no bursts with >= 2 frames in the index (run rawscreener `run` first)")
     if a.cmd == "prior":
-        cmd_prior(con, data)
+        cmd_prior(con, data, a.weak)
     elif a.cmd == "select":
         cmd_select(con, data, a)
     elif a.cmd == "label":
