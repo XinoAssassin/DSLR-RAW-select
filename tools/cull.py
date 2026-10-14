@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS cull (
   suggest REAL,                  -- within-group quality z (topiq_nr + musiq) used for the 4-star pick
   scene   TEXT,                  -- scene id: frames chained by time gap and visual similarity
   quality REAL,                  -- own quality: mean shoot-percentile of topiq_nr and musiq (0..1)
-  deletable INTEGER DEFAULT 0    -- model suggests deleting: confirmed flaw, or a worse near-duplicate
+  deletable INTEGER DEFAULT 0,   -- model suggests deleting: confirmed flaw, or a worse near-duplicate
+  category TEXT                  -- portrait | documentary | landscape (tools/category.py)
 );
 """
 
@@ -77,7 +78,7 @@ def ensure_schema(con):
     con.executescript(SCHEMA)
     have = {r[1] for r in con.execute("PRAGMA table_info(cull)")}
     for col, typ in (("stars", "INTEGER"), ("suggest", "REAL"), ("scene", "TEXT"),
-                     ("quality", "REAL"), ("deletable", "INTEGER")):
+                     ("quality", "REAL"), ("deletable", "INTEGER"), ("category", "TEXT")):
         if col not in have:
             con.execute(f"ALTER TABLE cull ADD COLUMN {col} {typ}")
     con.commit()
@@ -175,9 +176,13 @@ def load(con, shoot=None):
         args.append(shoot)
     cols = ["id", "shoot", "base", "burst", "ctime", "emb", "tile", "eye", "lm_fit", "blink", "yaw", "whole",
             "face_px", "fcx", "fcy", "mean", "clip_hi", "topiq", "musiq"]
+    cats = {}
+    if con.execute("SELECT name FROM sqlite_master WHERE name='category'").fetchone():
+        cats = dict(con.execute("SELECT id, cat FROM category"))
     rows = []
     for r in con.execute(q, args):
         d = dict(zip(cols, r))
+        d["cat"] = cats.get(d["id"]) or "portrait"
         e = np.frombuffer(d["emb"], np.float32) if d["emb"] else None
         d["emb"] = e / np.linalg.norm(e) if e is not None and np.linalg.norm(e) > 0 else None
         rows.append(d)
@@ -341,6 +346,23 @@ def absolute_checks(rows, res, scenes):
     return n
 
 
+def only_focus(rows, res):
+    """Documentary and landscape frames are not culled for taste (user, 2026-10-14): only the bad
+    ones are marked, i.e. out of focus. Drop near-duplicate groups, the eyes and exposure rules
+    and 'check' flags other than focus for them; keep focus rejects and focus checks."""
+    for r in rows:
+        if r["cat"] == "portrait":
+            continue
+        v = res[r["id"]]
+        reasons = [x for x in (v[1] or "").split(",") if x.startswith("focus")]
+        if v[0] == "reject" and "focus" in reasons:
+            v[0], v[1], v[2] = "reject", "focus", None
+        elif v[0] == "check" and reasons:
+            v[0], v[1], v[2] = "check", ",".join(reasons), None
+        else:
+            v[0], v[1], v[2] = "keep", "", None
+
+
 def cmd_run(con, args):
     ensure_schema(con)
     rows = load(con, args.shoot)
@@ -353,10 +375,12 @@ def cmd_run(con, args):
     for frames in by.values():
         res.update(cull_burst(frames, args.focus_ratio, args.blink, args.sim, args.measure))
     n_check = absolute_checks(rows, res, scenes)
+    only_focus(rows, res)
     stars, suggest, qual, deletable = model_stars(res, rows)
-    con.executemany("""INSERT OR REPLACE INTO cull(id,verdict,reasons,grp,focus,ts,stars,suggest,scene,quality,deletable)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                    [(i, v, rs, g, f, now, stars[i], suggest.get(i), scenes[i], qual[i], deletable[i])
+    catof = {r["id"]: r["cat"] for r in rows}
+    con.executemany("""INSERT OR REPLACE INTO cull(id,verdict,reasons,grp,focus,ts,stars,suggest,scene,quality,deletable,category)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    [(i, v, rs, g, f, now, stars[i], suggest.get(i), scenes[i], qual[i], deletable[i], catof[i])
                      for i, (v, rs, g, f) in res.items()])
     con.executemany("UPDATE photos SET verdict=? WHERE id=?", [(v, i) for i, (v, _, _, _) in res.items()])
     con.commit()
@@ -367,6 +391,10 @@ def cmd_run(con, args):
           f"reject {c['reject']} ({c['reject']/len(res):.0%}), check {c['check']}, "
           f"choose-from-group {c['choose']} in {len(groups)} groups, keep {c['keep']}")
     print(f"cull: reject reasons {dict(why)}")
+    cc = Counter((r["cat"], res[r["id"]][0]) for r in rows)
+    for cat in ("portrait", "documentary", "landscape"):
+        if any(cc[(cat, v)] for v in ("reject", "check", "choose", "keep")):
+                print(f"cull: {cat:<12} " + ", ".join(f"{v} {cc[(cat, v)]}" for v in ("reject", "check", "choose", "keep") if cc[(cat, v)]))
     print(f"cull: model stars {dict(sorted(Counter(stars.values()).items()))}; "
           f"deletable {sum(deletable.values())} ({sum(deletable.values())/len(res):.0%})")
 
