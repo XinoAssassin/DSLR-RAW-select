@@ -18,7 +18,7 @@ log, the environment gotchas, and the next steps.
 
 | Path | Contents |
 |---|---|
-| `tools/rawscreener.py` | The pipeline, stages S0–S8 (catalog → header previews → cache → CV → embeddings/bursts → IQA → half-size re-read → XMP). |
+| `tools/rawscreener.py` | The pipeline, stages S0–S8 (catalog → header previews → cache → CV → embeddings/bursts → IQA → half-size re-read). S8 XMP is dormant: ARW-only shots, dry run by default; the viewer's lists replaced it. |
 | `tools/features.py` | Per-frame component scores (IQA, half-size focus incl. eye patches, faces, gaze/pose, people). |
 | `tools/cull.py` | **The screening step**: scenes, near-duplicate groups, focus/eyes checks, model stars, suggested deletes. |
 | `tools/category.py` | Portrait / documentary / landscape per scene (CLIP zero-shot); routes how `cull.py` treats a frame. |
@@ -45,7 +45,7 @@ off-the-shelf aesthetics scores were at chance. See `HANDOVER.md` §7–8.
 The single most important technical result:
 
 > The embedded RAW preview (1616×1080, read from a ~1.5 MB header) is good for **ranking and
-> grouping** photos (IQA ρ 0.82–0.92 vs a full decode, burst grouping AUC 0.978), but it is **blind to
+> grouping** photos (IQA ρ 0.75–0.92 vs a full decode, burst grouping AUC 0.978), but it is **blind to
 > slight misfocus** (no response below ~2 full-res px of blur) and **shifts absolute scores**,
 > most of all on Lightroom-DNG previews (BRISQUE 1.84× on DNG, 1.05× on ARW).
 
