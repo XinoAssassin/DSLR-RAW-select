@@ -166,6 +166,13 @@ class Store:
         c.close()
         if rows:
             cull.main(["--cache", os.path.dirname(self.db), "run", "--shoot", rows[0][1]] + flags)
+            # 'accept' rows only cache the model's opinion: once the re-cull stops suggesting a
+            # frame (e.g. a non-portrait scene keeps only focus rejects), its copied reject goes too
+            c = self.con()
+            c.execute("""DELETE FROM marks WHERE source='accept'
+                          AND id NOT IN (SELECT id FROM cull WHERE deletable=1)""")
+            c.commit()
+            c.close()
         return len(rows)
 
     def personal_fit(self):
