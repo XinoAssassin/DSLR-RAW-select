@@ -1,10 +1,10 @@
 # DSLR RAW Screening Assistant — Handover Document
 
-> **Status (2026-10-14): pipeline built in `tools/`; learning the user's taste in progress — see §7 and §8.**
+> **Status (2026-10-14): pipeline built in `tools/`; the working tool is `cull.py` + `category.py` + `viewer.py` (rapid screening, per-category rules). The learned taste ranker is shelved — see §7 and §8.**
 > This document records everything measured so far so work can continue without re-running experiments.
 >
 > Author of experiments: Claude (pi harness). Handover target: Opus (or any successor model).
-> Last updated: session ending 2026-10-13.
+> Last updated: 2026-10-14 (sections 7 and 8; §1–6 are the original 24-image findings, kept as written and corrected in §8.1).
 
 ---
 
@@ -53,8 +53,9 @@ half-size decode only for finalists). It is *not* viable for detecting slight mi
   ```
   Verified working: `torch 2.11.0+cu128`, `arch list` includes `sm_120`, matmul on GPU OK.
   Older cu121/cu124 wheels fail with `no kernel image is available for execution on the device`.
-- **`opencv-python-headless` 5.x removed `cv2.CascadeClassifier`.** Pin to `<5`
-  (`opencv-python-headless==4.14.0.94`) if any classical CV / Haar / objdetect is needed.
+- **`opencv-python-headless` 5.x removed `cv2.CascadeClassifier`.** Only the experiments used
+  Haar; the venv runs 5.0.0 and `tools/` use `FaceDetectorYN` (YuNet). Pin `<5` only to re-run
+  `experiments/`.
 - **MUSIQ / transformer IQA on full 8K images blows up VRAM**: attention tried to allocate
   **39 GB** on a 16 GB card and spilled into system RAM. Always cap the long side before running IQA.
 - Windows bash `/tmp` maps to `C:\Users\phnjs\AppData\Local\Temp` — keep paths explicit.
@@ -174,7 +175,9 @@ def extract_preview(path, head_bytes=2_500_000, min_w=320):
 ```
 
 Validated live over SMB: 10/10 files, ~150–330 ms each, previews decoded cleanly with ffmpeg.
-**`head_bytes=1_000_000` suffices for ARW; `2_500_000` for DNG.**
+**`head_bytes=1_000_000` suffices for ARW; `2_500_000` for DNG.** *(Superseded, §8.1: 34 of
+5,530 ARW have the preview beyond 1 MB and 659 returned non-decodable fragments; `tools/rawscreener.py`
+reads 2.5 MB, keeps the largest decodable JPEG and skips the DNG tile sets.)*
 
 ### 3.3 Extraction-cost table (single file, RTX 5080 box)
 
@@ -254,7 +257,9 @@ Consecutive frames, 6 per burst, top-1 pick agreement between preview and full r
 | musiq (NIMA-like NR) | 0.586 | 2 / 4 |
 | **topiq_nr** | **0.929** | 3 / 4 |
 
-`topiq_nr` is the clear winner for within-burst ranking. Sample here is small (4 bursts).
+`topiq_nr` led here, but the sample is 4 bursts: at n=426 (§8.1) it ranked 4th of 5 on
+ρ(preview, full) (0.818; nima 0.922), and on 24 real bursts the preview's top-1 matched the full
+decode in only 12–15/24 for any metric. Do not read a winner off this table.
 
 ### EXP 3 — embeddings & clustering  (`exp3_embed.py`; **n=24 — superseded by §8.1**: the preview advantage did not replicate)
 
@@ -383,10 +388,12 @@ S6  Re-read FINALISTS at half_size      → this is where real focus/aesthetic c
                                             (~0.3 s ARW / ~1.2 s DNG each under load;
                                             194 ms was a single-file ARW timing)
 S7  VLM only on near-ties               → DROPPED (EXP 6: at chance on hard pairs, blind to focus)
-S8  Write XMP sidecar                   → Lightroom reads directly
+S8  Write XMP sidecar                   → DORMANT: ARW-only shots, dry run; the viewer's
+                                            marks and export lists replaced it (§8.6)
 ```
 
-**Why the funnel matters:** EXP 2b proves preview cannot judge slight misfocus, and EXP 4a shows
+**Why the funnel matters:** the preview cannot judge slight misfocus (§8.1: no response below
+~2 full-res px of blur — the EXP 2b ladder itself was invalid), and EXP 4a shows
 aesthetic top-25% degrades to 67–83%. So: **use the cheap preview for everything wide, then spend
 real decode time on the shortlist.** That inverts the naive "decode everything small" approach and
 is the central design conclusion of this investigation.
@@ -397,7 +404,9 @@ is the central design conclusion of this investigation.
 
 Done since the first handover: NAS re-measured (§8.1), paired dataset rebuilt at n=426 (§8.1),
 EXP 4b/4c/5d answered, EXP 6 (VLM) run and dropped, production pipeline `tools/` built, active
-learning loop running with real user decisions (§8.3), weak labels from all catalog years (§8.4).
+learning loop run with real user decisions (§8.3), weak labels from all catalog years (§8.4),
+random test set and the switch to culling (§8.5), every frame rated in a viewer (§8.6), colour
+management (§8.7), breakdown and gated personal score (§8.8), three categories (§8.9).
 
 **Direction change (user, 2026-10-14):** the tool is for *rapid initial screening* — reject obvious
 flaws inside a burst, then flag near-duplicate groups for manual choice. High precision is not
@@ -489,7 +498,10 @@ library is **not** used (user decision).
 
 ### 8.5 Fixed random test set and the switch to culling (2026-10-14)
 
-- **Test set:** 60 uniformly random within-burst pairs (`label --test`), 41 decided. The model
+- **Test set:** 60 uniformly random within-burst pairs (`label --test`), 41 decided. It has
+  since been used to pick the quality score (§8.6), the delete margin and the personal-score gate
+  (§8.8), so it is a *selection* set now, not a clean held-out one; a final number needs a fresh
+  random batch. The model
   trained on 142 loop-selected decisions: **41–49%**; trained on catalog weak labels only: 59%;
   unlabelled fused prior: 59%; best single scores: topiq_nr 68% (28/41), preview brightness 66%,
   musiq 63% (best-of-43 on 41 pairs — optimistic). The loop's hardest-pair decisions did not
@@ -546,15 +558,17 @@ needed (user).
 User: portraits are culled fully; for documentary/street and landscape only the bad (out-of-focus)
 frames need marking. `tools/category.py` labels each frame by CLIP ViT-B/16 zero-shot (best of
 4–6 prompts per category; still life counts as documentary), then takes the scene majority.
-On 60 hand-labelled 2025 frames (P 30 / L 19 / D 11 — **provisional, n=60**): CLIP 56/60 per
-frame, 57/60 after the scene vote; a person-box heuristic (dominant person = portrait) 51/60 —
-crowds behind a subject and stage talks broke it. 2025 result: portrait 1,784, documentary 666
+On 60 2025 frames labelled by the agent from contact sheets (P 30 / L 19 / D 11 — **in-sample,
+n=60**: the prompts were refined on these same frames, and the user has not checked the labels):
+CLIP 56/60 per frame, 57/60 after the scene vote; a person-box heuristic (dominant person =
+portrait) 51/60 — crowds behind a subject and stage talks broke it. Expect lower accuracy on
+frames the prompts were not tuned on; the viewer's category filter and `K` are the check. 2025 result: portrait 1,784, documentary 666
 (mostly 2025-07-12's stage sessions — checked, not a smoothing artefact), landscape 1,201.
 
 `cull.py` now keeps, for documentary and landscape frames, only focus rejects and focus checks
 (`only_focus`). 2025: reject 31 (portrait 14 / documentary 10 / landscape 7), check 4, 258 groups
 (portrait only); suggested deletes 168 (5%, was 340); 0 of the user's 28 exported frames
-suggested (was 1). Group-photo focus flags were checked at 1:1 — the flagged frames really are
+suggested (was 1) — a constraint the thresholds were tuned to satisfy, not an independent result. Group-photo focus flags were checked at 1:1 — the flagged frames really are
 softer than their best sibling. Wrong categories are fixed per scene with `K` in the viewer
 (`category.manual=1`, survives re-smoothing).
 
