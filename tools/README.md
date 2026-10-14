@@ -137,6 +137,8 @@ auto-marked as deletable. Nothing is written to image files, sidecars or Lightro
 PY=./Scripts/python.exe
 # per shoot: rawscreener run (index/previews/embeddings), features.py (iqa + half; content for eyes)
 $PY tools/cull.py   --cache C run                              # scenes, verdicts, stars, deletable
+$PY tools/category.py --cache C run                            # portrait / documentary / landscape
+$PY tools/cull.py   --cache C run                              # again, so verdicts follow the categories
 $PY tools/cull.py   --cache C report --weak C/weak_labels.json # check against what you kept
 $PY tools/viewer.py --cache C [--host 0.0.0.0] [--port 8770]  # review in the browser
 ```
@@ -144,6 +146,20 @@ $PY tools/viewer.py --cache C [--host 0.0.0.0] [--port 8770]  # review in the br
 **Scenes.** Frames chain into one scene while the capture gap is ≤ 60 s and the frame looks like
 one of the previous few (DINOv2 cos ≥ 0.85). Inside a scene, frames at cos ≥ 0.97 form a
 near-duplicate group. Frames with no comparable sibling are "single shots".
+
+**Categories** (`tools/category.py`). Each scene is a *portrait*, *documentary* (street, stage,
+events, group photos, still life) or *landscape*: CLIP ViT-B/16 zero-shot on the preview (best
+prompt per category), then the majority of the scene. 57/60 right on hand-labelled 2025 frames
+(a person-box rule: 51/60 — it called stage talks and group photos portraits). They route the cull:
+
+| Category | What the cull does |
+|---|---|
+| portrait | everything below: near-duplicate groups, suggested deletes, eyes/exposure checks |
+| documentary, landscape | **only out-of-focus frames are marked** (focus reject or focus check); no groups, no other flags |
+
+Stars and the N/100 score are shown for every category. A wrong category: press `K` in the viewer
+on that scene (cycles portrait → documentary → landscape, stored as manual and never
+overwritten); the shoot is re-culled at once. The category selector filters scenes.
 
 **Model stars + score** (a hint — they track the user only moderately). The viewer shows e.g.
 `★★★★☆ 78`: the **score N/100** is the frame's own quality (shoot percentile of topiq_nr +
@@ -156,15 +172,16 @@ get 1★ 🗑 when its group has a clearly better frame.
 | 2 ⚠ check | single shot with a possible flaw (focus? eyes? exposure?) and nothing to compare it with — look, never auto-deleted |
 | 1 🗑 | **suggested delete**: a confirmed flaw (much softer than a same-composition sibling, or eyes closed while open in a sibling), or a group member whose score (quality − focus penalty) is ≥ 0.20 below the group's best |
 
-Validation on 2025 (3,651 frames): 340 suggested deletes (9%); 1 of the user's 28 exported/edited
-frames among them; where a suggestion hit one frame of a pair the user judged, the user kept the
+Validation on 2025 (3,651 frames; 1,784 portrait / 666 documentary / 1,201 landscape): 168
+suggested deletes (5%) — before the category routing, 340 (9%); 0 of the user's 28 exported/edited
+frames among them (1 before); where a suggestion hit one frame of a pair the user judged, the user kept the
 other in 6/7 loop pairs and 4/5 random test pairs. Marking *every* non-best group member instead
 hit 12 of 28 exported frames at chance agreement — the model cannot pick among near-equals.
 
 **Viewer keys:** ←/→ frame, ↑/↓ scene, `P` pick, `X` reject, `U` clear, `0`–`5` your stars,
 `A` accept the model's delete suggestions for the scene (your own marks win), `Z`/click 1:1 zoom
 from the half decode, `C` compare with the group's best, `G` next scene with a group, `F` hide
-suggested deletes. Exports: your picks, or the delete list (your rejects + suggestions you did not
+suggested deletes, `K` change the scene's category. Exports: your picks, or the delete list (your rejects + suggestions you did not
 override) as plain file paths. Your marks live only in the index (table `marks`).
 
 **Breakdown panel.** Under each frame's rating: technical (topiq_nr + musiq), aesthetic
