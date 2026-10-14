@@ -12,7 +12,6 @@ log, the environment gotchas, and the next steps.
 | [`HANDOVER.md`](HANDOVER.md) | Full findings, experiment log, revised architecture, next steps. **Start here.** |
 | [`ENVIRONMENT.md`](ENVIRONMENT.md) | Verified hardware, pinned versions, install commands, known traps. |
 | [`AGENTS.md`](AGENTS.md) | Conventions for working in this repo (UTF-8, cache hygiene, data locations). |
-| [`PROMPTS.md`](PROMPTS.md) | Ready-to-paste English prompts to start a fresh session, in dependency order. |
 | [`requirements.txt`](requirements.txt) | Python deps, with the cu128 caveat spelled out. |
 
 ## Layout
