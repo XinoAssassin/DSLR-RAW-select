@@ -13,8 +13,9 @@ deliberately conservative -- this is a first screen, not a final selection:
            frames and none of 22 exported ones. (0.35 = ~1 px of blur proved too eager.)
   eyes     a reliably measured face (>= 250 px, landmark fit) with blink >= BLINK_T while another
            frame of the same burst has the same face with open eyes (blink <= 0.3).
-  exposure mean brightness more than EXPO_STOPS stops from the burst median.
-  (focus is compared only between frames of the same composition, DINOv2 cos >= SAME_SHOT)
+  exposure mean brightness more than EXPO_STOPS stops from the median of its same-shot siblings.
+  (focus and exposure are compared only between frames of the same composition, DINOv2
+   cos >= SAME_SHOT)
   groups   among the survivors, frames chained by DINOv2 cosine >= SIM_T form a "choose one"
            group (users answered "too similar" 52% of the time at 0.97-0.98, 79% at >= 0.98).
 
@@ -230,7 +231,16 @@ def cull_burst(frames, focus_ratio=FOCUS_RATIO, blink_t=BLINK_T, sim_t=SIM_T, me
                 continue
             best = v if best is None else max(best, v)
         return best
-    med_mean = np.median([r["mean"] for r in frames if r["mean"]]) if any(r["mean"] for r in frames) else None
+    def sib_mean(r):
+        """Median brightness of r's same-shot siblings (cos >= SAME_SHOT, r excluded), None if it
+        has none. A scene chains frames up to 60 s apart at cos >= 0.85, which can span different
+        compositions and light; the median of the whole scene rejected deliberately darker or
+        brighter frames against unrelated ones."""
+        if r["emb"] is None:
+            return None
+        v = [o["mean"] for o in frames if o is not r and o["mean"] and o["emb"] is not None
+             and float(r["emb"] @ o["emb"]) >= SAME_SHOT]
+        return float(np.median(v)) if v else None
     for r in frames:
         reasons, ratio = [], 1.0
         if n >= 2:
@@ -248,10 +258,11 @@ def cull_burst(frames, focus_ratio=FOCUS_RATIO, blink_t=BLINK_T, sim_t=SIM_T, me
                     and any(o is not r and o["lm_fit"] == 1 and o["blink"] is not None
                             and o["blink"] <= OPEN_T and same_face(r, o) for o in frames)):
                 reasons.append("eyes")
-            if r["mean"] and med_mean and abs(math.log2(r["mean"] / med_mean)) > EXPO_STOPS:
+            med_mean = sib_mean(r) if r["mean"] else None
+            if med_mean and abs(math.log2(r["mean"] / med_mean)) > EXPO_STOPS:
                 reasons.append("exposure")
         # (an absolute "> 25% blown" rule was dropped: bright skies tripped it on the burst's
-        #  sharpest frame, _NJS2806; exposure is judged only relative to the burst)
+        #  sharpest frame, _NJS2806; exposure is judged only relative to same-shot siblings)
         out[r["id"]] = ["reject" if reasons else "keep", ",".join(dict.fromkeys(reasons)), None, ratio]
     # near-duplicate groups among survivors
     keep = [r for r in frames if out[r["id"]][0] == "keep" and r["emb"] is not None]
