@@ -189,6 +189,12 @@ Immich is deliberately not a source.
   cross-validation. Weak labels enter as down-weighted pairs (`--weak-scale`, default 0.5; 0 keeps
   them as an independent yardstick).
 - `--host 0.0.0.0` serves the page to the LAN (no authentication; default 127.0.0.1).
+- **Measure progress on the fixed test set, not on the loop's own pairs.** The loop asks about
+  the pairs the model finds hardest, so accuracy on those understates progress. Label a test set
+  once with `label --test 60`: uniformly random within-burst pairs, never trained on or re-asked;
+  `curve` and `fit` then report `acc_test` next to the unlabelled prior.
+- The linear model chooses its L2 strength by 5-fold CV inside every fit (heavy shrinkage won at
+  142 pairs: the signal is weak and spread over many columns).
 - **Budget:** the user agreed with themselves on 75% of repeated hard pairs, i.e. ~30% effectively
   random answers. Simulated at that noise, the loop plateaus around **500 decided pairs** (~83%
   burst-pick accuracy vs ~75% for random pairs). `curve` reports the real number from your answers.
