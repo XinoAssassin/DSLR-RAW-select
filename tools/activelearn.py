@@ -256,6 +256,7 @@ class PairModel:
 
     def fit(self, pairs, n_boot=0, seed=0):
         """pairs: list of (row_a, row_b, y in {0,1}, weight)."""
+        pairs = [p for p in pairs if p[3] > 0]          # weight-0 pairs carry no information
         if len(pairs) < 8 or len({p[2] for p in pairs}) < 2:
             self.models = []
             self.kind = "prior"
@@ -269,7 +270,9 @@ class PairModel:
         rng = np.random.default_rng(seed)
         want = self.want
         if want == "auto":
-            want = "linear" if len(y) < GBM_MIN_PAIRS else self._cv_choose(X, y, w, seed)
+            # threshold on effective label mass, so down-weighted weak pairs cannot by themselves
+            # push a few dozen real decisions into tree-model territory
+            want = "linear" if w.sum() < GBM_MIN_PAIRS else self._cv_choose(X, y, w, seed)
         self.models = []
         for k in range(max(1, n_boot)):
             if n_boot:
@@ -352,7 +355,7 @@ def user_pairs(con, data: Data, upto=None):
 
 def weak_pairs(data: Data, path, min_weight=0.0, scale=0.5):
     """Positive frame vs each non-positive sibling in its burst, down-weighted."""
-    if not path or not os.path.exists(path):
+    if not path or not os.path.exists(path) or scale <= 0:
         return [], 0
     labels = json.load(open(path, encoding="utf-8")).get("labels", [])
     key = {(s, b): k for k, (s, b) in enumerate(zip(data.shoot, data.base))}
@@ -845,7 +848,7 @@ def cmd_curve(con, data, args):
           "curve: no plateau yet -- keep labelling")
     ties = con.execute("SELECT SUM(choice='tie'), SUM(choice='skip'), COUNT(*), AVG(ms) FROM decisions").fetchone()
     print(f"curve: {ties[2]} decisions logged ({ties[0] or 0} can't-tell, {ties[1] or 0} skipped), "
-          f"median-ish time {int(ties[3] or 0)} ms each")
+          f"mean {int(ties[3] or 0)} ms per decision")
 
 
 def cmd_label(con, db, data, args):
