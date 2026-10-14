@@ -19,19 +19,29 @@ log, the environment gotchas, and the next steps.
 
 | Path | Contents |
 |---|---|
-| `experiments/` | Scripts that produced the results. `build.py` regenerates the paired dataset. |
-| `results/` | Raw JSON outputs — `meta.json`, `iqa_cap1024.json`. |
-| `tools/` | (empty) intended home for the production pipeline. |
+| `tools/rawscreener.py` | The pipeline, stages S0–S8 (catalog → header previews → cache → CV → embeddings/bursts → IQA → half-size re-read → XMP). |
+| `tools/features.py` | Per-frame component scores for the ranker (IQA, half-size focus incl. eye patches, faces, gaze/pose, people). |
+| `tools/weak_labels.py` | Free "the user chose this" labels from the Lightroom catalog and exports, any year. |
+| `tools/activelearn.py` | Active-learning loop: asks the user about uncertain pairs, learns their taste. |
+| `tools/README.md` | Usage for all of the above. |
+| `experiments/`, `results/` | Measurement scripts and their outputs — kept on disk, **not versioned**. |
+| `tmp/` | Scratch (gitignored). |
 
-## Status
+The repo root is also a Python venv (`Scripts\python.exe`) — the interpreter for everything.
 
-Exploratory phase complete; **no production code written yet**.
+## Status (2026-10-14)
 
-The single most important result, in one line:
+The pipeline is built and runs end to end. The open problem is the user's taste: none of the
+off-the-shelf quality scores predicts which frames the user keeps (fused score 47–49% on their own
+decisions), so the ranking is being learned from the user's pairwise decisions plus catalog
+edits/exports across 2021–2025. See `HANDOVER.md` §7–8.
 
-> The embedded RAW preview (1616×1080, read from a ~1–2 MB header) is near-lossless for **ranking**
-> photos — DINOv2 embedding AUC 0.961 vs 0.933 on a full decode — but it is **blind to slight
-> misfocus** and **shifts absolute quality thresholds** (BRISQUE 48.1 vs 20.8).
+The single most important technical result:
+
+> The embedded RAW preview (1616×1080, read from a ~1.5 MB header) is good for **ranking and
+> grouping** photos (IQA ρ 0.82–0.92 vs a full decode, burst grouping AUC 0.978), but it is **blind to
+> slight misfocus** (no response below ~2 full-res px of blur) and **shifts absolute scores**,
+> most of all on Lightroom-DNG previews (BRISQUE 1.84× on DNG, 1.05× on ARW).
 
 Hence the architecture: **cheap preview pass over everything, real `rawpy` decode only for the
 shortlist.** This inverts the intuitive "decode everything at small size" approach.
