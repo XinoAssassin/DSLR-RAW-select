@@ -164,6 +164,17 @@ from the half decode, `C` compare with the group's best, `G` next scene with a g
 suggested deletes. Exports: your picks, or the delete list (your rejects + suggestions you did not
 override) as plain file paths. Your marks live only in the index (table `marks`).
 
+**Colour management.** The embedded previews carry no ICC profile; the RAW header says what
+they are: the A7R3 ARWs here are **Adobe RGB** (EXIF ColorSpace uncalibrated + Interop R03),
+Lightroom DNG previews are sRGB. `rawscreener.py colorspace` records it (`photos.prev_cs`) and
+caches an sRGB copy of each Adobe RGB preview, so all scoring sees correct sRGB (models are
+trained on sRGB). The viewer sends Adobe RGB previews **unconverted, tagged Adobe RGB** and all
+else tagged sRGB, so Edge/Chrome map them to the Windows display profile (`--display srgb`
+converts everything instead). Windows has no usable Adobe RGB profile here, so
+`tools/iccprofiles.py` builds one (verified against LittleCMS). Open `/colortest` in the viewer to
+check the browser: leave `chrome://flags` → *Force color profile* on **Default**; HDR mode is not
+required — what matters is that Windows has the right profile for the monitor.
+
 Why not XnView: it reads RAW ratings only from `.xmp` sidecars beside the RAWs — the same files
 Lightroom reads — so showing model ratings there would mean writing next to the originals.
 
