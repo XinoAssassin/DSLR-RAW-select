@@ -311,6 +311,15 @@ def catalog_rows(catalog: str, year_prefix: str | None = None):
     return out
 
 
+def _disk_twin_arw(dng_path):
+    """The ARW with the DNG's basename in the DNG's folder, or None."""
+    stem = os.path.splitext(dng_path)[0]
+    for ext in (".ARW", ".arw"):
+        if os.path.isfile(stem + ext):
+            return stem + ext
+    return None
+
+
 def index_from_catalog(con, catalog, cache_dir, src_root, year_prefix=None, limit=None):
     """S0: build the worklist. Keys by (shoot, base) -- never by filename alone, because
     an ARW and its Lightroom DNG share a basename (653 such pairs in 2025)."""
@@ -332,11 +341,16 @@ def index_from_catalog(con, catalog, cache_dir, src_root, year_prefix=None, limi
         g["capture_time"] = r["capture_time"]
     print(f"S0: {len(groups)} unique shots from catalog roots matching {src_root}")
 
-    n = 0
+    n = n_disk_twin = 0
     for (shoot, base), g in sorted(groups.items()):
         arw, dng = g.get("arw"), g.get("dng")
         if not arw and not dng:
             continue
+        if dng and not arw:
+            # Lightroom usually catalogues only the DNG it converted to, while the ARW stays
+            # beside it on disk -- without this lookup those twins were read from the DNG.
+            arw = _disk_twin_arw(dng)
+            n_disk_twin += arw is not None
         # Deviation 1: pixels come from the ARW when it exists (1616x1080 vs 1024x683,
         # and the DNG preview is 1.486x worse on BRISQUE). The DNG remains the target.
         src = arw or dng
@@ -356,7 +370,8 @@ def index_from_catalog(con, catalog, cache_dir, src_root, year_prefix=None, limi
         if limit and n >= limit:
             break
     con.commit()
-    print(f"S0: indexed {n} shots")
+    print(f"S0: indexed {n} shots; {n_disk_twin} DNG-only catalog entries have an ARW twin "
+          f"on disk -> pixels from the ARW")
     return n
 
 
