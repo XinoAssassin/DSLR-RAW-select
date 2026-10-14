@@ -14,6 +14,7 @@ Keys:  <- -> frame   up/down scene   P pick   X reject   U clear   0-5 your star
        A accept the model's delete suggestions for this scene (your own marks win)
        Z zoom 1:1 at centre (or click the image)   C compare with the group's best
        G next scene with a group   F toggle "hide deletable"
+       K change the scene's category (portrait -> documentary -> landscape); the shoot is re-culled
 Export (buttons): plain lists of file paths -- your picks, or the delete list (your rejects plus
 model suggestions you did not override). The viewer never touches Lightroom or the files.
 """
@@ -88,7 +89,7 @@ class Store:
         c = self.con()
         rows = c.execute("""SELECT p.id, p.base, k.scene AS burst, p.capture_time, p.target_path, p.src_path,
                                    k.verdict, k.reasons, k.grp, k.focus, k.stars, k.suggest,
-                                   k.quality, COALESCE(k.deletable,0) deletable,
+                                   k.quality, COALESCE(k.deletable,0) deletable, COALESCE(k.category,'portrait') category,
                                    COALESCE(m.pick,0) pick, m.stars mystars, m.id IS NOT NULL marked,
                                    ps.score personal
                               FROM photos p JOIN cull k ON k.id=p.id LEFT JOIN marks m ON m.id=p.id
@@ -130,6 +131,26 @@ class Store:
         c.commit()
         c.close()
         return ids
+
+    def set_category(self, scene, cat):
+        """User override of one scene's category (category.manual=1, kept by later smoothing);
+        then re-run the cull for the shoot so the verdicts follow the new routing."""
+        import category
+        import cull
+        if cat not in category.CATS:
+            raise ValueError(cat)
+        c = self.con()
+        c.executescript(category.SCHEMA)
+        rows = c.execute("SELECT k.id, p.shoot FROM cull k JOIN photos p ON p.id=k.id WHERE k.scene=?",
+                         (scene,)).fetchall()
+        c.executemany("""INSERT INTO category(id, frame_cat, cat, manual) VALUES(?,?,?,1)
+                         ON CONFLICT(id) DO UPDATE SET cat=excluded.cat, manual=1""",
+                      [(r[0], cat, cat) for r in rows])
+        c.commit()
+        c.close()
+        if rows:
+            cull.main(["--cache", os.path.dirname(self.db), "run", "--shoot", rows[0][1]])
+        return len(rows)
 
     def personal_fit(self):
         import argparse
@@ -357,10 +378,12 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>rawscreener v
 .star{color:#ffd54f}.mine{color:#80cbc4}
 </style></head><body>
 <div id="top"><b>rawscreener viewer</b><select id="shoot"></select>
+<select id="cat"><option value="">all categories</option><option value="portrait">portraits (full cull)</option>
+<option value="documentary">documentary / street (focus only)</option><option value="landscape">landscape (focus only)</option></select>
 <label><input type="checkbox" id="hiderej"> hide deletable</label>
 <label><input type="checkbox" id="onlygrp"> groups only</label>
 <button id="exp">export picks</button><button id="expd">export delete list</button><button id="pfit">train personal score</button><span id="pstat" style="color:#999"></span><span id="stat"></span>
-<a href="/colortest" target="_blank" style="color:#8ab">colour test</a> <span id="help">&larr;&rarr; frame &uarr;&darr; scene &middot; P pick X reject U clear 0-5 stars &middot; A accept model deletes &middot; Z/click zoom C compare G next group F filter</span></div>
+<a href="/colortest" target="_blank" style="color:#8ab">colour test</a> <span id="help">&larr;&rarr; frame &uarr;&darr; scene &middot; P pick X reject U clear 0-5 stars &middot; A accept model deletes &middot; Z/click zoom C compare G next group F filter K category</span></div>
 <div id="main"><div id="side"></div><div id="view">
 <div id="stage"><img id="big"><div id="badge"></div><div id="zoom"><div><img id="z1"><div id="z1t"></div></div><div><img id="z2"><div id="z2t"></div></div></div></div>
 <div id="strip"></div></div></div>
@@ -377,19 +400,21 @@ function breakdownHtml(f){const s=f.sub||{};const k=Object.keys(s);if(!k.length)
  return '<div class=bd title="explanation only - does not change the stars">'+k.map(n=>`<span>${n}</span><span class=bar><i style="width:${s[n]}%"></i></span><span>${s[n]}</span>`).join('')+'</div>'}
 async function j(u,o){return (await fetch(u,o)).json()}
 function visible(b){return b.frames.filter(f=>!($('hiderej').checked&&f.deletable&&f.pick!==1))}
-function vbursts(){return bursts.filter(b=>visible(b).length&&(!$('onlygrp').checked||b.frames.some(f=>f.verdict==='choose')))}
+const CATICON={portrait:'👤',documentary:'📰',landscape:'🏞'};
+function sceneCat(b){const c={};b.frames.forEach(f=>c[f.category]=(c[f.category]||0)+1);return Object.keys(c).sort((x,y)=>c[y]-c[x])[0]}
+function vbursts(){const want=$('cat').value;return bursts.filter(b=>visible(b).length&&(!want||sceneCat(b)===want)&&(!$('onlygrp').checked||b.frames.some(f=>f.verdict==='choose')))}
 async function loadShoots(){shoots=await j('/api/shoots');$('shoot').innerHTML=shoots.map(s=>`<option value="${s.shoot}">${s.shoot} (${s.n})</option>`).join('');
  const last=localStorage.getItem('shoot');if(last&&shoots.some(s=>s.shoot===last))$('shoot').value=last;await loadBursts()}
 async function loadBursts(){localStorage.setItem('shoot',$('shoot').value);bursts=await j('/api/bursts?shoot='+encodeURIComponent($('shoot').value));bi=0;fi=0;render()}
 function cur(){const vb=vbursts();if(!vb.length)return null;bi=Math.max(0,Math.min(bi,vb.length-1));const fr=visible(vb[bi]);fi=Math.max(0,Math.min(fi,fr.length-1));return {vb,b:vb[bi],fr,f:fr[fi]}}
 function render(){const c=cur();if(!c){$('side').innerHTML='';$('strip').innerHTML='';$('big').src='';$('badge').innerHTML='nothing to show';return}
  $('side').innerHTML=c.vb.map((b,i)=>{const n=b.frames.length,r=b.frames.filter(f=>f.deletable).length,g=new Set(b.frames.filter(f=>f.grp).map(f=>f.grp)).size,p=b.frames.filter(f=>f.pick===1).length;
-  return `<div class="b ${i===bi?'cur':''}" onclick="bi=${i};fi=0;render()">${b.burst.split('#')[1]||b.burst}<br><small>${n} frame${n>1?'s':''}${g?' · '+g+' group'+(g>1?'s':''):''}${r?' · 🗑'+r:''}${p?' · <span class=mine>'+p+' picked</span>':''}</small></div>`}).join('');
+  return `<div class="b ${i===bi?'cur':''}" onclick="bi=${i};fi=0;render()">${CATICON[sceneCat(b)]||''} ${b.burst.split('#')[1]||b.burst}<br><small>${n} frame${n>1?'s':''}${g?' · '+g+' group'+(g>1?'s':''):''}${r?' · 🗑'+r:''}${p?' · <span class=mine>'+p+' picked</span>':''}</small></div>`}).join('');
  const gid={};c.b.frames.forEach(f=>{if(f.grp&&!(f.grp in gid))gid[f.grp]=Object.keys(gid).length%4});
  $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=${TW}"><span class="s"><span class="star">${stars(f.stars)}</span> ${score(f)}</span><span class="m">${f.pick===1?'✅':f.pick===-1?'❌':f.deletable?'🗑':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
  const t=$('strip').children[fi];if(t)t.scrollIntoView({block:'nearest',inline:'center'});
  const f=c.f;$('big').src='/img/'+f.id;
- $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length}<br><span class=star>model: ${stars(f.stars)}</span> <b>${score(f)}</b>/100${f.personal!=null?' &nbsp; <span class=mine>personal <b>'+f.personal+'</b>/100</span>':''} &nbsp; ${modelLbl(f)}${f.quality!=null?'<br><small>score = own quality vs the rest of this shoot (top '+Math.max(1,Math.round((1-f.quality)*100))+'%)':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`+breakdownHtml(f);
+ $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length} &nbsp; ${CATICON[f.category]||''} ${f.category}${f.category!=='portrait'?' <small>(only out-of-focus frames are marked)</small>':''}<br><span class=star>model: ${stars(f.stars)}</span> <b>${score(f)}</b>/100${f.personal!=null?' &nbsp; <span class=mine>personal <b>'+f.personal+'</b>/100</span>':''} &nbsp; ${modelLbl(f)}${f.quality!=null?'<br><small>score = own quality vs the rest of this shoot (top '+Math.max(1,Math.round((1-f.quality)*100))+'%)':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`+breakdownHtml(f);
  $('stat').textContent=`${shoots.find(s=>s.shoot===$('shoot').value)?.n||''} frames · burst ${bi+1}/${c.vb.length}`;
  if(zoomOn)showZoom()}
 function suggestionOf(c){if(!c.f.grp)return null;return c.b.frames.filter(x=>x.grp===c.f.grp).sort((a,b)=>((b.suggest??-9)-(a.suggest??-9)))[0]}
@@ -408,9 +433,13 @@ document.addEventListener('keydown',e=>{if(e.target.tagName==='SELECT')return;co
  else if(k==='a'||k==='A'){fetch('/api/accept',{method:'POST',body:JSON.stringify({scene:c.b.burst})}).then(r=>r.json()).then(r=>{c.b.frames.forEach(f=>{if(r.marked.includes(f.id))f.pick=-1});render()});return}
  else if(k==='g'||k==='G'){for(let i=bi+1;i<c.vb.length;i++){if(c.vb[i].frames.some(f=>f.verdict==='choose')){bi=i;fi=0;break}}}
  else if(k==='f'||k==='F'){$('hiderej').checked=!$('hiderej').checked}
+ else if(k==='k'||k==='K'){const order=['portrait','documentary','landscape'];const nc=order[(order.indexOf(sceneCat(c.b))+1)%3];const keep=c.b.burst;
+  $('badge').innerHTML+=' <b>re-culling as '+nc+'…</b>';
+  j('/api/category',{method:'POST',body:JSON.stringify({scene:keep,cat:nc})}).then(async()=>{const sb=bi;bursts=await j('/api/bursts?shoot='+encodeURIComponent($('shoot').value));
+   const vb=vbursts();const ni=vb.findIndex(b=>b.burst===keep);bi=ni>=0?ni:Math.min(sb,vb.length-1);fi=0;render()});return}
  else if(k==='Escape'){hideZoom();return}else return;
  e.preventDefault();render()});
-$('shoot').onchange=loadBursts;$('hiderej').onchange=()=>{fi=0;render()};$('onlygrp').onchange=()=>{bi=0;fi=0;render()};
+$('shoot').onchange=loadBursts;$('cat').onchange=()=>{bi=0;fi=0;render()};$('hiderej').onchange=()=>{fi=0;render()};$('onlygrp').onchange=()=>{bi=0;fi=0;render()};
 $('exp').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=picks');
 $('expd').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=delete');
 async function pstatus(){const s=await j('/api/personal');
@@ -472,6 +501,9 @@ def serve(store: Store, host, port):
             if self.path == "/api/accept":
                 ids = store.accept_deletes(body["scene"])
                 return self.send(200, json.dumps({"marked": ids}).encode(), "application/json")
+            if self.path == "/api/category":
+                n = store.set_category(body["scene"], body["cat"])
+                return self.send(200, json.dumps({"n": n}).encode(), "application/json")
             if self.path == "/api/mark":
                 r = store.mark(int(body["id"]), body.get("pick"), body.get("stars"), bool(body.get("clear_stars")))
                 return self.send(200, json.dumps(r).encode(), "application/json")
