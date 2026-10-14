@@ -127,7 +127,37 @@ Compute half-size features only for the bursts you need.
   list to apply ratings inside Lightroom.
 - Most thresholds rest on n=24–426 images; treat them as provisional.
 
-## Teaching it your taste — `features.py`, `weak_labels.py`, `activelearn.py`
+## First-pass cull — `cull.py` (the main tool for screening)
+
+The user's goal (2026-10-14): rapid initial screening, not a final selection. Per burst it
+**rejects obvious flaws** and **groups near-duplicates for manual choice** — no taste model,
+no automatic pick.
+
+```bash
+PY=./Scripts/python.exe
+# prerequisites for the shoot: rawscreener run (index/previews/embeddings/bursts) + features.py
+#   (half stage for focus; content stage for eyes)
+$PY tools/cull.py --cache C run [--shoot 2025-07-12]           # writes table cull + photos.verdict
+$PY tools/cull.py --cache C report --weak C/weak_labels.json    # checks against what you kept
+$PY tools/cull.py --cache C tune --weak C/weak_labels.json --portrait   # refit thresholds to your shots
+$PY tools/cull.py --cache C sheet --shoot 2025-07-12            # contact sheet per burst
+```
+
+| Verdict | Rule (defaults tuned on the user's portrait shots) |
+|---|---|
+| `reject: focus` | sharpest 4×4 tile (half decode) ≤ 0.15× the sharpest frame **of the same composition** (DINOv2 cos ≥ 0.90) |
+| `reject: eyes` | face ≥ 250 px with blink ≥ 0.6 while the same face is open (≤ 0.3) in another frame of the burst |
+| `reject: exposure` | more than 1 stop from the burst's median brightness |
+| `choose` | frames chained by DINOv2 cos ≥ 0.97 — pick by hand |
+| `keep` | everything else |
+
+On the 2025 set (3,651 frames): 23 rejects (1%), 0 of 28 exported/edited frames rejected;
+557 choose-groups hold 63% of portrait frames and 53 of the user's 71 "too similar" pairs.
+Deliberately conservative: a wrong reject hides a good frame, a missed one only costs a glance.
+Known misses: a motion-blurred frame that no longer looks like its sharp sibling; the eyes rule
+also fires on looking down and squinting smiles.
+
+## Teaching it your taste (shelved: on a random test set the learned ranker did not beat single IQA scores) — `features.py`, `weak_labels.py`, `activelearn.py`
 
 The component scores do not encode the user's taste: the equal-weight fused score agrees with
 the user's own pairwise decisions 47–49% of the time, and puts the frame the user exported first
