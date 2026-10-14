@@ -127,59 +127,45 @@ Compute half-size features only for the bursts you need.
   list to apply ratings inside Lightroom.
 - Most thresholds rest on n=24–426 images; treat them as provisional.
 
-## First-pass cull — `cull.py` (the main tool for screening)
+## Rating and culling — `cull.py` + `viewer.py` (the main workflow)
 
-The user's goal (2026-10-14): rapid initial screening, not a final selection. Per burst it
-**rejects obvious flaws** and **groups near-duplicates for manual choice** — no taste model,
-no automatic pick.
+Goal (user, 2026-10-14): rapid initial screening of **every** frame. Single shots are rated on
+their own quality; inside bursts / near-duplicate groups the clearly worse frames are
+auto-marked as deletable. Nothing is written to image files, sidecars or Lightroom.
 
 ```bash
 PY=./Scripts/python.exe
-# prerequisites for the shoot: rawscreener run (index/previews/embeddings/bursts) + features.py
-#   (half stage for focus; content stage for eyes)
-$PY tools/cull.py --cache C run [--shoot 2025-07-12]           # writes table cull + photos.verdict
-$PY tools/cull.py --cache C report --weak C/weak_labels.json    # checks against what you kept
-$PY tools/cull.py --cache C tune --weak C/weak_labels.json --portrait   # refit thresholds to your shots
-$PY tools/cull.py --cache C sheet --shoot 2025-07-12            # contact sheet per burst
+# per shoot: rawscreener run (index/previews/embeddings), features.py (iqa + half; content for eyes)
+$PY tools/cull.py   --cache C run                              # scenes, verdicts, stars, deletable
+$PY tools/cull.py   --cache C report --weak C/weak_labels.json # check against what you kept
+$PY tools/viewer.py --cache C [--host 0.0.0.0] [--port 8770]  # review in the browser
 ```
 
-| Verdict | Rule (defaults tuned on the user's portrait shots) |
+**Scenes.** Frames chain into one scene while the capture gap is ≤ 60 s and the frame looks like
+one of the previous few (DINOv2 cos ≥ 0.85). Inside a scene, frames at cos ≥ 0.97 form a
+near-duplicate group. Frames with no comparable sibling are "single shots".
+
+**Model stars** (a hint — they track the user only moderately):
+
+| Stars | Meaning |
 |---|---|
-| `reject: focus` | sharpest 4×4 tile (half decode) ≤ 0.15× the sharpest frame **of the same composition** (DINOv2 cos ≥ 0.90) |
-| `reject: eyes` | face ≥ 250 px with blink ≥ 0.6 while the same face is open (≤ 0.3) in another frame of the burst |
-| `reject: exposure` | more than 1 stop from the burst's median brightness |
-| `choose` | frames chained by DINOv2 cos ≥ 0.97 — pick by hand |
-| `keep` | everything else |
+| 5 / 4 / 3 / 2 | own quality: shoot percentile of topiq_nr + musiq — top 10% / 35% / 70% / rest. Group members are capped one below their group's best (min 2) |
+| 2 ⚠ check | single shot with a possible flaw (focus? eyes? exposure?) and nothing to compare it with — look, never auto-deleted |
+| 1 🗑 | **suggested delete**: a confirmed flaw (much softer than a same-composition sibling, or eyes closed while open in a sibling), or a group member whose score (quality − focus penalty) is ≥ 0.20 below the group's best |
 
-On the 2025 set (3,651 frames): 23 rejects (1%), 0 of 28 exported/edited frames rejected;
-557 choose-groups hold 63% of portrait frames and 53 of the user's 71 "too similar" pairs.
-Deliberately conservative: a wrong reject hides a good frame, a missed one only costs a glance.
-Known misses: a motion-blurred frame that no longer looks like its sharp sibling; the eyes rule
-also fires on looking down and squinting smiles.
+Validation on 2025 (3,651 frames): 340 suggested deletes (9%); 1 of the user's 28 exported/edited
+frames among them; where a suggestion hit one frame of a pair the user judged, the user kept the
+other in 6/7 loop pairs and 4/5 random test pairs. Marking *every* non-best group member instead
+hit 12 of 28 exported frames at chance agreement — the model cannot pick among near-equals.
 
-## Viewing and selecting — `viewer.py`
+**Viewer keys:** ←/→ frame, ↑/↓ scene, `P` pick, `X` reject, `U` clear, `0`–`5` your stars,
+`A` accept the model's delete suggestions for the scene (your own marks win), `Z`/click 1:1 zoom
+from the half decode, `C` compare with the group's best, `G` next scene with a group, `F` hide
+suggested deletes. Exports: your picks, or the delete list (your rejects + suggestions you did not
+override) as plain file paths. Your marks live only in the index (table `marks`).
 
-```bash
-$PY tools/cull.py   --cache C run                       # verdicts + model stars
-$PY tools/viewer.py --cache C [--host 0.0.0.0] [--port 8770]
-```
-
-Browser viewer: shoot → bursts → filmstrip + large preview, with the model's coarse rating:
-
-| Model stars | Meaning |
-|---|---|
-| 1★ | rejected — obvious flaw (reason shown: focus / eyes / exposure) |
-| 2★ | member of a near-duplicate group, not the suggestion |
-| 3★ | unique frame, keep |
-| 4★ | suggested frame of its group (best topiq_nr + musiq within the group — a weak hint) |
-
-Keys: ←/→ frame, ↑/↓ burst, `P` pick, `X` reject, `U` clear, `0`–`5` your stars, `Z` or click =
-1:1 zoom from the half decode, `C` compare with the group's suggestion, `G` next group,
-`F` hide model rejects. **Your marks are stored only in the index (table `marks`)** — nothing is
-written to image files, sidecars or Lightroom. "Export my picks" gives a plain list of file paths.
-
-Why not XnView: it reads RAW ratings only from `.xmp` sidecars beside the RAW files — the same
-files Lightroom reads — so showing model ratings there would mean writing next to the originals.
+Why not XnView: it reads RAW ratings only from `.xmp` sidecars beside the RAWs — the same files
+Lightroom reads — so showing model ratings there would mean writing next to the originals.
 
 ## Teaching it your taste (shelved: on a random test set the learned ranker did not beat single IQA scores) — `features.py`, `weak_labels.py`, `activelearn.py`
 
