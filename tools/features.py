@@ -42,6 +42,9 @@ Two stages, run concurrently (CPU decode in a process pool, GPU work in this pro
                      the sharper eye patch's level -- a sharp prop in front of a soft face.
         All content columns stay NULL when there is no face.
 
+Every half / content (re)run writes the stage's FULL column set, NULL for what it did not
+compute this time, so values from an earlier run cannot survive a recompute.
+
 Idempotent per stage: a stage is skipped for a row once its marker column is non-null
 (`topiq_nr` for iqa, `half_ok` for half, `content_v` for content; half_ok=0 / content_v=0
 record a failed decode so it is not retried forever -- reset the marker to NULL to retry).
@@ -136,7 +139,7 @@ COLUMNS = [
     ("bystander_salience", "REAL"),   # max over faces of (1 - relatedness) x eye-catch; 0 if none
     ("bystander_lookcam", "REAL"),    # unrelated faces facing the camera with eye-catch >= 0.3
     ("main_yaw5", "REAL"),            # |yaw| proxy of the main face from YuNet 5 points (0 = frontal)
-    ("people_v", "REAL"),             # marker; 2 = focus-based main subject + chained companions
+    ("people_v", "REAL"),             # marker = PEOPLE_V (3: v2 + full column set rewritten)
     # obstruction of the main face
     ("main_face_score", "REAL"),      # YuNet confidence of the main (largest) face
     ("occluder_frac", "REAL"),        # frac of face-box px with local |Lap| > OCC_K x eye-patch level
@@ -168,8 +171,16 @@ BYST_MIN_REL = 0.15      # faces smaller than this fraction of the main face are
 OCC_K = 6.0              # "much sharper than the eyes" factor for the occluder proxy
 OCC_W = 256              # face width the occluder map is computed at (scale + noise normalisation)
 EAR_PTS = {"r": (33, 160, 158, 133, 153, 144), "l": (362, 385, 387, 263, 373, 380)}
+# content-stage version (people_v marker); frames below it are recomputed. 2 = focus-based main
+# subject; 3 = every content column rewritten on each run (v2 kept stale landmark values when the
+# main face changed: 2 of 40 sampled frames, 2026-10-15)
+PEOPLE_V = 3.0
 CONTENT_COLS = [c for c, _ in COLUMNS[COLUMNS.index(("gaze_offcenter", "REAL")):
                                        COLUMNS.index(("content_v", "REAL"))]]
+HALF_COLS = [c for c, _ in COLUMNS[COLUMNS.index(("half_ok", "REAL")):
+                                    COLUMNS.index(("t_half_f", "REAL"))]]
+# Each stage writes its FULL column set on every (re)run -- NULL for what it did not compute this
+# time -- so a value from an earlier run (e.g. a face that is no longer found) cannot survive.
 
 
 def find_yunet():
@@ -232,7 +243,8 @@ def _half_worker(args):
             rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
         h, w = rgb.shape[:2]
         g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        out = {"half_ok": 1.0, "half_w": float(w), "half_h": float(h)}
+        out = dict.fromkeys(HALF_COLS)
+        out.update({"half_ok": 1.0, "half_w": float(w), "half_h": float(h)})
 
         lap = cv2.Laplacian(g, cv2.CV_32F)
         out["lapvar_half_log"] = math.log1p(float(lap.var()))
@@ -310,7 +322,8 @@ def _half_worker(args):
         out["t_half_f"] = time.time() - t0
         return pid, out, None
     except Exception as e:
-        return pid, {"half_ok": 0.0, "t_half_f": time.time() - t0}, f"{type(e).__name__}: {e}"
+        return (pid, {**dict.fromkeys(HALF_COLS), "half_ok": 0.0, "t_half_f": time.time() - t0},
+                f"{type(e).__name__}: {e}")
 
 
 # ===========================================================================
@@ -502,7 +515,8 @@ def _content_worker(args):
         with rawpy.imread(src) as raw:
             rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
         h, w = rgb.shape[:2]
-        out = {"content_v": 1.0}
+        out = dict.fromkeys(CONTENT_COLS)          # full column set: no stale values survive
+        out["content_v"] = 1.0
         ypath, det = _DET
         ds = min(1.0, FACE_DET_LONG / max(h, w))
         dw, dh = max(1, int(round(w * ds))), max(1, int(round(h * ds)))
@@ -515,7 +529,7 @@ def _content_worker(args):
         _, faces = det.detect(small)
         del small
         if faces is None or not len(faces):
-            out["people_v"] = 2.0          # done: no face, so the people columns stay NULL
+            out["people_v"] = PEOPLE_V     # done: no face, so the people columns stay NULL
             out["t_content_f"] = time.time() - t0
             return pid, out, None
         faces = sorted(faces, key=lambda r: -float(r[2] * r[3]))
@@ -556,7 +570,7 @@ def _content_worker(args):
 
         # --- companions vs unrelated, eye-catching people ------------------------------
         out.update(pagg)
-        out["people_v"] = 2.0          # v2: focus-based main subject + chained companions
+        out["people_v"] = PEOPLE_V     # focus-based main subject + chained companions
 
         # --- foreground occluder proxy -----------------------------------------------
         # Local sharpness map = Gaussian-smoothed |Laplacian|. Reference = its mean over the
@@ -595,7 +609,8 @@ def _content_worker(args):
         out["t_content_f"] = time.time() - t0
         return pid, out, None
     except Exception as e:
-        return pid, {"content_v": 0.0, "t_content_f": time.time() - t0}, f"{type(e).__name__}: {e}"
+        return (pid, {**dict.fromkeys(CONTENT_COLS), "content_v": 0.0, "t_content_f": time.time() - t0},
+                f"{type(e).__name__}: {e}")
 
 
 # ===========================================================================
@@ -1038,8 +1053,8 @@ def run_content(con, where, params, lim, workers):
     from concurrent.futures import as_completed
     work = list(con.execute(
         f"""SELECT p.id, p.src_path FROM photos p LEFT JOIN features f ON f.id=p.id
-            WHERE {where} AND (f.content_v IS NULL OR (f.content_v = 1 AND (f.people_v IS NULL OR f.people_v < 2)))
-            ORDER BY p.id{lim}""", params))
+            WHERE {where} AND (f.content_v IS NULL OR (f.content_v = 1 AND (f.people_v IS NULL OR f.people_v < ?)))
+            ORDER BY p.id{lim}""", (*params, PEOPLE_V)))
     print(f"features: content {len(work)} to do ({workers} workers)")
     if not work:
         return 0
