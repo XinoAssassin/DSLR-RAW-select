@@ -126,6 +126,17 @@ COLUMNS = [
     ("other_face_max_rel", "REAL"),   # largest other face width / main face width; 0 if none
     ("other_face_sharp_rel", "REAL"), # log1p lapvar(sharpest other face) / same for main; 0 if none
     ("other_faces_central", "REAL"),  # of those, centre inside the central 60% of the frame
+    # companions vs unrelated-but-eye-catching people (user's definition, 2026-10-14: some
+    # multi-person shots are intended; other people completely unrelated to the subject but
+    # eye-catching are the problem). Per other face >= BYST_MIN_REL of the main face:
+    #   relatedness = similar size x similar focus (same plane) x near the main face
+    #   eye-catch   = relative size x relative sharpness x facing camera x not cut by the edge
+    ("companions", "REAL"),           # faces chained to the main face (similar size + focus, nearby)
+    ("bystanders", "REAL"),           # other faces >= BYST_MIN_REL not chained to the main face
+    ("bystander_salience", "REAL"),   # max over faces of (1 - relatedness) x eye-catch; 0 if none
+    ("bystander_lookcam", "REAL"),    # unrelated faces facing the camera with eye-catch >= 0.3
+    ("main_yaw5", "REAL"),            # |yaw| proxy of the main face from YuNet 5 points (0 = frontal)
+    ("people_v", "REAL"),             # marker; 2 = focus-based main subject + chained companions
     # obstruction of the main face
     ("main_face_score", "REAL"),      # YuNet confidence of the main (largest) face
     ("occluder_frac", "REAL"),        # frac of face-box px with local |Lap| > OCC_K x eye-patch level
@@ -138,6 +149,7 @@ LM_WORK = 384            # fixed working width of the face crop fed to mediapipe
 LM_MARGIN = 1.1          # crop half-width = LM_MARGIN x max(face w, h)  (EXP 5d framing)
 LM_ASPECT = 1.3          # crop height / width
 OTHER_MIN_REL = 0.25     # other faces smaller than this fraction of the main face are ignored
+BYST_MIN_REL = 0.15      # faces smaller than this fraction of the main face are ignored
 OCC_K = 6.0              # "much sharper than the eyes" factor for the occluder proxy
 OCC_W = 256              # face width the occluder map is computed at (scale + noise normalisation)
 EAR_PTS = {"r": (33, 160, 158, 133, 153, 144), "l": (362, 385, 387, 263, 373, 380)}
@@ -381,6 +393,87 @@ def _landmarks(rgb, f, ds):
     return out
 
 
+def people_analysis(faces, g, ds, w, h):
+    """Main subject, companions and unrelated-but-eye-catching people from YuNet faces.
+
+    faces: YuNet rows in detection coords (scale ds of the half image); g: half-res grey.
+    Returns (main_index, per_face, agg). Shared by the content stage and tmp/people_review.py.
+
+    Main subject = the face the photographer focused on: sharpest face first, then size and
+    centrality. "Largest face" picked an edge bystander over a sharp, central cosplayer and
+    random edge members of group photos (2025 review sheet, 2026-10-14).
+    Companions = faces chained to the main face through neighbours of similar size (0.6-1.67x),
+    similar focus (|dlog lapvar| < 0.6) and proximity (< 2.5 face widths): a 40-person group row
+    stays one group. Everything else >= BYST_MIN_REL of the main face is a bystander, scored by
+    eye-catch = relative size x relative sharpness x facing camera x centrality x not cut off.
+
+    KNOWN LIMITS (2025 review sheets, 2026-10-14) -- treat these columns as a weak heuristic:
+    sharpness of very small face crops is noisy, so a tiny face can win "main"; when the
+    subject's face is not visible (turned away, profile, mask) a spectator becomes "main";
+    group photos fail to chain because small-face focus is too noisy; crowds behind a
+    subject can chain into "companions". A person detector + focus map would be needed to
+    find the subject reliably.
+    """
+    import numpy as np
+    import cv2
+    diag = math.hypot(w, h) / 2
+    M = []
+    for r in faces:
+        x, y, bw, bh = (float(v) / ds for v in r[:4])
+        x0, y0, x1, y1 = max(0, int(x)), max(0, int(y)), min(w, int(x + bw)), min(h, int(y + bh))
+        lap = (math.log1p(float(cv2.Laplacian(g[y0:y1, x0:x1], cv2.CV_32F).var()))
+               if x1 - x0 >= 8 and y1 - y0 >= 8 else float("nan"))
+        cx, cy = x + bw / 2, y + bh / 2
+        ex = (float(r[4]) + float(r[6])) / 2
+        gap = abs(float(r[6]) - float(r[4]))
+        yaw = abs(float(r[8]) - ex) / gap if gap > 1 else float("nan")
+        M.append({"w": bw, "lap": lap, "cx": cx, "cy": cy,
+                  "cdist": min(1.0, math.hypot(cx - w / 2, cy - h / 2) / diag),
+                  "yaw": yaw, "facing": bool(np.isfinite(yaw) and yaw < 0.15),
+                  "cut": x0 <= 1 or y0 <= 1 or x1 >= w - 1 or y1 >= h - 1})
+    maxw = max(m["w"] for m in M)
+    lmax = max((m["lap"] for m in M if np.isfinite(m["lap"])), default=0.0)
+    score = [((m["lap"] - lmax) if np.isfinite(m["lap"]) else -3.0)
+             + 0.5 * math.log(m["w"] / maxw) - 1.0 * m["cdist"] for m in M]
+    main = int(np.argmax(score))
+    mm = M[main]
+    keep = [i for i in range(len(M)) if i == main or M[i]["w"] >= BYST_MIN_REL * mm["w"]]
+
+    def linked(i, j):
+        a, b = M[i], M[j]
+        r = a["w"] / b["w"]
+        dl = abs(a["lap"] - b["lap"]) if np.isfinite(a["lap"]) and np.isfinite(b["lap"]) else 0.0
+        return (0.6 <= r <= 1.67 and dl < 0.6
+                and math.hypot(a["cx"] - b["cx"], a["cy"] - b["cy"]) < 2.5 * max(a["w"], b["w"]))
+
+    group, frontier = {main}, [main]
+    while frontier:
+        i = frontier.pop()
+        for j in keep:
+            if j not in group and linked(i, j):
+                group.add(j)
+                frontier.append(j)
+    per, sal, look = [], 0.0, 0
+    for i in keep:
+        if i == main:
+            per.append(("main", 1.0))
+            continue
+        if i in group:
+            per.append(("comp", 0.0))
+            continue
+        m = M[i]
+        dfoc = (m["lap"] - mm["lap"]) if np.isfinite(m["lap"]) and np.isfinite(mm["lap"]) else 0.0
+        catch = (min(2.0, m["w"] / mm["w"]) * math.exp(max(-2.0, min(1.5, dfoc)))
+                 * (1.5 if m["facing"] else 1.0) * (0.7 if m["cut"] else 1.0) * (1.2 - 0.4 * m["cdist"]))
+        per.append(("byst", catch))
+        sal = max(sal, catch)
+        look += int(m["facing"] and catch >= 0.3)
+    agg = {"companions": float(len(group) - 1), "bystanders": float(len(keep) - len(group)),
+           "bystander_salience": sal, "bystander_lookcam": float(look),
+           "main_yaw5": mm["yaw"]}
+    return main, dict(zip(keep, per)), agg
+
+
 def _content_worker(args):
     """Content features of the MAIN subject (largest YuNet face) on the rawpy half decode.
     All columns stay NULL when there is no face (the ranker treats missing as burst average)."""
@@ -407,13 +500,17 @@ def _content_worker(args):
         _, faces = det.detect(small)
         del small
         if faces is None or not len(faces):
+            out["people_v"] = 2.0          # done: no face, so the people columns stay NULL
             out["t_content_f"] = time.time() - t0
             return pid, out, None
         faces = sorted(faces, key=lambda r: -float(r[2] * r[3]))
+        g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        # main subject = the face in focus (see people_analysis), not merely the largest
+        mi, _, pagg = people_analysis(faces, g, ds, w, h)
+        faces = [faces[mi]] + [r for k, r in enumerate(faces) if k != mi]
         f = faces[0]
         mw = float(f[2]) / ds                                   # main face width, half px
         out["main_face_score"] = float(f[-1])
-        g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
 
         def box(r):
             x, y, bw, bh = (float(v) / ds for v in r[:4])
@@ -441,6 +538,10 @@ def _content_worker(args):
             out["other_face_sharp_rel"] = max(ol) / main_lap if ol else 0.0
         else:
             out["other_face_sharp_rel"] = 0.0
+
+        # --- companions vs unrelated, eye-catching people ------------------------------
+        out.update(pagg)
+        out["people_v"] = 2.0          # v2: focus-based main subject + chained companions
 
         # --- foreground occluder proxy -----------------------------------------------
         # Local sharpness map = Gaussian-smoothed |Laplacian|. Reference = its mean over the
@@ -534,7 +635,8 @@ def run_content(con, where, params, lim, workers):
     from concurrent.futures import as_completed
     work = list(con.execute(
         f"""SELECT p.id, p.src_path FROM photos p LEFT JOIN features f ON f.id=p.id
-            WHERE {where} AND f.content_v IS NULL ORDER BY p.id{lim}""", params))
+            WHERE {where} AND (f.content_v IS NULL OR (f.content_v = 1 AND (f.people_v IS NULL OR f.people_v < 2)))
+            ORDER BY p.id{lim}""", params))
     print(f"features: content {len(work)} to do ({workers} workers)")
     if not work:
         return 0
