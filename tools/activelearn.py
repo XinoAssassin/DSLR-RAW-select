@@ -859,7 +859,7 @@ def cmd_curve(con, data, args):
         print(f"curve: only {len(up)} user decisions; need >= 30 for a held-out curve")
         return
     rows, n_test = learning_curve(data, up, wp, kind=args.model)
-    print(f"curve: held-out = the last {n_test} decisions (time order); weak pairs in training: {len(wp)}")
+    print(f"curve: held-out = the last {n_test} decided pairs (time order); extra training pairs (weak + too-similar): {len(wp)}")
     print(f"  {'n_user':>7}{'acc_heldout':>13}{'pick_vs_prev':>14}{'pick_vs_final':>15}  model")
     for r in rows:
         print(f"  {r['n_user']:>7}{r['acc_heldout']:>13.3f}{r['pick_vs_prev']:>14.3f}{r['pick_vs_final']:>15.3f}  {r['model']}")
