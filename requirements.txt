@@ -1,33 +1,43 @@
 # DSLR-RAW-select — Python dependencies
 #
+# The interpreter is the venv at the repo root (python -m venv .  ->  Scripts\python.exe).
+#
 # NOTE: torch/torchvision are NOT pinned here via PyPI. On this machine (RTX 5080, sm_120)
 # they must come from the cu128 index or you get a CPU-only build. Install them FIRST:
 #
-#   uv pip install --system --force-reinstall torch torchvision \
+#   Scripts\python.exe -m pip install torch==2.11.0 torchvision==0.26.0 \
 #       --index-url https://download.pytorch.org/whl/cu128
 #
 # Then install the rest:
 #
-#   uv pip install --system -r requirements.txt
+#   Scripts\python.exe -m pip install -r requirements.txt
 #
-# Versions below are the ones verified working (see ENVIRONMENT.md).
+# Versions below are the ones installed and verified in the venv on 2026-10-14 (ENVIRONMENT.md).
 
 rawpy==0.27.1
 Pillow==12.3.0
-opencv-python-headless==4.14.0.94     # MUST stay <5 (CascadeClassifier removed in 5.x)
-numpy==2.5.2
+numpy==2.5.4
 scipy==1.18.1
+# OpenCV 5.x: CascadeClassifier (Haar) is gone, which is fine -- the project uses
+# FaceDetectorYN (YuNet). Do not reintroduce Haar.
+opencv-python-headless==5.0.0.93
 
 # image quality assessment
 pyiqa==0.1.16
 
-# embeddings
+# embeddings / models
 timm==1.0.30
 transformers==5.19.0
 accelerate==1.15.0
-sentencepiece==0.2.2
+bitsandbytes==0.50.2          # only for the EXP 6 VLM benchmark (4-bit Qwen2.5-VL)
 
-# classical helpers / clustering
-imagehash==4.3.2
+# faces / landmarks (features.py content stage; needs tmp/face_landmarker.task + yunet.onnx)
+mediapipe==1.1.0
+onnxruntime==1.31.0
+
+# ranking (activelearn.py)
 scikit-learn==1.9.1
-hdbscan==0.8.44
+lightgbm==4.7.0
+
+# optional: only the audit-only dHash in weak_labels.py uses it
+# imagehash==4.3.2
