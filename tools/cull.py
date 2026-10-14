@@ -13,8 +13,8 @@ deliberately conservative -- this is a first screen, not a final selection:
            frames and none of 22 exported ones. (0.35 = ~1 px of blur proved too eager.)
   eyes     a reliably measured face (>= 250 px, landmark fit) with blink >= BLINK_T while another
            frame of the same burst has the same face with open eyes (blink <= 0.3).
-  exposure mean brightness more than EXPO_STOPS stops from the burst median, or > CLIP_HI of the
-           frame blown.
+  exposure mean brightness more than EXPO_STOPS stops from the burst median.
+  (focus is compared only between frames of the same composition, DINOv2 cos >= SAME_SHOT)
   groups   among the survivors, frames chained by DINOv2 cosine >= SIM_T form a "choose one"
            group (users answered "too similar" 52% of the time at 0.97-0.98, 79% at >= 0.98).
 
@@ -47,8 +47,8 @@ BLINK_T = 0.6
 OPEN_T = 0.3
 EYE_FACE_MIN = 250.0
 EXPO_STOPS = 1.0
-CLIP_HI = 0.25
 SIM_T = 0.97
+SAME_SHOT = 0.90   # focus is only compared between frames of the same composition
 FOCUS_MEASURE = "tile"
 
 SCHEMA = """
@@ -105,17 +105,31 @@ def cull_burst(frames, focus_ratio=FOCUS_RATIO, blink_t=BLINK_T, sim_t=SIM_T, me
     eyes = [r for r in frames if eye_ok(r)]
     use_eye = measure == "eye" and len(eyes) >= 2
     key = "whole" if measure == "whole" else "tile"
-    best_tile = max((r[key] for r in frames if r[key] is not None), default=None)
-    best_eye = max((r["eye"] for r in eyes), default=None) if use_eye else None
+    def ref_best(r, vals):
+        """Sharpest value among frames of the SAME composition as r (DINOv2 cos >= SAME_SHOT).
+        Burst grouping is by capture time, so one burst can mix a wide shot full of sharp
+        foreground heads with close-ups of a sharp speaker (2025-07 stage, _NJS4399 vs
+        _NJS4400-4402); comparing across compositions rejected sharp frames."""
+        best = None
+        for o in frames:
+            v = vals(o)
+            if v is None:
+                continue
+            if o is not r and (r["emb"] is None or o["emb"] is None or float(r["emb"] @ o["emb"]) < SAME_SHOT):
+                continue
+            best = v if best is None else max(best, v)
+        return best
     med_mean = np.median([r["mean"] for r in frames if r["mean"]]) if any(r["mean"] for r in frames) else None
     for r in frames:
         reasons, ratio = [], 1.0
         if n >= 2:
             # log1p(var) differences ~ log of the variance ratio
-            if use_eye and eye_ok(r) and best_eye is not None:
-                ratio = math.exp(r["eye"] - best_eye)
-            elif r[key] is not None and best_tile is not None:
-                ratio = math.exp(r[key] - best_tile)
+            if use_eye and eye_ok(r):
+                be = ref_best(r, lambda o: o["eye"] if eye_ok(o) else None)
+                ratio = math.exp(r["eye"] - be) if be is not None else 1.0
+            elif r[key] is not None:
+                bt = ref_best(r, lambda o: o[key])
+                ratio = math.exp(r[key] - bt) if bt is not None else 1.0
             if ratio <= focus_ratio:
                 reasons.append("focus")
             if ((r["face_px"] or 0) >= EYE_FACE_MIN and r["lm_fit"] == 1 and r["blink"] is not None
@@ -125,8 +139,8 @@ def cull_burst(frames, focus_ratio=FOCUS_RATIO, blink_t=BLINK_T, sim_t=SIM_T, me
                 reasons.append("eyes")
             if r["mean"] and med_mean and abs(math.log2(r["mean"] / med_mean)) > EXPO_STOPS:
                 reasons.append("exposure")
-        if r["clip_hi"] is not None and r["clip_hi"] > CLIP_HI:
-            reasons.append("exposure")
+        # (an absolute "> 25% blown" rule was dropped: bright skies tripped it on the burst's
+        #  sharpest frame, _NJS2806; exposure is judged only relative to the burst)
         out[r["id"]] = ["reject" if reasons else "keep", ",".join(dict.fromkeys(reasons)), None, ratio]
     # near-duplicate groups among survivors
     keep = [r for r in frames if out[r["id"]][0] == "keep" and r["emb"] is not None]
