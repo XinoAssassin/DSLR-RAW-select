@@ -157,6 +157,30 @@ Deliberately conservative: a wrong reject hides a good frame, a missed one only 
 Known misses: a motion-blurred frame that no longer looks like its sharp sibling; the eyes rule
 also fires on looking down and squinting smiles.
 
+## Viewing and selecting — `viewer.py`
+
+```bash
+$PY tools/cull.py   --cache C run                       # verdicts + model stars
+$PY tools/viewer.py --cache C [--host 0.0.0.0] [--port 8770]
+```
+
+Browser viewer: shoot → bursts → filmstrip + large preview, with the model's coarse rating:
+
+| Model stars | Meaning |
+|---|---|
+| 1★ | rejected — obvious flaw (reason shown: focus / eyes / exposure) |
+| 2★ | member of a near-duplicate group, not the suggestion |
+| 3★ | unique frame, keep |
+| 4★ | suggested frame of its group (best topiq_nr + musiq within the group — a weak hint) |
+
+Keys: ←/→ frame, ↑/↓ burst, `P` pick, `X` reject, `U` clear, `0`–`5` your stars, `Z` or click =
+1:1 zoom from the half decode, `C` compare with the group's suggestion, `G` next group,
+`F` hide model rejects. **Your marks are stored only in the index (table `marks`)** — nothing is
+written to image files, sidecars or Lightroom. "Export my picks" gives a plain list of file paths.
+
+Why not XnView: it reads RAW ratings only from `.xmp` sidecars beside the RAW files — the same
+files Lightroom reads — so showing model ratings there would mean writing next to the originals.
+
 ## Teaching it your taste (shelved: on a random test set the learned ranker did not beat single IQA scores) — `features.py`, `weak_labels.py`, `activelearn.py`
 
 The component scores do not encode the user's taste: the equal-weight fused score agrees with
