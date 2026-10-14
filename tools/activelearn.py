@@ -689,7 +689,7 @@ class LabelSession:
         self.i = max(0, self.i - 1)
 
 
-def serve(session: LabelSession, port):
+def serve(session: LabelSession, port, host="127.0.0.1"):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -729,8 +729,9 @@ def serve(session: LabelSession, port):
                 session.undo()
             self._send(200, b"{}", "application/json")
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), H)
-    print(f"label: open http://127.0.0.1:{port}/  ({len(session.batch)} pairs). Ctrl-C to stop early;"
+    httpd = ThreadingHTTPServer((host, port), H)
+    shown = host if host not in ("0.0.0.0", "") else "<this machine's IP>"
+    print(f"label: open http://{shown}:{port}/  ({len(session.batch)} pairs). Ctrl-C to stop early;"
           f" every decision is saved as it is made.")
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
@@ -859,7 +860,7 @@ def cmd_label(con, db, data, args):
             print("label: no unasked pairs left")
             break
         sess = LabelSession(db, data, batch, batch_no + rnd)
-        serve(sess, args.port)
+        serve(sess, args.port, args.host)
         cmd_fit(con, data, args)
         if sess.i < len(batch):
             break
@@ -978,6 +979,8 @@ def main(argv=None):
         p.add_argument("--show", type=int, default=15)
         if name == "label":
             p.add_argument("--port", type=int, default=8765)
+            p.add_argument("--host", default="127.0.0.1",
+                           help="bind address; 0.0.0.0 serves the page to the LAN (no authentication)")
             p.add_argument("--rounds", type=int, default=1, help="batches in a row (refit between)")
     sub.add_parser("fit", help="fit on decisions + weak labels, write learned scores")
     sub.add_parser("curve", help="learning curve over the user's decisions")
