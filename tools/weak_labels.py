@@ -1,6 +1,12 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Weak "the user chose this frame" labels for the 2025 library.
+"""Weak "the user chose this frame" labels for any catalog year / root (default: 2025).
+
+The Lightroom catalog is the index: frames are catalog images keyed by (folder, basename),
+never basename alone (the _NJS counter wraps across years; ARW + LR-DNG twins share a
+basename and are merged into one frame). Folders are listed only under --scan-roots (local
+disks, default D:/Pictures/DSLRs/) to read XMP sidecars and DNG-conversion stats; the NAS is
+never walked or read.
 
 Sources (all read-only; nothing is written next to the RAWs or into the catalog):
 
@@ -10,15 +16,24 @@ Sources (all read-only; nothing is written next to the RAWs or into the catalog)
   export_catalog  a "导出 - 硬盘" history step on the image.
   edit_catalog    any develop history step that is not bookkeeping (导入/复位设置/源元数据/导出)
                   and not a paste (粘贴设置/同步设置).
+  derivative_file a "-编辑" (Edit in Photoshop) / "-已增强" (Enhance) derivative of the frame
+                  in the catalog.
   xmp_individual  an .xmp sidecar whose develop fingerprint is unique in the shoot.
-  xmp_batch / paste_batch / export_batch
+  xmp_batch / paste_batch / export_batch / edit_batch
                   the same action applied to a run of >= BATCH_MIN consecutive frames within
                   BATCH_WINDOW_S seconds (or an identical XMP fingerprint): one Sync/Paste/
                   bulk export, not N choices. Members get a low weight and a shared group id.
+  bulk            (NOT labelled) a history step whose (name, round(dateCreated)) hit
+                  >= BULK_MIN images catalog-wide: Auto / Paste / Sync / export applied to a
+                  whole import. Bulk steps are dropped before the rules above; a frame whose
+                  only edits (or exports) are bulk gets nothing from them, so it stays a
+                  usable unlabelled sibling. Counts are in summary.per_year.
   dng_convert     measured BULK (contiguous ranges, whole folders) -> reported, never labelled.
 
 Usage:
-    python tools/weak_labels.py [--catalog LRCAT] [--src DIR] [--exports DIR] [--out JSON]
+    python tools/weak_labels.py [--years 2025 | 2023,2024 | all] [--roots P:/DSLR/,...]
+                                [--scan-roots D:/Pictures/DSLRs/] [--catalog LRCAT]
+                                [--exports DIR] [--out JSON]
 """
 from __future__ import annotations
 
@@ -37,7 +52,8 @@ from collections import Counter, defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 DEF_CATALOG = r"C:\Users\phnjs\Pictures\Lightroom\Lightroom Catalog-v13-3.lrcat"
-DEF_SRC = r"D:\Pictures\DSLRs\2025"
+DEF_YEARS = "2025"
+DEF_SCAN_ROOTS = "D:/Pictures/DSLRs/"   # local roots whose year folders may be listed
 DEF_EXPORTS = r"D:\GoogleDrive\Lightroom_Output"
 DEF_OUT = os.path.join(tempfile.gettempdir(), "weak_labels.json")
 FFMPEG = r"T:\ffmpeg\ffmpeg.exe"
@@ -45,15 +61,25 @@ FFPROBE = r"T:\ffmpeg\ffprobe.exe"
 
 BOOKKEEPING = ("导入", "复位设置", "源元数据", "导出")
 PASTE = ("粘贴设置", "同步设置")
-EXPORT = "导出 - 硬盘"
+EXPORT = "导出"                 # "导出 - 硬盘 (2023-09-27 22:22:34)"; tested before BOOKKEEPING
 LR_EPOCH = dt.datetime(2001, 1, 1)          # Lightroom dateCreated = seconds since 2001-01-01
 BATCH_MIN = 3          # >= this many consecutive frames hit by one action = batch
 BATCH_WINDOW_S = 60    # action timestamps within this many seconds = one action
+BULK_MIN = 20          # one (step name, second) applied to >= this many images = bulk
 BURST_GAP_S = 2        # consecutive captureTime gap <= this = same burst
 HASH_MATCH = 12        # dHash (64 bit) distance accepted as "same picture"
+STRONG = 0.8
+FULL_FRAC = 0.5        # labelled (any weight) >= this fraction of a folder = culled set,
+                       # no unlabelled siblings to pair against
 W = {"export": 1.0, "individual": 0.8, "batch": 0.2}
 
-FRAME_RE = re.compile(r"^(_NJS\d{4})(?:-\d+)?$")
+# camera frame names in the catalog; a "-N" suffix (duplicate / virtual copy) folds into the frame
+FRAME_RE = re.compile(r"^(_NJS\d{4}|NJS_\d{4}|_?DSC_?\d{4,5}|_\d{7}|DJI_\d{14}_\d{4}_D"
+                      r"|\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(?:_\d+)?|\d{14})(?:-\d+)?$")
+NJS_RE = re.compile(r"^_NJS\d{4}$")          # counter diagnostics only
+DERIV_RE = re.compile(r"^(.+?)-(?:编辑|已增强)")
+VIDEO = {"mp4", "mov", "avi", "mts"}
+LAST_DIGITS = re.compile(r"(\d+)\D*$")
 
 
 def frame_base(name: str):
@@ -62,18 +88,32 @@ def frame_base(name: str):
 
 
 def num(base: str) -> int:
-    return int(base[4:8])
+    """Frame counter = last digit group of the base (_NJS0123 -> 123, DJI_..._0010_D -> 10)."""
+    m = LAST_DIGITS.search(base)
+    return int(m.group(1)) if m else 0
 
 
 def parse_time(s: str):
     return dt.datetime.fromisoformat(s[:19]) if s else None
 
 
+def norm_root(r: str) -> str:
+    r = r.strip().replace("\\", "/")
+    return r if r.endswith("/") else r + "/"
+
+
+def parse_years(s: str):
+    """'2025' / '2023,2024' / 'all' -> set of 'YYYY' strings, or None for all."""
+    if s.strip().lower() == "all":
+        return None
+    return {y.strip() for y in s.split(",") if y.strip()}
+
+
 # --------------------------------------------------------------------------- inventory
 
-def scan_src(src):
-    """{(shoot, base): {'arw': path, 'dng': path, 'xmp': path}} for _NJS frames on disk."""
-    frames = defaultdict(dict)
+def scan_src(src, frames=None):
+    """{(shoot, base): {'arw': path, 'dng': path, 'xmp': path}} for frames on a local disk."""
+    frames = defaultdict(dict) if frames is None else frames
     for shoot in sorted(os.listdir(src)):
         d = os.path.join(src, shoot)
         if not os.path.isdir(d):
@@ -81,7 +121,7 @@ def scan_src(src):
         for f in os.listdir(d):
             stem, ext = os.path.splitext(f)
             b = frame_base(stem)
-            if b:
+            if b and ext.lower()[1:] not in VIDEO:
                 frames[(shoot, b)].setdefault(ext.lower()[1:], os.path.join(d, f))
     return frames
 
@@ -90,27 +130,70 @@ def open_catalog(path):
     return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
 
 
-def catalog_images(con):
-    """{(shoot, base): {'capture': datetime, 'ids': [id_local,...]}} for 2025 frames."""
-    out = defaultdict(lambda: {"capture": None, "ids": []})
-    q = """select i.id_local, fo.pathFromRoot, f.baseName, i.captureTime
+def catalog_rows(con):
+    """(id, root, year, shoot, baseName, ext, captureTime) for images under a YYYY/ folder."""
+    q = """select i.id_local, rf.absolutePath, fo.pathFromRoot, f.baseName, f.extension,
+                  i.captureTime
            from Adobe_images i
            join AgLibraryFile f on i.rootFile = f.id_local
            join AgLibraryFolder fo on f.folder = fo.id_local
-           join AgLibraryRootFolder rf on fo.rootFolder = rf.id_local
-           where fo.pathFromRoot like '2025/%' and rf.absolutePath = 'D:/Pictures/DSLRs/'"""
-    for iid, pfr, base, cap in con.execute(q):
+           join AgLibraryRootFolder rf on fo.rootFolder = rf.id_local"""
+    for iid, root, pfr, base, ext, cap in con.execute(q):
+        parts = [p for p in pfr.split("/") if p]
+        if not parts or not re.fullmatch(r"\d{4}", parts[0]):
+            continue                     # e.g. the Lightroom_Output root: exports, not frames
+        yield iid, norm_root(root), parts[0], parts[-1], base, (ext or "").lower(), cap
+
+
+def catalog_images(con, years, roots):
+    """-> (img, derivs).
+
+    img:    {(shoot, base): {'capture', 'ids', 'root', 'year'}} for the selected frames
+    derivs: {image id of a '-编辑'/'-已增强' derivative: (shoot, base) of its source frame}
+    """
+    img = defaultdict(lambda: {"capture": None, "ids": [], "root": None, "year": None})
+    derivs = {}
+    for iid, root, year, shoot, base, ext, cap in catalog_rows(con):
+        if (years and year not in years) or (roots and root not in roots) or ext in VIDEO:
+            continue
         b = frame_base(base)
         if not b:
+            m = DERIV_RE.match(base)
+            if m and frame_base(m.group(1)):
+                derivs[iid] = (shoot, frame_base(m.group(1)))
             continue
-        rec = out[(pfr.split("/")[1], b)]
+        rec = img[(shoot, b)]
+        if rec["root"] not in (None, root):
+            raise SystemExit(f"folder {shoot!r} exists under two roots; (folder, base) is ambiguous")
         rec["ids"].append(iid)
         rec["capture"] = rec["capture"] or parse_time(cap)
-    return out
+        rec["root"], rec["year"] = root, year
+    return img, derivs
 
 
-def catalog_history(con, img):
-    """{key: [(kind, lr_seconds, name)]} with kind in edit/paste/export."""
+def step_kind(name):
+    if name.startswith(EXPORT):
+        return "export"
+    if name.startswith(PASTE):
+        return "paste"
+    if not name.startswith(BOOKKEEPING):
+        return "edit"
+    return None
+
+
+def bulk_steps(con):
+    """{(name, round(dateCreated)): n_images} for labelling steps that hit >= BULK_MIN images
+    in the same second, catalog-wide (one bulk session can span folders and years)."""
+    hit = defaultdict(set)
+    for iid, t, name in con.execute("select image, round(dateCreated), name "
+                                    "from Adobe_libraryImageDevelopHistoryStep"):
+        if name and step_kind(name):
+            hit[(name, t)].add(iid)
+    return {k: len(v) for k, v in hit.items() if len(v) >= BULK_MIN}
+
+
+def catalog_history(con, img, bulk):
+    """{key: [(kind, lr_seconds, name, bulk_group | None)]}, kind in edit/paste/export."""
     id2key = {i: k for k, r in img.items() for i in r["ids"]}
     hist = defaultdict(list)
     for iid, t, name in con.execute(
@@ -118,12 +201,15 @@ def catalog_history(con, img):
         k = id2key.get(iid)
         if k is None or not name:
             continue
-        if name.startswith(EXPORT):
-            hist[k].append(("export", t, name))
-        elif name.startswith(PASTE):
-            hist[k].append(("paste", t, name))
-        elif not name.startswith(BOOKKEEPING):
-            hist[k].append(("edit", t, name))
+        kind = step_kind(name)
+        if kind is None:
+            continue
+        n = bulk.get((name, round(t)))
+        g = None
+        if n:
+            when = (LR_EPOCH + dt.timedelta(seconds=round(t))).isoformat(sep=" ")
+            g = f"bulk:{name.split(' (')[0]}@{when}x{n}"
+        hist[k].append((kind, t, name, g))
     return hist
 
 
@@ -272,15 +358,17 @@ def preview_img(files):
     return None
 
 
-def match_exports(exports_dir, frames, img):
+def match_exports(exports_dir, frames, img, years):
     """-> per-file records; a frame is confirmed only if EXIF DTO == captureTime.
 
-    dHash is recorded but is NOT the verifier: cropped / straightened exports of the true
-    frame score 15-25, the same range as different photos with the same counter (17-33).
+    Candidates are all selected frames (catalog + local disk) with the export's base; the one
+    whose captureTime equals the DTO wins. dHash is recorded (only when the RAW is on a local
+    disk -- the NAS is not read) but is NOT the verifier: cropped / straightened exports of the
+    true frame score 15-25, the same range as different photos with the same counter (17-33).
     """
     from PIL import Image
     by_base = defaultdict(list)
-    for k in frames:
+    for k in sorted(set(frames) | set(img)):
         by_base[k[1]].append(k)
     recs = []
     for f in sorted(os.listdir(exports_dir)):
@@ -290,28 +378,32 @@ def match_exports(exports_dir, frames, img):
             continue
         path = os.path.join(exports_dir, f)
         dto = exif_dto(path)
+        in_scope = dto is not None and (years is None or str(dto.year) in years)
         rec = {"file": f, "base": b, "key": None, "exif_dto": str(dto),
-               "status": "raw_missing" if dto and dto.year == 2025 else "no_2025_frame"}
+               "status": "raw_missing" if in_scope else "out_of_scope_year"}
         cands = by_base.get(b, [])
         if cands:
-            k = cands[0]
+            hit = [k for k in cands if dto is not None and img.get(k, {}).get("capture") == dto]
+            k = hit[0] if hit else cands[0]
             cap = img.get(k, {}).get("capture")
             mtime = dt.datetime.fromtimestamp(os.path.getmtime(path))
-            rec.update(shoot=k[0], capture=str(cap), exif_dto=str(dto), mtime=str(mtime)[:19])
+            rec.update(shoot=k[0], capture=str(cap), exif_dto=str(dto), mtime=str(mtime)[:19],
+                       n_candidates=len(cands))
             if dto is not None and cap is not None and dto == cap:
                 rec["status"] = "confirmed"
             elif dto is not None and cap is not None:
-                rec["status"] = "different_capture"  # same counter value, different photo
+                rec["status"] = "different_capture"  # same counter value(s), different photo(s)
             elif cap is not None and mtime < cap:
-                rec["status"] = "different_capture"  # exported before the 2025 frame existed
+                rec["status"] = "different_capture"  # exported before the frame existed
             else:
                 rec["status"] = "unverified"
-            try:
-                ex = heic_gray(path) if ext.lower() == ".heic" else Image.open(path).convert("L")
-                pv = preview_img(frames[k])
-                rec["dhash"] = dhash_dist(ex, pv) if pv is not None else None
-            except Exception as e:  # noqa: BLE001 - report, never crash the label run
-                rec["dhash_error"] = f"{type(e).__name__}: {e}"[:200]
+            if k in frames:                          # local RAW only; never read the NAS
+                try:
+                    ex = heic_gray(path) if ext.lower() == ".heic" else Image.open(path).convert("L")
+                    pv = preview_img(frames[k])
+                    rec["dhash"] = dhash_dist(ex, pv) if pv is not None else None
+                except Exception as e:  # noqa: BLE001 - report, never crash the label run
+                    rec["dhash_error"] = f"{type(e).__name__}: {e}"[:200]
             if rec["status"] == "unverified" and rec.get("dhash") is not None \
                     and rec["dhash"] <= HASH_MATCH:
                 rec["status"] = "confirmed_hash_only"
@@ -376,8 +468,8 @@ def counter_gaps(frames):
 
 
 def pairwise_stats(labels, burst_size, pos_by_burst):
-    """Usable (positive, unlabelled-sibling) pairs for weight >= 0.8 positives."""
-    strong_bursts = Counter(L["burst"] for L in labels if L["weight"] >= 0.8 and L["burst"])
+    """Usable (positive, unlabelled-sibling) pairs for weight >= STRONG positives."""
+    strong_bursts = Counter(L["burst"] for L in labels if L["weight"] >= STRONG and L["burst"])
     pairs = sizes = 0
     for b, n_pos in strong_bursts.items():
         neg = burst_size[b] - len(pos_by_burst[b])
@@ -397,18 +489,46 @@ def main(argv=None):
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--catalog", default=DEF_CATALOG)
-    ap.add_argument("--src", default=DEF_SRC)
+    ap.add_argument("--years", default=DEF_YEARS,
+                    help="comma list of capture-folder years, or 'all' (default %(default)s)")
+    ap.add_argument("--roots", default=None,
+                    help="comma list of catalog root folders to keep, e.g. P:/DSLR/ (default: all)")
+    ap.add_argument("--scan-roots", default=DEF_SCAN_ROOTS,
+                    help="local roots whose YYYY/<shoot> folders are listed for XMP / DNG stats; "
+                         "'' = none. Never put a NAS root here.")
     ap.add_argument("--exports", default=DEF_EXPORTS)
     ap.add_argument("--out", default=DEF_OUT)
     a = ap.parse_args(argv)
+    years = parse_years(a.years)
+    roots = {norm_root(r) for r in a.roots.split(",") if r.strip()} if a.roots else None
+    scan_roots = [norm_root(r) for r in a.scan_roots.split(",") if r.strip()]
 
-    frames = scan_src(a.src)
     con = open_catalog(a.catalog)
-    img = catalog_images(con)
-    hist = catalog_history(con, img)
+    img, derivs = catalog_images(con, years, roots)
+    sel_years = sorted({r["year"] for r in img.values()}) if years is None else sorted(years)
+
+    frames = defaultdict(dict)                  # local files only
+    where = {}                                  # key -> (root, year) for disk-only frames
+    for sr in scan_roots:
+        if roots and sr not in roots:
+            continue
+        for y in sel_years:
+            d = os.path.join(sr, y)
+            if os.path.isdir(d):
+                before = set(frames)
+                scan_src(d, frames)
+                for k in set(frames) - before:
+                    where.setdefault(k, (sr, y))
+
+    bulk = bulk_steps(con)
+    hist = catalog_history(con, img, bulk)
     burst = bursts(img)
 
-    # --- catalog history: per-action batch detection
+    def root_year(k):
+        r = img.get(k)
+        return (r["root"], r["year"]) if r else where.get(k, (None, None))
+
+    # --- catalog history: bulk steps removed, then per-action batch detection
     lab = defaultdict(lambda: {"sources": set(), "weight": 0.0, "group": None})
 
     def add(k, src, w, group=None):
@@ -418,12 +538,20 @@ def main(argv=None):
         if group and not r["group"]:
             r["group"] = group
 
-    ev = defaultdict(list)
+    ev = defaultdict(list)                       # non-bulk steps: (key, first time)
+    raw_kind = defaultdict(set)                  # any step of the kind, bulk or not
+    bulk_only = defaultdict(dict)                # kind -> {key: bulk group}
     for k, steps in hist.items():
         for kind in ("edit", "paste", "export"):
-            ts = [t for kd, t, _ in steps if kd == kind]
+            st = [(t, g) for kd, t, _, g in steps if kd == kind]
+            if not st:
+                continue
+            raw_kind[kind].add(k)
+            ts = [t for t, g in st if g is None]
             if ts:
                 ev[kind].append((k, min(ts)))
+            else:
+                bulk_only[kind][k] = min(st)[1]
     # an edit only counts as batch if it is itself a run; pastes are batch by definition
     edit_batch = batch_groups(ev["edit"], "edit")
     export_batch = batch_groups(ev["export"], "export")
@@ -441,7 +569,12 @@ def main(argv=None):
         else:
             add(k, "export_catalog", W["export"])
 
-    # --- XMP sidecars
+    # --- Photoshop / Enhance derivatives
+    deriv_keys = {k for k in derivs.values() if k in img}
+    for k in deriv_keys:
+        add(k, "derivative_file", W["export"])
+
+    # --- XMP sidecars (local disks only)
     xmp, xmp_reps, xmp_mdate = xmp_labels(frames)
     for k, v in xmp.items():
         if v == "individual":
@@ -452,7 +585,7 @@ def main(argv=None):
                 lab[k]["sources"].add("xmp_batch_source")
 
     # --- export files
-    exp = match_exports(a.exports, frames, img)
+    exp = match_exports(a.exports, frames, img, years)
     for r in exp:
         if r["key"]:
             add(r["key"], "export_file" if r["status"] == "confirmed" else "export_file_hash_only",
@@ -460,29 +593,75 @@ def main(argv=None):
 
     # --- assemble
     labels = []
-    for k in sorted(lab, key=lambda k: (k[0], num(k[1]))):
+    for k in sorted(lab, key=lambda k: (k[0], num(k[1]), k[1])):
         r = lab[k]
-        b = burst.get(k)
+        root, year = root_year(k)
         labels.append({"shoot": k[0], "base": k[1], "label": 1, "weight": round(r["weight"], 2),
-                       "sources": sorted(r["sources"]), "group": r["group"], "burst": b})
+                       "sources": sorted(r["sources"]), "group": r["group"], "burst": burst.get(k),
+                       "root": root, "year": year})
 
     burst_size = Counter(burst.values())
     pos_by_burst = defaultdict(set)
     for L in labels:
         if L["burst"]:
             pos_by_burst[L["burst"]].add(L["base"])
-    strong = [L for L in labels if L["weight"] >= 0.8]
+
+    def usable(L):
+        b = L["burst"]
+        return bool(b) and burst_size[b] >= 2 and burst_size[b] - len(pos_by_burst[b]) >= 1
+
+    strong = [L for L in labels if L["weight"] >= STRONG]
+    frames_per_shoot = Counter(k[0] for k in img)
+    shoot_ry = {}
+    for k in img:
+        shoot_ry.setdefault(k[0], root_year(k))
     per_shoot = defaultdict(lambda: {"strong": 0, "strong_in_burst_with_neg_sibling": 0,
                                       "weak": 0})
     for L in labels:
         s = per_shoot[L["shoot"]]
-        if L["weight"] >= 0.8:
+        if L["weight"] >= STRONG:
             s["strong"] += 1
-            b = L["burst"]
-            if b and burst_size[b] - len(pos_by_burst[b]) >= 1 and burst_size[b] >= 2:
+            if usable(L):
                 s["strong_in_burst_with_neg_sibling"] += 1
         else:
             s["weak"] += 1
+    for shoot, s in per_shoot.items():
+        n = frames_per_shoot.get(shoot, 0)
+        s["frames"] = n
+        s["root"], s["year"] = shoot_ry.get(shoot) or where.get(
+            next((k for k in frames if k[0] == shoot), None), (None, None))
+        s["labelled_frac"] = round((s["strong"] + s["weak"]) / n, 3) if n else None
+        s["fully_labelled"] = bool(n) and s["strong"] + s["weak"] >= FULL_FRAC * n
+    fully = sorted(sh for sh, s in per_shoot.items() if s["fully_labelled"])
+
+    per_year = {}
+    for y in sorted({ry[1] for ry in shoot_ry.values() if ry[1]} | {L["year"] for L in labels
+                                                                      if L["year"]}):
+        def yk(keys):
+            return sum(1 for k in keys if root_year(k)[1] == y)
+        ys = [L for L in labels if L["year"] == y]
+        per_year[y] = {
+            "catalog_frames": yk(img),
+            "frames_with_edit_steps": yk(raw_kind["edit"]),
+            "edit_bulk_only": yk(bulk_only["edit"]),
+            "edit_after_bulk": yk(k for k, _ in ev["edit"]),
+            "edit_consecutive_batch": yk(edit_batch),
+            "edit_individual": yk(k for k, _ in ev["edit"] if k not in edit_batch),
+            "frames_with_export_steps": yk(raw_kind["export"]),
+            "export_bulk_only": yk(bulk_only["export"]),
+            "export_consecutive_batch": yk(export_batch),
+            "export_individual": yk(k for k, _ in ev["export"] if k not in export_batch),
+            "frames_with_paste": yk(raw_kind["paste"]),
+            "paste_bulk_only": yk(bulk_only["paste"]),
+            "derivative_frames": yk(deriv_keys),
+            "export_files_confirmed": yk({r["key"] for r in exp if r["key"]}),
+            "labels": len(ys),
+            "strong": sum(1 for L in ys if L["weight"] >= STRONG),
+            "strong_in_burst_with_neg_sibling": sum(1 for L in ys
+                                                    if L["weight"] >= STRONG and usable(L)),
+            "weak": sum(1 for L in ys if L["weight"] < STRONG),
+            "fully_labelled_folders": [sh for sh in fully if per_shoot[sh]["year"] == y],
+        }
 
     raw_counts = {
         "xmp_files": sum(1 for f in frames.values() if "xmp" in f),
@@ -495,32 +674,44 @@ def main(argv=None):
         "catalog_frames_with_export": len(ev["export"]),
         "catalog_export_batch_members": len(export_batch),
         "catalog_export_batch_groups": len(set(export_batch.values())),
+        "catalog_edit_bulk_only": len(bulk_only["edit"]),
+        "catalog_export_bulk_only": len(bulk_only["export"]),
+        "catalog_paste_bulk_only": len(bulk_only["paste"]),
+        "bulk_step_sessions": len(bulk),
+        "derivative_frames": len(deriv_keys),
         "export_files": len(exp),
         "export_files_by_status": dict(Counter(r["status"] for r in exp)),
         "export_frames_confirmed": len({r["key"] for r in exp if r["key"]}),
     }
     summary = {
+        "years": sel_years, "roots": sorted(roots) if roots else "all", "scan_roots": scan_roots,
         "raw": raw_counts,
         "labels_total": len(labels),
         "labels_weight_ge_0.8": len(strong),
         "by_source_after_merge": dict(Counter(s for L in labels for s in L["sources"])),
+        "per_year": per_year,
         "per_shoot": dict(sorted(per_shoot.items())),
+        "fully_labelled_folders": {sh: {k: per_shoot[sh][k] for k in
+                                        ("root", "frames", "strong", "weak", "labelled_frac")}
+                                   for sh in fully},
         "strong_in_burst_with_neg_sibling": sum(v["strong_in_burst_with_neg_sibling"]
                                                 for v in per_shoot.values()),
         "pairwise": pairwise_stats(labels, burst_size, pos_by_burst),
         "catalog_frames_without_capture_time": sum(1 for k in frames if k not in img),
-        "dng_conversion": dng_conversion(frames),
-        "counter_gaps": counter_gaps(frames),
+        "dng_conversion": dng_conversion({k: v for k, v in frames.items() if NJS_RE.match(k[1])}),
+        "counter_gaps": counter_gaps({k: v for k, v in frames.items() if NJS_RE.match(k[1])}),
         "params": {"BATCH_MIN": BATCH_MIN, "BATCH_WINDOW_S": BATCH_WINDOW_S,
-                   "BURST_GAP_S": BURST_GAP_S, "HASH_MATCH": HASH_MATCH, "weights": W},
+                   "BULK_MIN": BULK_MIN, "BURST_GAP_S": BURST_GAP_S, "HASH_MATCH": HASH_MATCH,
+                   "FULL_FRAC": FULL_FRAC, "weights": W},
     }
     doc = {"generated": dt.datetime.now().isoformat(timespec="seconds"),
            "labels": labels, "exports": exp, "summary": summary}
     with open(a.out, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, ensure_ascii=False, indent=1, default=str)
 
-    print(json.dumps({k: summary[k] for k in ("raw", "labels_total", "labels_weight_ge_0.8",
-                                              "by_source_after_merge", "per_shoot",
+    print(json.dumps({k: summary[k] for k in ("years", "raw", "labels_total",
+                                              "labels_weight_ge_0.8", "by_source_after_merge",
+                                              "per_year", "fully_labelled_folders",
                                               "strong_in_burst_with_neg_sibling", "pairwise")},
                      ensure_ascii=False, indent=1))
     print(f"wrote {a.out}")
