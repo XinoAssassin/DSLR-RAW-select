@@ -465,8 +465,13 @@ user-flagged soft burst cleanly where the whole-face crop failed (a sharp prop i
 - **At 106 decided pairs** (+51 ties), leave-one-out: ~62–66% with all features, ~70% with the
   content features only — intervals overlap; not conclusive.
 - **Content signal (n=61–106 pairs):** the user prefers the frame with more camera-directed gaze
-  (66%, p≈0.02) and, surprisingly, the *less* sharp eye patch (63%, p≈0.002 — unexplained). Raw
-  "other faces" counts point the wrong way because intended group shots dominate.
+  (66%, p≈0.02). The apparent preference for the *less* sharp eye patch (63% of 92 pairs) was
+  mostly artefact — blinks (hard lash line), glasses glare, and patches landing on hair when no
+  eye is visible. Gated to open, visible, near-frontal eyes it is 41% of 56 pairs (p=0.23), and
+  the model now uses it only under that gate. Raw "other faces" counts point the wrong way
+  because intended group shots dominate.
+- **Feature freeze:** ~60 stored columns, 43 used by the model; both companion/bystander
+  heuristics (face-based and Keypoint R-CNN person-based) are stored but shelved.
 
 ### 8.4 Weak labels from the catalog (`tools/weak_labels.py --years all`)
 
