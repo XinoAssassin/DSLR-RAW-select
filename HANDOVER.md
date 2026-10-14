@@ -312,10 +312,42 @@ YuNet (`face_detection_yunet_2023mar.onnx`, 233 KB) on 20 ARW, preview vs full:
 - **Not yet measured:** whether EAR (eye-aspect-ratio) closed-eye thresholds survive at ~50 px eye
   regions. **This is the single highest-value remaining face experiment.**
 
-### EXP 6 — VLM arbitration  (**NOT STARTED**)
+### EXP 6 — VLM arbitration  (run 2026-10-14; verdict: **drop from the culling decision**)
 
-No VLM was run. Planned: Qwen2.5-VL-7B (AWQ, ~6 GB) or InternVL2.5-8B on 16 GB; Florence-2-base for
-bulk tagging. **Not started.**
+Script `experiments/exp6_vlm.py` (untracked). Qwen2.5-VL-7B-Instruct in bitsandbytes nf4 (the AWQ
+checkpoint needs autoawq/gptqmodel, not installed; same ~6 GB class): 5.51 GB resident, 11.35 GB
+peak, 12 s load. Florence-2-base: 0.61 GB peak. Loaded in separate phases, never together.
+Answers read from next-token logits (digit 0-9 expectation, P(Yes), P("1") vs P("2")).
+
+**Ground truth (small, provisional):** the user's 36 decided pairs from active-learning batch 1
+(loop-selected near-ties / disagreements / random) + 25 exported-or-edited frames vs the sibling the
+score ensemble would pick. n=61 pairs. Brackets are 95% Wilson intervals.
+
+| method | user pairs (n=36) | exports vs ensemble pick (n=25) | all (n=61) |
+|---|---|---|---|
+| VLM pairwise, both orders averaged | 61% [45-75] | 44% [27-63] | **54% [42-66]** |
+| VLM per-image rating compared | 56% [40-70] | 60% [41-77] | **57% [45-69]** |
+| Qwen judging from two Florence captions | 44% [30-60] | 60% [41-77] | 51% [39-63] |
+| score-ensemble prior (no VLM) | 47% [32-63] | 32% [17-52] | 41% [30-54] |
+
+- **Position bias dominates pairwise answers:** slot 2 chosen in 84% of 122 asks; the same frame
+  was chosen in both orders for only 5% [2-13] of pairs.
+- **Per-image ratings do not separate burst siblings:** expected rating 7.58 ± 0.31 on 0-9 over all
+  120 images; median |gap| within a user pair 0.034, < 0.1 for 83% of pairs.
+- **Preview is enough (Q1, n=40):** rating ρ(preview, full@2x preview) = 0.917 vs 0.952 between two
+  renderings of the full decode; sharp-verdict flips 3-5/40 for every pairing, eyes-closed flips
+  0-1/20. The answer changes no more from preview→full than between two full renderings.
+- **Blind to misfocus (n=20):** Gaussian blur σ = 3 full-res px turned "sharp" into "not sharp" in
+  1/20 frames at preview size and 2/20 at 3.5 MP; mean rating moved 7.39 → 7.31. It cannot do S6's job.
+- **Throughput:** 1.00 s per image at preview size (2,301 tokens), 2.70 s at 3.5 MP, 2.64 s per
+  pair, 74 ms for a text-only caption comparison. Florence-2-base: 0.58 s per caption.
+- **Florence captions are a detour:** word overlap preview vs full decode of the *same* frame
+  (Jaccard 0.67) is no higher than between the two different frames of a pair (0.62), so caption
+  differences inside a burst are noise; judging from captions is at chance (51%).
+
+Conclusion: at n=61 nothing the VLM does is distinguishable from chance on the cases the ensemble
+cannot separate, and it cannot see focus. Not used in S7. Re-test only with a different approach
+(e.g. a fine-tuned or explicitly position-debiased judge) and more user decisions.
 
 ---
 
