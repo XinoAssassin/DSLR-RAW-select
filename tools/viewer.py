@@ -40,6 +40,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import rawscreener as rs  # noqa: E402
 import iccprofiles  # noqa: E402
+import personal  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS marks (
@@ -59,6 +60,8 @@ class Store:
             sys.exit(f"no index at {self.db}")
         c = self.con()
         c.executescript(SCHEMA)
+        c.executescript(personal.SCHEMA)
+        personal.ensure_marks_source(c)
         if not c.execute("SELECT name FROM sqlite_master WHERE name='cull'").fetchone():
             sys.exit("no cull results in this index; run tools/cull.py --cache ... run first")
         c.close()
@@ -86,8 +89,10 @@ class Store:
         rows = c.execute("""SELECT p.id, p.base, k.scene AS burst, p.capture_time, p.target_path, p.src_path,
                                    k.verdict, k.reasons, k.grp, k.focus, k.stars, k.suggest,
                                    k.quality, COALESCE(k.deletable,0) deletable,
-                                   COALESCE(m.pick,0) pick, m.stars mystars, m.id IS NOT NULL marked
+                                   COALESCE(m.pick,0) pick, m.stars mystars, m.id IS NOT NULL marked,
+                                   ps.score personal
                               FROM photos p JOIN cull k ON k.id=p.id LEFT JOIN marks m ON m.id=p.id
+                              LEFT JOIN personal ps ON ps.id=p.id
                              WHERE p.shoot=? ORDER BY p.capture_time, p.base""", (shoot,)).fetchall()
         sub = breakdown(c, shoot)
         c.close()
@@ -107,7 +112,8 @@ class Store:
         p0, s0 = (cur["pick"], cur["stars"]) if cur else (0, None)
         p1 = p0 if pick is None else pick
         s1 = None if clear_stars else (s0 if stars is None else stars)
-        c.execute("INSERT OR REPLACE INTO marks(id,pick,stars,ts) VALUES(?,?,?,?)", (pid, p1, s1, time.time()))
+        c.execute("INSERT OR REPLACE INTO marks(id,pick,stars,ts,source) VALUES(?,?,?,?,'user')",
+                  (pid, p1, s1, time.time()))
         c.commit()
         c.close()
         return {"id": pid, "pick": p1, "mystars": s1}
@@ -119,10 +125,27 @@ class Store:
         ids = [r[0] for r in c.execute("""SELECT k.id FROM cull k LEFT JOIN marks m ON m.id=k.id
                                           WHERE k.scene=? AND k.deletable=1 AND m.id IS NULL""", (scene,))]
         now = time.time()
-        c.executemany("INSERT INTO marks(id,pick,stars,ts) VALUES(?,-1,NULL,?)", [(i, now) for i in ids])
+        # source='accept': copied from the model -- never used to train the personal score
+        c.executemany("INSERT INTO marks(id,pick,stars,ts,source) VALUES(?,-1,NULL,?,'accept')", [(i, now) for i in ids])
         c.commit()
         c.close()
         return ids
+
+    def personal_fit(self):
+        import argparse
+        c = self.con()
+        meta = personal.cmd_fit(c, argparse.Namespace(loop_weight=0.0))
+        c.close()
+        return meta
+
+    def personal_status(self):
+        c = self.con()
+        st = personal.status(c)
+        n = c.execute("SELECT COUNT(*) FROM marks WHERE COALESCE(source,'user')='user' AND (pick != 0 OR stars IS NOT NULL)").fetchone()[0]
+        c.close()
+        st["user_marks"] = n
+        st["min_pairs"] = personal.MIN_PAIRS
+        return st
 
     def export(self, shoot, kind="picks"):
         """File paths (the catalog identity: the DNG when an ARW/DNG twin exists) for
@@ -336,7 +359,7 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>rawscreener v
 <div id="top"><b>rawscreener viewer</b><select id="shoot"></select>
 <label><input type="checkbox" id="hiderej"> hide deletable</label>
 <label><input type="checkbox" id="onlygrp"> groups only</label>
-<button id="exp">export picks</button><button id="expd">export delete list</button><span id="stat"></span>
+<button id="exp">export picks</button><button id="expd">export delete list</button><button id="pfit">train personal score</button><span id="pstat" style="color:#999"></span><span id="stat"></span>
 <a href="/colortest" target="_blank" style="color:#8ab">colour test</a> <span id="help">&larr;&rarr; frame &uarr;&darr; scene &middot; P pick X reject U clear 0-5 stars &middot; A accept model deletes &middot; Z/click zoom C compare G next group F filter</span></div>
 <div id="main"><div id="side"></div><div id="view">
 <div id="stage"><img id="big"><div id="badge"></div><div id="zoom"><div><img id="z1"><div id="z1t"></div></div><div><img id="z2"><div id="z2t"></div></div></div></div>
@@ -366,7 +389,7 @@ function render(){const c=cur();if(!c){$('side').innerHTML='';$('strip').innerHT
  $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=${TW}"><span class="s"><span class="star">${stars(f.stars)}</span> ${score(f)}</span><span class="m">${f.pick===1?'✅':f.pick===-1?'❌':f.deletable?'🗑':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
  const t=$('strip').children[fi];if(t)t.scrollIntoView({block:'nearest',inline:'center'});
  const f=c.f;$('big').src='/img/'+f.id;
- $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length}<br><span class=star>model: ${stars(f.stars)}</span> <b>${score(f)}</b>/100 &nbsp; ${modelLbl(f)}${f.quality!=null?'<br><small>score = own quality vs the rest of this shoot (top '+Math.max(1,Math.round((1-f.quality)*100))+'%)':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`+breakdownHtml(f);
+ $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length}<br><span class=star>model: ${stars(f.stars)}</span> <b>${score(f)}</b>/100${f.personal!=null?' &nbsp; <span class=mine>personal <b>'+f.personal+'</b>/100</span>':''} &nbsp; ${modelLbl(f)}${f.quality!=null?'<br><small>score = own quality vs the rest of this shoot (top '+Math.max(1,Math.round((1-f.quality)*100))+'%)':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`+breakdownHtml(f);
  $('stat').textContent=`${shoots.find(s=>s.shoot===$('shoot').value)?.n||''} frames · burst ${bi+1}/${c.vb.length}`;
  if(zoomOn)showZoom()}
 function suggestionOf(c){if(!c.f.grp)return null;return c.b.frames.filter(x=>x.grp===c.f.grp).sort((a,b)=>((b.suggest??-9)-(a.suggest??-9)))[0]}
@@ -390,7 +413,11 @@ document.addEventListener('keydown',e=>{if(e.target.tagName==='SELECT')return;co
 $('shoot').onchange=loadBursts;$('hiderej').onchange=()=>{fi=0;render()};$('onlygrp').onchange=()=>{bi=0;fi=0;render()};
 $('exp').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=picks');
 $('expd').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=delete');
-loadShoots();
+async function pstatus(){const s=await j('/api/personal');
+ $('pstat').textContent=s.active?`personal score ON (test ${Math.round(s.test_acc*100)}% vs model ${Math.round(s.baseline_acc*100)}%)`:
+  `personal score off: ${s.reason||'not trained yet'} · your marks ${s.user_marks}`}
+$('pfit').onclick=async()=>{$('pstat').textContent='training…';await j('/api/personal/fit',{method:'POST',body:'{}'});await pstatus();await loadBursts()};
+loadShoots();pstatus();
 </script></body></html>"""
 
 
@@ -412,6 +439,8 @@ def serve(store: Store, host, port):
             try:
                 if u.path == "/":
                     return self.send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                if u.path == "/api/personal":
+                    return self.send(200, json.dumps(store.personal_status()).encode(), "application/json")
                 if u.path == "/api/shoots":
                     return self.send(200, json.dumps(store.shoots()).encode(), "application/json")
                 if u.path == "/api/bursts":
@@ -438,6 +467,8 @@ def serve(store: Store, host, port):
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}")
+            if self.path == "/api/personal/fit":
+                return self.send(200, json.dumps(store.personal_fit()).encode(), "application/json")
             if self.path == "/api/accept":
                 ids = store.accept_deletes(body["scene"])
                 return self.send(200, json.dumps({"marked": ids}).encode(), "application/json")
