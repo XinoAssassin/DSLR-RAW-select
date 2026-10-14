@@ -23,7 +23,27 @@ importable; `torch` was confirmed to actually run a CUDA matmul on the RTX 5080.
 | CUDA toolkit | v13.4 (`nvcc`) |
 | GPU driver | 617.14, CUDA UMD 13.4 |
 
-## Python packages (installed, verified)
+## Project venv — use this
+
+The repo root is itself a venv (`python -m venv .`; `Lib/`, `Scripts/`, `share/` are gitignored).
+Every script under `tools/` runs in it, GPU included. Verified 2026-10-14:
+
+```
+E:\Develop\DSLR-RAW-select\Scripts\python.exe   (Python 3.12.10)
+torch 2.11.0+cu128 / torchvision 0.26.0+cu128   cuda=True, arch list includes sm_120, GPU matmul OK
+rawpy 0.27.1   pyiqa 0.1.16   timm 1.0.30   scipy 1.18.1   scikit-learn 1.9.1
+lightgbm 4.7.0   mediapipe 1.1.0   onnxruntime 1.31.0   numpy 2.5.4   Pillow 12.3.0
+opencv 5.0.0     # FaceDetectorYN (YuNet) present; CascadeClassifier gone -- nothing here uses Haar
+```
+
+`imagehash` is not installed in the venv; `tools/weak_labels.py` treats it as optional.
+`mediapipe` 1.1.0 has only the Tasks API (no `mp.solutions`); FaceLandmarker needs the
+`face_landmarker.task` bundle.
+
+## System Python packages (original exploratory environment)
+
+The experiments in `experiments/` were run with the system interpreter below. It still works,
+but it lacks lightgbm and mediapipe.
 
 ```
 torch==2.11.0+cu128

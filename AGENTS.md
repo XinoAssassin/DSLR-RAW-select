@@ -44,12 +44,17 @@ proposing an architecture, because they overturn the intuitive design:
 ## Environment (this machine — verified working)
 
 See [`ENVIRONMENT.md`](ENVIRONMENT.md) for the pinned versions and the exact install command.
-The two failure modes that cost the most time:
+
+**Interpreter: the repo-root venv, `E:\Develop\DSLR-RAW-select\Scripts\python.exe`.** It has the
+cu128 torch build and every dependency of `tools/`. Install new packages into it, not into the
+system Python.
+
+The failure modes that cost the most time:
 
 - **RTX 5080 is `sm_120` (Blackwell).** A plain `pip install torch` yields a **CPU-only** build here.
   PyTorch must come from the cu128 index — use the command in `ENVIRONMENT.md`.
-- **`opencv-python-headless` 5.x removed `cv2.CascadeClassifier`.** Pin `<5`, or use `FaceDetectorYN`
-  (YuNet) instead.
+- **OpenCV 5.x removed `cv2.CascadeClassifier`.** The venv has OpenCV 5.0.0, so use
+  `FaceDetectorYN` (YuNet) — which is what the project uses anyway. Do not reintroduce Haar.
 - **`MUSIQ` and other transformer IQA models blow up VRAM on full 8K images** (tried to allocate
   39 GB). Always cap the long side (≤1024 px for IQA) before inference.
 - Cap GPU memory with `torch.cuda.set_per_process_memory_fraction(0.80, 0)` so a mistake degrades
