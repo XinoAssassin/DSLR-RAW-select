@@ -885,7 +885,7 @@ def cmd_score(con, stage, frac, workers, limit=None):
     return n
 
 
-def cmd_finalize(con, frac=0.15, per_burst=True):
+def cmd_finalize(con, frac=0.15):
     """Pick finalists for the S6 re-read, then rank WITHIN each burst.
 
     Ranking is intra-burst by design: preview scores carry a constant in-camera
@@ -928,7 +928,7 @@ def cmd_finalize(con, frac=0.15, per_burst=True):
                 arr[np.isnan(arr)] = np.nanmean(arr) if not np.isnan(arr).all() else 0.0
         score = 0.55 * z(iq) + 0.30 * z(ae) + 0.15 * z(la)   # focus proxy weighted low: preview can't see it
         order = np.argsort(-score)
-        k = max(1, int(np.ceil(len(items) * frac))) if per_burst else int(np.ceil(len(items) * frac))
+        k = max(1, int(np.ceil(len(items) * frac)))
         rank = {int(o): i + 1 for i, o in enumerate(order)}
         for i, r in enumerate(items):
             fin = 1 if (rank[i] <= k and not r[6]) else 0
@@ -1127,7 +1127,6 @@ def main(argv=None):
 
     p = sub.add_parser("finalize", help="pick finalists for S6, rank within bursts")
     p.add_argument("--frac", type=float, default=0.15, help="finalist fraction per burst")
-    p.add_argument("--global-frac", action="store_true", help="one global fraction, not per burst")
 
     p = sub.add_parser("vlm", help="S7: optional near-tie arbitration (off by default)")
     p.add_argument("--limit", type=int, default=20)
@@ -1165,7 +1164,7 @@ def main(argv=None):
     elif a.cmd == "score":
         cmd_score(con, a.stage, 0.15, a.workers, a.limit)
     elif a.cmd == "finalize":
-        cmd_finalize(con, a.frac, per_burst=not a.global_frac)
+        cmd_finalize(con, a.frac)
     elif a.cmd == "vlm":
         cmd_vlm(con, a.limit, a.model)
     elif a.cmd == "xmp":

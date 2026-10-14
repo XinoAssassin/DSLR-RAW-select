@@ -37,7 +37,7 @@ Lightroom is running, and nothing is ever written back to it.
 | S4 | `embed [--limit N] [--batch 16]` | DINOv2-S embeddings of previews |
 | S4b | `bursts [--gap 2.0] [--cos 0.55]` | burst grouping by captureTime gap + cosine |
 | S5 | `score wide` | nima / aesthetics on previews — ranks **within a burst** only |
-| — | `finalize [--frac 0.15] [--global-frac]` | pick finalists per burst, rank in burst |
+| — | `finalize [--frac 0.15]` | pick finalists per burst, rank in burst |
 | S6 | `score final` | `rawpy` half_size re-read of finalists: focus + IQA |
 | S7 | `vlm [--limit 20] [--model ...]` | placeholder, off by default; runs nothing yet |
 | S8 | `xmp [--write] [--force] [--limit N]` | sidecars for finalists (dry run by default) |
