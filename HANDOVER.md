@@ -407,7 +407,7 @@ Next, in order:
 1. **Use `tools/cull.py` on real shoots** and have the user review its reject sheets; tune with
    `cull.py tune --portrait` as more decisions come in. Its known weak spot is motion blur that
    changes a frame's appearance (missed, not wrongly rejected).
-2. **Deliver results to Lightroom safely**: XMP only beside ARW targets with no existing sidecar
+2. **Selection happens in `tools/viewer.py`** (model stars + the user's own marks, stored only in the index; nothing written to files or Lightroom). If results ever need to reach Lightroom: XMP only beside ARW targets with no existing sidecar
    (sidecars beside DNGs are read as the DNG's metadata); otherwise a list/collection.
 3. Optional: the cross-year test (NAS index `D:\rawscreen_nas` ready: 14,049 photos, 343 strong
    user choices) — only if the ranker is revived.
