@@ -442,7 +442,8 @@ function showZoom(){const c=cur();if(!c)return;$('zoom').style.display='flex';$(
 function hideZoom(){zoomOn=false;cmpOn=false;$('zoom').style.display='none'}
 async function mark(body){const c=cur();if(!c)return;const r=await j('/api/mark',{method:'POST',body:JSON.stringify(Object.assign({id:c.f.id},body))});Object.assign(c.f,r);render()}
 $('big').addEventListener('click',e=>{const r=e.target.getBoundingClientRect();zx=(e.clientX-r.left)/r.width;zy=(e.clientY-r.top)/r.height;zoomOn=true;showZoom()});
-document.addEventListener('keydown',e=>{if(e.target.tagName==='SELECT')return;const c=cur();if(!c)return;const k=e.key;
+// browser shortcuts (Ctrl+A select all, Ctrl+C, Alt+arrows...) must not mark or accept anything
+document.addEventListener('keydown',e=>{if(e.target.tagName==='SELECT'||e.ctrlKey||e.metaKey||e.altKey)return;const c=cur();if(!c)return;const k=e.key;
  if(k==='ArrowRight'){fi=Math.min(fi+1,c.fr.length-1)}else if(k==='ArrowLeft'){fi=Math.max(fi-1,0)}
  else if(k==='ArrowDown'){bi=Math.min(bi+1,c.vb.length-1);fi=0}else if(k==='ArrowUp'){bi=Math.max(bi-1,0);fi=0}
  else if(k==='p'||k==='P'){mark({pick:1});return}else if(k==='x'||k==='X'){mark({pick:-1});return}
