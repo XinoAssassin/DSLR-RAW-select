@@ -169,16 +169,19 @@ class Store:
         return st
 
     def export(self, shoot, kind="picks"):
-        """File paths (the catalog identity: the DNG when an ARW/DNG twin exists) for
-        kind = picks | rejects | stars4 (your rating >= 4)."""
+        """File paths for kind = picks | rejects | stars4 (your rating >= 4) | delete.
+        picks/rejects/stars4 list the catalog identity (the DNG when an ARW/DNG twin exists);
+        the delete list names BOTH files of a twin -- deleting only the DNG would leave the ARW."""
         cond = {"picks": "m.pick = 1", "rejects": "m.pick = -1", "stars4": "m.stars >= 4",
                 # your rejects + model suggestions you did not override (no mark at all)
                 "delete": "(m.pick = -1 OR (m.id IS NULL AND k.deletable = 1))"}.get(kind, "m.pick = 1")
         c = self.con()
-        rows = [r[0] for r in c.execute(
-            f"""SELECT COALESCE(p.target_path, p.src_path) FROM photos p LEFT JOIN marks m ON m.id = p.id
-                 LEFT JOIN cull k ON k.id = p.id
-                 WHERE p.shoot = ? AND {cond} ORDER BY p.capture_time, p.base""", (shoot,))]
+        rows = []
+        for ident, dng, arw in c.execute(
+            f"""SELECT COALESCE(p.target_path, p.src_path), p.dng_path, p.arw_path
+                 FROM photos p LEFT JOIN marks m ON m.id = p.id LEFT JOIN cull k ON k.id = p.id
+                 WHERE p.shoot = ? AND {cond} ORDER BY p.capture_time, p.base""", (shoot,)):
+            rows += [x for x in (dng, arw) if x] if kind == "delete" else [ident]
         c.close()
         return rows
 
