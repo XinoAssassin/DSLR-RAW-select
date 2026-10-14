@@ -142,6 +142,21 @@ COLUMNS = [
     ("occluder_frac", "REAL"),        # frac of face-box px with local |Lap| > OCC_K x eye-patch level
     ("content_v", "REAL"),            # marker: 1 = done, 0 = decode failed
     ("t_content_f", "REAL"),
+    # person stage (--stage person): torchvision Keypoint R-CNN persons on the preview (pass A,
+    # GPU; boxes + 17 COCO keypoints in the `persons` table) + head-region sharpness on the
+    # rawpy half decode (pass B, CPU pool). MAIN = the person in focus. See person_analysis.
+    ("p_count", "REAL"),          # persons with score >= P_SCORE and height >= P_MIN_H
+    ("p_main_h", "REAL"),         # main person box height / frame height
+    ("p_main_sharp", "REAL"),     # log1p var(Laplacian) of main's head box at HEAD_W px
+    ("p_main_facing", "REAL"),    # 1 = nose + both eyes visible, 0.5 = profile, 0 = away
+    ("p_companions", "REAL"),     # persons chained to main (similar height, focus, nearby)
+    ("p_bystanders", "REAL"),     # other persons >= BYST_H_REL of main's height
+    ("p_byst_salience", "REAL"),  # max bystander eye-catch; 0 if none
+    ("p_byst_lookcam", "REAL"),   # bystanders facing the camera with eye-catch >= LOOK_MIN
+    ("p_byst_central", "REAL"),   # bystanders whose box centre is in the central 60%
+    ("pdet_v", "REAL"),           # marker: pass A done (value = detector version)
+    ("person_v", "REAL"),         # marker: pass B done (value = PERSON_V; 0 = decode failed)
+    ("t_pdet_f", "REAL"), ("t_person_f", "REAL"),
 ]
 
 LM_MIN_FACE_PX = 250     # full-frame px; measured (EXP 5d) below this landmark fits are unreliable
@@ -153,8 +168,8 @@ BYST_MIN_REL = 0.15      # faces smaller than this fraction of the main face are
 OCC_K = 6.0              # "much sharper than the eyes" factor for the occluder proxy
 OCC_W = 256              # face width the occluder map is computed at (scale + noise normalisation)
 EAR_PTS = {"r": (33, 160, 158, 133, 153, 144), "l": (362, 385, 387, 263, 373, 380)}
-CONTENT_COLS = [c for c, _ in COLUMNS[COLUMNS.index(("gaze_offcenter", "REAL")):]
-                if c not in ("content_v", "t_content_f")]
+CONTENT_COLS = [c for c, _ in COLUMNS[COLUMNS.index(("gaze_offcenter", "REAL")):
+                                       COLUMNS.index(("content_v", "REAL"))]]
 
 
 def find_yunet():
@@ -627,6 +642,394 @@ class IQA:
 
 
 # ===========================================================================
+# person stage -- pass A (GPU person detection on the preview) + pass B (CPU head sharpness)
+# ===========================================================================
+#
+# Why a person detector: people_analysis (YuNet faces) cannot see a subject whose face is not
+# visible (turned away, profile, mask, small) -- common in this user's event/cosplay work.
+# Detector: torchvision keypointrcnn_resnet50_fpn, COCO_V1 weights (226 MB, person box AP 54.6,
+# keypoint AP 65.0). Chosen over maskrcnn_resnet50_fpn because the 17 keypoints give exactly what
+# the classification needs -- a head box from nose/eyes/ears and a facing-camera test (nose + both
+# eyes = facing; ears/shoulders without eyes = turned away) -- while a mask adds nothing here.
+#
+# The `persons` table holds every detection (score >= P_STORE_SCORE, height >= P_STORE_H), box and
+# keypoints normalised to the oriented frame (0..1), so review tools can redraw them on either the
+# preview or the half decode. Pass B adds head_lap per person; the classification itself
+# (person_analysis) is a pure function of that table + features.tile_max_cx/cy, so changing the
+# heuristic (bump PERSON_V) re-classifies every frame in seconds without decoding again.
+
+PDET_V = 1.0             # detector / storage version (pdet_v marker)
+PERSON_V = 1.0           # classification version (person_v marker); bump to re-classify
+P_STORE_SCORE = 0.5      # stored detections (loose -- review tools can show near misses)
+P_STORE_H = 0.03
+P_SCORE = 0.7            # persons used by the classification
+P_MIN_H = 0.05           # box height / frame height
+P_DET_MIN = 1080         # detector input short side: the preview's native 1080 (not 800)
+P_DET_MAX = 1700
+P_BATCH = 4
+KP_T = 2.0               # keypoint "visible" threshold on torchvision keypoint logit scores
+HEAD_W = 96              # head box is resampled to this width before the Laplacian
+HEAD_MIN_PX = 12         # heads narrower than this (half px) are too small to measure
+MAIN_MIN_REL = 0.4       # main candidates: height >= this x the largest person's height
+BYST_H_REL = 0.25        # bystanders: height >= this x main's height
+LOOK_MIN = 0.3
+PERSONS_SCHEMA = """CREATE TABLE IF NOT EXISTS persons (
+    id INTEGER NOT NULL REFERENCES photos(id),   -- photo
+    k INTEGER NOT NULL,                          -- person index (descending score)
+    x0 REAL, y0 REAL, x1 REAL, y1 REAL,          -- box, normalised to the oriented frame
+    score REAL,
+    kp BLOB,                                     -- float32[17,3]: x, y (normalised), score
+    head_lap REAL,                               -- pass B: log1p var Lap of the head box at HEAD_W
+    head_src REAL,                               -- pass B: head box width in half px (pre-resample)
+    role TEXT,                                   -- pass B: main / comp / byst / small / weak
+    catch REAL,                                  -- pass B: bystander eye-catch
+    PRIMARY KEY (id, k))"""
+P_AGG_COLS = ["p_count", "p_main_h", "p_main_sharp", "p_main_facing", "p_companions",
+              "p_bystanders", "p_byst_salience", "p_byst_lookcam", "p_byst_central"]
+
+
+def ensure_persons(con):
+    con.execute(PERSONS_SCHEMA)
+    con.commit()
+
+
+def load_preview_oriented(cpath, orient):
+    """BGR preview rotated exactly as rawscreener.load_preview does."""
+    import cv2
+    img = cv2.imread(cpath, cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    k = ORIENT_ROT.get(int(orient or 0))
+    if k in (1, -1):
+        img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE if k == 1 else cv2.ROTATE_90_COUNTERCLOCKWISE)
+    elif k == 2:
+        img = cv2.rotate(img, cv2.ROTATE_180)
+    return img
+
+
+class PersonDetector:
+    def __init__(self):
+        import torch
+        from torchvision.models.detection import (keypointrcnn_resnet50_fpn,
+                                                  KeypointRCNN_ResNet50_FPN_Weights)
+        self.torch = torch
+        self.dev = "cuda" if torch.cuda.is_available() else "cpu"
+        if self.dev == "cuda":
+            torch.cuda.set_per_process_memory_fraction(0.80, 0)
+        self.m = keypointrcnn_resnet50_fpn(weights=KeypointRCNN_ResNet50_FPN_Weights.COCO_V1,
+                                           box_score_thresh=P_STORE_SCORE,
+                                           min_size=P_DET_MIN, max_size=P_DET_MAX)
+        self.m.eval().to(self.dev)
+
+    def __call__(self, imgs):
+        """imgs: list of BGR uint8 -> per image [(box_norm4, score, kp float32[17,3] norm)]"""
+        torch = self.torch
+        ts = [torch.from_numpy(i[:, :, ::-1].copy()).permute(2, 0, 1).to(self.dev).float() / 255.0
+              for i in imgs]
+        with torch.no_grad():
+            outs = self.m(ts)
+        res = []
+        for img, o in zip(imgs, outs):
+            h, w = img.shape[:2]
+            b = o["boxes"].cpu().numpy(); s = o["scores"].cpu().numpy()
+            kp = o["keypoints"].cpu().numpy(); ks = o["keypoints_scores"].cpu().numpy()
+            lab = o["labels"].cpu().numpy()
+            dets = []
+            for i in range(len(s)):
+                if lab[i] != 1:
+                    continue
+                x0, y0, x1, y1 = (float(v) for v in b[i])
+                if (y1 - y0) / h < P_STORE_H:
+                    continue
+                K = kp[i].copy()
+                K[:, 0] /= w; K[:, 1] /= h; K[:, 2] = ks[i]
+                dets.append(((x0 / w, y0 / h, x1 / w, y1 / h), float(s[i]), K.astype("float32")))
+            res.append(dets)
+        return res
+
+
+def run_person_detect(con, where, params, lim):
+    """pass A: Keypoint R-CNN on every cached preview without pdet_v; GPU, main process."""
+    from concurrent.futures import ThreadPoolExecutor
+    work = list(con.execute(
+        f"""SELECT p.id, p.prev_cache, p.orient FROM photos p LEFT JOIN features f ON f.id=p.id
+            WHERE {where} AND (f.pdet_v IS NULL OR f.pdet_v < ?) ORDER BY p.id{lim}""",
+        (*params, PDET_V)))
+    print(f"features: person pass A (detect) {len(work)} to do")
+    if not work:
+        return
+    t_load = time.time()
+    det = PersonDetector()
+    print(f"person: Keypoint R-CNN loaded on {det.dev} in {time.time()-t_load:.1f}s")
+    t0 = time.time()
+    ok = err = since = 0
+    pool = ThreadPoolExecutor(4)          # JPEG decode + rotate overlaps the GPU
+    try:
+        batches = [work[i:i + P_BATCH] for i in range(0, len(work), P_BATCH)]
+        nxt = pool.map(lambda bt: [load_preview_oriented(c, o) for _, c, o in bt], batches)
+        for bt, imgs in zip(batches, nxt):
+            tb = time.time()
+            good = [(r, im) for r, im in zip(bt, imgs) if im is not None]
+            for r, im in zip(bt, imgs):
+                if im is None:
+                    err += 1
+                    print(f"  person FAIL {r[0]}: unreadable preview")
+            if not good:
+                continue
+            dets = det([im for _, im in good])
+            dt = (time.time() - tb) / len(good)
+            for (r, _), D in zip(good, dets):
+                pid = r[0]
+                con.execute("DELETE FROM persons WHERE id=?", (pid,))
+                con.executemany(
+                    "INSERT INTO persons(id,k,x0,y0,x1,y1,score,kp) VALUES(?,?,?,?,?,?,?,?)",
+                    [(pid, k, *box, sc, K.tobytes()) for k, (box, sc, K) in enumerate(D)])
+                upsert(con, pid, {"pdet_v": PDET_V, "t_pdet_f": dt, "person_v": None})
+                ok += 1
+                since += 1
+            if since >= COMMIT_EVERY:
+                con.commit()
+                since = 0
+            if ok % 500 < P_BATCH:
+                print(f"  detect {ok}/{len(work)}  {time.time()-t0:.0f}s", flush=True)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        con.commit()
+    el = time.time() - t0
+    print(f"person A: {ok} ok, {err} failed, wall {el:.0f}s -> {1000*el/max(ok,1):.0f} ms/img "
+          f"(batch {P_BATCH}, preview at native {P_DET_MIN} px short side)")
+
+
+def head_box(box, K, W, H):
+    """Head box in px of a W x H image, from nose/eyes/ears keypoints, else the top 18% of the
+    person box. Returns ((x0, y0, x1, y1), from_keypoints)."""
+    import numpy as np
+    x0, y0, x1, y1 = box[0] * W, box[1] * H, box[2] * W, box[3] * H
+    bw, bh = x1 - x0, y1 - y0
+    vis = K[:5, 2] >= KP_T
+    if vis.sum() >= 2:
+        P = K[:5][vis][:, :2] * [W, H]
+        cx, cy = P[:, 0].mean(), P[:, 1].mean()
+        side = 1.8 * max(np.ptp(P[:, 0]), np.ptp(P[:, 1]))
+        if K[5, 2] >= KP_T and K[6, 2] >= KP_T:       # head width ~ 0.55 x shoulder width
+            side = max(side, 0.55 * abs(K[5, 0] - K[6, 0]) * W)
+        side = min(max(side, 0.07 * bh), bw, 0.5 * bh)
+        return (cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2), True
+    hh = 0.18 * bh
+    side = min(bw, hh * 1.1)
+    cx = 0.5 * (x0 + x1)
+    return (cx - side / 2, y0, cx + side / 2, y0 + hh), False
+
+
+def head_sharpness(g, box, K):
+    """log1p var(Laplacian) of the head box resampled to HEAD_W px wide; (value, src width).
+
+    Fixed working size: at native half res a 400 px head and a 40 px head are measured at very
+    different spatial frequencies relative to the head, and var(Lap) of a 40x40 crop is mostly
+    sensor noise. Resampling every head to HEAD_W px (INTER_AREA when shrinking averages noise
+    away) puts heads on one 'detail per head' scale, so a sharp companion and a sharp main
+    compare like for like -- the same reasoning as the content stage's occluder proxy (OCC_W).
+    Heads under HEAD_MIN_PX are not measured (NaN)."""
+    import cv2
+    H, W = g.shape[:2]
+    (hx0, hy0, hx1, hy1), _ = head_box(box, K, W, H)
+    X0, Y0 = max(0, int(hx0)), max(0, int(hy0))
+    X1, Y1 = min(W, int(hx1)), min(H, int(hy1))
+    bw = X1 - X0
+    if bw < HEAD_MIN_PX or Y1 - Y0 < HEAD_MIN_PX:
+        return float("nan"), float(bw)
+    s = HEAD_W / bw
+    sub = cv2.resize(g[Y0:Y1, X0:X1], (HEAD_W, max(8, int(round((Y1 - Y0) * s)))),
+                     interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+    return math.log1p(float(cv2.Laplacian(sub, cv2.CV_32F).var())), float(bw)
+
+
+def _person_worker(args):
+    """pass B worker: half decode -> head sharpness of every stored person."""
+    pid, src, dets = args            # dets: [(k, box, kp_bytes)]
+    t0 = time.time()
+    try:
+        import cv2
+        import numpy as np
+        import rawpy
+        with rawpy.imread(src) as raw:
+            rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
+        g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        del rgb
+        out = []
+        for k, box, kpb in dets:
+            K = np.frombuffer(kpb, np.float32).reshape(17, 3)
+            out.append((k, *head_sharpness(g, box, K)))
+        return pid, out, time.time() - t0, None
+    except Exception as e:
+        return pid, None, time.time() - t0, f"{type(e).__name__}: {e}"
+
+
+def person_analysis(P, tile=None):
+    """Main subject, companions and unrelated-but-eye-catching bystanders from persons.
+
+    P: list of dicts with box (normalised x0,y0,x1,y1), score, kp [17,3], head_lap (nan = n/a).
+    tile: (tile_max_cx, tile_max_cy) of the frame's sharpest 4x4 tile, or None.
+    Returns (roles {index into P: (role, catch)}, agg dict of p_* columns, or None if no person).
+    """
+    import numpy as np
+    M = []
+    for i, p in enumerate(P):
+        x0, y0, x1, y1 = p["box"]
+        if p["score"] < P_SCORE or (y1 - y0) < P_MIN_H:
+            continue
+        K = p["kp"]
+        nose, le, re = (K[j, 2] >= KP_T for j in (0, 1, 2))
+        facing = 1.0 if (nose and le and re) else 0.5 if (nose or le or re) else 0.0
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        M.append({"i": i, "h": y1 - y0, "w": x1 - x0, "box": p["box"], "lap": p["head_lap"],
+                  "cx": cx, "cy": cy, "facing": facing,
+                  "cdist": min(1.0, math.hypot(cx - 0.5, cy - 0.5) / math.hypot(0.5, 0.5)),
+                  "cut": x0 <= 0.005 or x1 >= 0.995 or y0 <= 0.005,
+                  "tile": bool(tile and x0 <= tile[0] <= x1 and y0 <= tile[1] <= y1)})
+    if not M:
+        return {}, None
+    maxh = max(m["h"] for m in M)
+    cand = [m for m in M if m["h"] >= MAIN_MIN_REL * maxh]
+    lmax = max((m["lap"] for m in cand if np.isfinite(m["lap"])), default=0.0)
+
+    def mscore(m):
+        foc = (m["lap"] - lmax) if np.isfinite(m["lap"]) else -2.0
+        return foc + 0.5 * m["tile"] + 0.7 * math.log(m["h"] / maxh) - 0.8 * m["cdist"]
+    mm = max(cand, key=mscore)
+
+    def lap_d(a, b):
+        return (a["lap"] - b["lap"]) if np.isfinite(a["lap"]) and np.isfinite(b["lap"]) else 0.0
+
+    def gap(a, b):
+        ax0, ay0, ax1, ay1 = a["box"]; bx0, by0, bx1, by1 = b["box"]
+        return max(0.0, max(ax0, bx0) - min(ax1, bx1), max(ay0, by0) - min(ay1, by1))
+
+    def linked(a, b):
+        r = a["h"] / b["h"]
+        return 0.6 <= r <= 1.67 and abs(lap_d(a, b)) < 0.6 and gap(a, b) <= mm["w"]
+
+    group, frontier = {id(mm)}, [mm]
+    while frontier:
+        a = frontier.pop()
+        for b in M:
+            if id(b) not in group and linked(a, b):
+                group.add(id(b))
+                frontier.append(b)
+    roles, sal, look, cen, nb = {}, 0.0, 0, 0, 0
+    for m in M:
+        if m is mm:
+            roles[m["i"]] = ("main", 1.0)
+        elif id(m) in group:
+            roles[m["i"]] = ("comp", 0.0)
+        elif m["h"] < BYST_H_REL * mm["h"]:
+            roles[m["i"]] = ("small", 0.0)
+        else:
+            catch = (min(2.0, m["h"] / mm["h"]) * math.exp(max(-2.0, min(1.5, lap_d(m, mm))))
+                     * (0.6 + 0.9 * m["facing"]) * (1.2 - 0.4 * m["cdist"])
+                     * (0.7 if m["cut"] else 1.0))
+            roles[m["i"]] = ("byst", catch)
+            nb += 1
+            sal = max(sal, catch)
+            look += int(m["facing"] >= 1.0 and catch >= LOOK_MIN)
+            cen += int(0.2 <= m["cx"] <= 0.8 and 0.2 <= m["cy"] <= 0.8)
+    agg = {"p_count": float(len(M)), "p_main_h": mm["h"],
+           "p_main_sharp": mm["lap"] if np.isfinite(mm["lap"]) else None,
+           "p_main_facing": mm["facing"], "p_companions": float(len(group) - 1),
+           "p_bystanders": float(nb), "p_byst_salience": sal, "p_byst_lookcam": float(look),
+           "p_byst_central": float(cen)}
+    return roles, agg
+
+
+def load_persons(con, pid):
+    import numpy as np
+    return [{"k": k, "box": (x0, y0, x1, y1), "score": sc,
+             "kp": np.frombuffer(kp, np.float32).reshape(17, 3),
+             "head_lap": float("nan") if hl is None else hl, "head_src": hs}
+            for k, x0, y0, x1, y1, sc, kp, hl, hs in con.execute(
+                "SELECT k,x0,y0,x1,y1,score,kp,head_lap,head_src FROM persons WHERE id=? ORDER BY k",
+                (pid,))]
+
+
+def frame_tile(con, pid):
+    t = con.execute("SELECT tile_max_cx, tile_max_cy FROM features WHERE id=?", (pid,)).fetchone()
+    return (t[0], t[1]) if t and t[0] is not None else None
+
+
+def classify_frame(con, pid):
+    """person_analysis on the stored persons of pid; writes roles + p_* columns + person_v."""
+    P = load_persons(con, pid)
+    roles, agg = person_analysis(P, frame_tile(con, pid))
+    for idx, p in enumerate(P):
+        role, catch = roles.get(idx, ("weak", None))
+        con.execute("UPDATE persons SET role=?, catch=? WHERE id=? AND k=?", (role, catch, pid, p["k"]))
+    vals = dict(agg) if agg else {c: None for c in P_AGG_COLS}
+    vals["person_v"] = PERSON_V
+    upsert(con, pid, vals)
+
+
+def run_person(con, where, params, lim, workers):
+    """--stage person: pass A (GPU detect) then pass B (CPU head sharpness + classification).
+    Frames whose persons all have head sharpness already are only re-classified (no decode)."""
+    from concurrent.futures import as_completed
+    ensure_persons(con)
+    run_person_detect(con, where, params, lim)
+    todo = list(con.execute(
+        f"""SELECT p.id, p.src_path FROM photos p JOIN features f ON f.id=p.id
+            WHERE {where} AND f.pdet_v IS NOT NULL AND (f.person_v IS NULL OR f.person_v < ?)
+            ORDER BY p.id{lim}""", (*params, PERSON_V)))
+    need = {pid for (pid,) in con.execute("SELECT DISTINCT id FROM persons WHERE head_src IS NULL")}
+    decode = [(pid, src) for pid, src in todo if pid in need]
+    print(f"features: person pass B {len(todo)} to classify, {len(decode)} need a half decode "
+          f"({workers} workers)")
+    t0 = time.time()
+    ok = err = since = 0
+    tsum = 0.0
+    if decode:
+        work = [(pid, src, [(k, (x0, y0, x1, y1), kp) for k, x0, y0, x1, y1, kp in con.execute(
+                    "SELECT k,x0,y0,x1,y1,kp FROM persons WHERE id=?", (pid,))])
+                for pid, src in decode]
+        ex = ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(None,))
+        try:
+            futs = [ex.submit(_person_worker, w) for w in work]
+            for fu in as_completed(futs):
+                pid, res, dt, e = fu.result()
+                if e:
+                    err += 1
+                    print(f"  person FAIL {pid}: {e}")
+                    upsert(con, pid, {"person_v": 0.0, "t_person_f": dt})
+                else:
+                    con.executemany("UPDATE persons SET head_lap=?, head_src=? WHERE id=? AND k=?",
+                                    [(l if math.isfinite(l) else None, s, pid, k) for k, l, s in res])
+                    upsert(con, pid, {"t_person_f": dt})
+                    classify_frame(con, pid)
+                    ok += 1
+                    tsum += dt
+                    if ok % 200 == 0:
+                        print(f"  person B {ok}/{len(decode)}  {time.time()-t0:.0f}s", flush=True)
+                since += 1
+                if since >= COMMIT_EVERY:
+                    con.commit()
+                    since = 0
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)
+            con.commit()
+        el = time.time() - t0
+        print(f"person B: {ok} decoded, {err} failed, wall {el:.0f}s -> {1000*el/max(ok,1):.0f} ms/img"
+              f" wall  (mean {1000*tsum/max(ok,1):.0f} ms/img per worker, incl. half decode)")
+    t1 = time.time()
+    n = 0
+    for pid, _ in todo:
+        if pid not in need:
+            classify_frame(con, pid)
+            n += 1
+    con.commit()
+    print(f"person B: {n} classified without decode in {time.time()-t1:.1f}s")
+    con.close()
+    return 0
+
+
+# ===========================================================================
 # driver
 # ===========================================================================
 
@@ -679,8 +1082,8 @@ def main(argv=None):
     ap.add_argument("--shoot", default=None)
     ap.add_argument("--limit", type=int, default=None, help="max rows per stage")
     ap.add_argument("--workers", type=int, default=6, help="half-decode processes")
-    ap.add_argument("--stage", choices=["all", "iqa", "half", "content"], default="all",
-                    help="all = iqa + half; content runs only when asked for explicitly")
+    ap.add_argument("--stage", choices=["all", "iqa", "half", "content", "person"], default="all",
+                    help="all = iqa + half; content / person run only when asked for explicitly")
     a = ap.parse_args(argv)
 
     db = os.path.join(a.cache, "index.sqlite")
@@ -698,6 +1101,8 @@ def main(argv=None):
     lim = f" LIMIT {int(a.limit)}" if a.limit else ""
     if a.stage == "content":
         return run_content(con, where, params, lim, a.workers)
+    if a.stage == "person":
+        return run_person(con, where, params, lim, a.workers)
     iqa_work = half_work = []
     if a.stage in ("all", "iqa"):
         iqa_work = list(con.execute(
