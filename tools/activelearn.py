@@ -263,9 +263,12 @@ class _LGB:
         return np.c_[1 - p, p]
 
 
-def _make_clf(seed=0, n=0, kind="auto"):
+L2_GRID = (2.0, 20.0, 100.0, 500.0, 2000.0)
+
+
+def _make_clf(seed=0, n=0, kind="auto", l2=2.0):
     if kind == "linear" or (kind == "auto" and n < GBM_MIN_PAIRS):
-        return _Logit(), "linear"
+        return _Logit(l2), "linear"
     try:
         import lightgbm  # noqa: F401  (native API: no scikit-learn dependency)
         return _LGB(seed, n), "lightgbm"
@@ -289,6 +292,7 @@ class PairModel:
         self.models = []
         self.kind = "prior"
         self.want = kind
+        self.l2 = 2.0
 
     def fit(self, pairs, n_boot=0, seed=0):
         """pairs: list of (row_a, row_b, y in {0,1}, weight)."""
@@ -305,6 +309,9 @@ class PairModel:
         X2 = np.vstack([X, -X]); y2 = np.r_[y, 1 - y]; w2 = np.r_[w, w]
         rng = np.random.default_rng(seed)
         want = self.want
+        # Shrinkage chosen by cross-validation inside every fit: at 142 decided pairs LOO went
+        # 55% (l2=2) -> 62% (l2=500), i.e. the signal is weak and spread over many columns.
+        self.l2 = self._cv_l2(X, y, w, seed) if len(y) >= 30 else 2.0
         if want == "auto":
             # threshold on effective label mass, so down-weighted weak pairs cannot by themselves
             # push a few dozen real decisions into tree-model territory
@@ -316,10 +323,31 @@ class PairModel:
                 s = np.r_[s, s + len(y)]
             else:
                 s = np.arange(len(y2))
-            clf, self.kind = _make_clf(seed + k, len(y), want)
+            clf, self.kind = _make_clf(seed + k, len(y), want, self.l2)
             clf.fit(X2[s], y2[s], sample_weight=w2[s])
             self.models.append(clf)
         return self
+
+    @staticmethod
+    def _cv_l2(X, y, w, seed, folds=5):
+        """Pick the linear model's L2 strength by k-fold CV over ORIGINAL pairs (a pair and its
+        mirror always stay in the same fold)."""
+        fold = np.random.default_rng(seed).integers(0, folds, len(y))
+        best, best_acc = L2_GRID[0], -1.0
+        for l2 in L2_GRID:
+            hits = []
+            for f in range(folds):
+                tr, te = fold != f, fold == f
+                if te.sum() == 0 or len(set(y[tr])) < 2:
+                    continue
+                clf = _Logit(l2).fit(np.vstack([X[tr], -X[tr]]), np.r_[y[tr], 1 - y[tr]],
+                                     sample_weight=np.r_[w[tr], w[tr]])
+                p = 0.5 * (clf.predict_proba(X[te])[:, 1] + 1 - clf.predict_proba(-X[te])[:, 1])
+                hits.append(float((((p > 0.5).astype(int) == y[te]) * w[te]).sum() / w[te].sum()))
+            acc = float(np.mean(hits)) if hits else 0.0
+            if acc > best_acc + 1e-9:
+                best, best_acc = l2, acc
+        return best
 
     @staticmethod
     def _cv_choose(X, y, w, seed, folds=4):
