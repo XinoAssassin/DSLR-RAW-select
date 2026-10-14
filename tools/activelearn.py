@@ -68,6 +68,8 @@ SHELVED = {"companions", "bystanders", "bystander_salience", "bystander_lookcam"
            "p_count", "p_main_h", "p_main_sharp", "p_main_facing", "p_companions",
            "p_bystanders", "p_byst_salience", "p_byst_lookcam", "p_byst_central"}
 EXCLUDE |= SHELVED
+# eye-patch focus counts only for open, visible, near-frontal eyes (see Data.__init__)
+EYE_GATE_BLINK, EYE_GATE_YAW = 0.5, 45.0
 # Columns that are monotone "higher is better" quality judgements; the prior averages these.
 # Only those present are used. Heavy-tailed sharpness values are log-transformed first.
 PRIOR_COMPONENTS = ["iqa_prev", "aes_prev", "topiq_nr", "musiq", "clipiqa",
@@ -139,6 +141,18 @@ class Data:
                 raw[:, j] = np.log1p(np.clip(raw[:, j], 0, None))
             if c in LOWER_IS_BETTER:
                 raw[:, j] = -raw[:, j]
+        # Eye-patch sharpness is only a focus measure when the eyes are visible and open.
+        # Unconditioned, the user's chosen frame had the LOWER value in 63% of 92 pairs
+        # (p=0.016); the crops showed why: blinks put a hard lash line in the patch, glasses
+        # add glare edges, and with no eye visible the patch lands on hair. Gated to
+        # lm_fit=1, blink<0.5, |yaw|<45 the effect drops to 41% of 56 (p=0.23).
+        ix = {c: j for j, c in enumerate(self.cols)}
+        if {"lapvar_eye_max", "lm_fit", "blink", "head_yaw"} <= ix.keys():
+            fit, bl, yaw = raw[:, ix["lm_fit"]], raw[:, ix["blink"]], raw[:, ix["head_yaw"]]
+            bad = ~((fit == 1) & (bl < EYE_GATE_BLINK) & (yaw < EYE_GATE_YAW))
+            for cname in ("lapvar_eye_max", "lapvar_eye_min"):
+                if cname in ix:
+                    raw[bad, ix[cname]] = np.nan
         # drop columns that are entirely empty
         keep = [j for j in range(raw.shape[1]) if np.isfinite(raw[:, j]).any()]
         self.cols = [self.cols[j] for j in keep]
