@@ -503,10 +503,12 @@ def cmd_sheet(con, args):
     print(f"sheet: {len(rows)} bursts -> {p}")
 
 
-def _verdicts(rows, ratio, blink, sim, measure):
+def _verdicts(rows, scenes, ratio, blink, sim, measure):
+    """cull_burst over the same scenes `run` uses (build_scenes). Grouping by the 2-s capture
+    bursts here, as before, tuned the thresholds on a different grouping than they are applied to."""
     by = defaultdict(list)
     for r in rows:
-        by[r["burst"]].append(r)
+        by[scenes[r["id"]]].append(r)
     res = {}
     for frames in by.values():
         res.update(cull_burst(frames, ratio, blink, sim, measure))
@@ -522,6 +524,7 @@ def cmd_tune(con, args):
     rejected. For the near-duplicate threshold: group the user's 'too similar' pairs (recall)
     without grouping pairs the user could tell apart."""
     rows = load(con)
+    scenes = build_scenes(rows)
     R = {r["id"]: r for r in rows}
     portrait = lambda i: i in R and (R[i]["face_px"] or 0) >= EYE_FACE_MIN
 
@@ -556,7 +559,7 @@ def cmd_tune(con, args):
     for measure in ("tile", "whole", "eye"):
         for ratio in (0.10, 0.15, 0.20, 0.25, 0.35):
             for blink in (0.5, 0.6, 0.7, 1.01):
-                V = _verdicts(rows, ratio, blink, SIM_T, measure)
+                V = _verdicts(rows, scenes, ratio, blink, SIM_T, measure)
                 ok, n = score(V, train)
                 ex = sum(V[i][0] == "reject" for i in exports)
                 rate = np.mean([v[0] == "reject" for v in V.values()])
@@ -573,13 +576,13 @@ def cmd_tune(con, args):
     m, r, b = best[:3]
     print(f"tune: best with 0 exported frames rejected: measure={m} ratio={r} blink={b} "
           f"train {best[3]}/{best[4]} = {best[3]/best[4]:.0%}")
-    V = _verdicts(rows, r, b, SIM_T, m)
+    V = _verdicts(rows, scenes, r, b, SIM_T, m)
     ok, n = score(V, test)
     print(f"tune: on the held-out random TEST set: {ok}/{n}" + (f" = {ok/n:.0%}" if n else " (no test pair has exactly one reject)"))
     # near-duplicate threshold
     dec = pairs("choice IN ('a','b')")
     for sim in (0.94, 0.95, 0.96, 0.97, 0.98):
-        Vs = _verdicts(rows, r, b, sim, m)
+        Vs = _verdicts(rows, scenes, r, b, sim, m)
         g = lambda i: Vs[i][2]
         tr = sum(1 for a, c, _ in ties if g(a) and g(a) == g(c))
         fd = sum(1 for a, c, _ in dec if g(a) and g(a) == g(c))
