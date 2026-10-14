@@ -55,6 +55,12 @@ ABS_FOCUS = 0.15     # no comparable sibling: sharpest tile <= this x the shoot 
 ABS_BLINK = 0.8      # no open-eyed sibling: blink >= this -> check
 ABS_EXPO_STOPS = 1.5 # no sibling: brightness more than this from the shoot median -> check
 FOCUS_MEASURE = "tile"
+# A frame tools/category.py has not classified yet. It gets the conservative documentary/landscape
+# treatment (only out-of-focus marks), not the full portrait cull: defaulting to portrait gave a
+# new shoot culled before `category.py run` near-duplicate groups and suggested deletes on its
+# landscapes and documentary frames.
+UNCAT = "uncategorised"
+CATS = ("portrait", "documentary", "landscape", UNCAT)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cull (
@@ -69,7 +75,7 @@ CREATE TABLE IF NOT EXISTS cull (
   scene   TEXT,                  -- scene id: frames chained by time gap and visual similarity
   quality REAL,                  -- own quality: mean shoot-percentile of topiq_nr and musiq (0..1)
   deletable INTEGER DEFAULT 0,   -- model suggests deleting: confirmed flaw, or a worse near-duplicate
-  category TEXT                  -- portrait | documentary | landscape (tools/category.py)
+  category TEXT                  -- portrait | documentary | landscape (tools/category.py) | uncategorised
 );
 """
 
@@ -182,7 +188,7 @@ def load(con, shoot=None):
     rows = []
     for r in con.execute(q, args):
         d = dict(zip(cols, r))
-        d["cat"] = cats.get(d["id"]) or "portrait"
+        d["cat"] = cats.get(d["id"]) or UNCAT
         e = np.frombuffer(d["emb"], np.float32) if d["emb"] else None
         d["emb"] = e / np.linalg.norm(e) if e is not None and np.linalg.norm(e) > 0 else None
         rows.append(d)
@@ -349,7 +355,8 @@ def absolute_checks(rows, res, scenes):
 def only_focus(rows, res):
     """Documentary and landscape frames are not culled for taste (user, 2026-10-14): only the bad
     ones are marked, i.e. out of focus. Drop near-duplicate groups, the eyes and exposure rules
-    and 'check' flags other than focus for them; keep focus rejects and focus checks."""
+    and 'check' flags other than focus for them; keep focus rejects and focus checks.
+    Uncategorised frames (category.py not run yet) get the same conservative treatment."""
     for r in rows:
         if r["cat"] == "portrait":
             continue
@@ -395,11 +402,17 @@ def cmd_run(con, args):
           f"choose-from-group {c['choose']} in {len(groups)} groups, keep {c['keep']}")
     print(f"cull: reject reasons {dict(why)}")
     cc = Counter((r["cat"], res[r["id"]][0]) for r in rows)
-    for cat in ("portrait", "documentary", "landscape"):
+    for cat in CATS:
         if any(cc[(cat, v)] for v in ("reject", "check", "choose", "keep")):
-                print(f"cull: {cat:<12} " + ", ".join(f"{v} {cc[(cat, v)]}" for v in ("reject", "check", "choose", "keep") if cc[(cat, v)]))
+                print(f"cull: {cat:<13} " + ", ".join(f"{v} {cc[(cat, v)]}" for v in ("reject", "check", "choose", "keep") if cc[(cat, v)]))
     print(f"cull: model stars {dict(sorted(Counter(stars.values()).items()))}; "
           f"deletable {sum(deletable.values())} ({sum(deletable.values())/len(res):.0%})")
+    n_uncat = sum(r["cat"] == UNCAT for r in rows)
+    if n_uncat:
+        print(f"cull: WARNING {n_uncat} of {len(rows)} frames have no category yet; only their out-of-focus "
+              f"frames were marked (as for documentary/landscape: no near-duplicate groups, no other flags). Run "
+              f"`tools/category.py --cache ... run` (it needs the cull scenes from this run), "
+              f"then `tools/cull.py --cache ... run` again.")
 
 
 def cmd_report(con, args):
