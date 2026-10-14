@@ -110,6 +110,22 @@ def accuracy(scorefn, pairs):
     return ok, n
 
 
+def _plain(v):
+    """JSON-safe plain Python: numpy scalars -> int/float/bool, NaN/inf -> None. The viewer
+    serialises this with json.dumps, and a bare NaN there is invalid JSON for the browser."""
+    if isinstance(v, np.generic):
+        v = v.item()
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if v is None or isinstance(v, (bool, int, float, str)):
+        return v
+    return str(v)
+
+
+def _pct(x):
+    return "n/a" if x is None else f"{x:.0%}"
+
+
 def cmd_fit(con, args):
     con.executescript(SCHEMA)
     ensure_marks_source(con)
@@ -119,40 +135,62 @@ def cmd_fit(con, args):
     test = al.test_pairs(con, d)
     q = dict(con.execute("SELECT id, quality FROM cull"))
     base_ok, base_n = accuracy(lambda k: q.get(int(d.ids[k])), test)
+    baseline = base_ok / base_n if base_n else None
     meta = {"user_pairs": len(mp), "loop_pairs": len(lp), "test_pairs": len(test),
-            "baseline_acc": base_ok / base_n if base_n else None, "ts": time.time()}
-    if len(mp) + len(lp) < 8:
-        meta.update(active=False, reason=f"not enough marks yet ({len(mp)} user pairs; need {MIN_PAIRS})")
-    else:
+            "min_pairs": MIN_PAIRS, "baseline_acc": baseline, "test_acc": None, "l2": None,
+            "active": False, "ts": time.time()}
+    # Gate: >= MIN_PAIRS user pairs AND beats the quality score on the random test pairs.
+    # Every failing condition is reported, in words the viewer shows as they are.
+    reasons = []
+    if len(mp) < MIN_PAIRS:
+        reasons.append(f"{len(mp)} of {MIN_PAIRS} pairs")
+    if not test:
+        reasons.append("no random test pairs yet — run activelearn.py label --test")
+    acc = s = None
+    if len(mp) + len(lp) >= 8:                # PairModel.fit needs >= 8 pairs to fit anything
         m = al.PairModel(d, "linear").fit(mp + lp, n_boot=0)
-        acc = al.pair_accuracy(m, test) if test else float("nan")
-        meta["test_acc"] = acc
         meta["l2"] = m.l2
-        good = len(mp) >= MIN_PAIRS and test and acc > (meta["baseline_acc"] or 0)
-        meta["active"] = bool(good)
-        if not good:
-            meta["reason"] = (f"needs >= {MIN_PAIRS} user pairs (has {len(mp)})" if len(mp) < MIN_PAIRS else
-                              f"does not beat the model score on the random test set "
-                              f"({acc:.0%} vs {meta['baseline_acc']:.0%}, n={len(test)})")
+        if test:
+            acc = _plain(al.pair_accuracy(m, test))
+            meta["test_acc"] = acc
         s = m.scores()                        # utility within its scene (mean P(win) vs siblings)
-        con.execute("DELETE FROM personal")
-        if good:
-            rows = []
-            for idx in d.groups.values():
-                order = idx[np.argsort(s[idx])]
-                for r, k in enumerate(order):
-                    rows.append((int(d.ids[k]), round(100 * r / max(1, len(order) - 1))))
-            con.executemany("INSERT INTO personal(id, score) VALUES(?,?)", rows)
-    con.executemany("INSERT OR REPLACE INTO personal_meta(k, v) VALUES(?,?)",
-                    [(k, json.dumps(v)) for k, v in meta.items()])
+    if not reasons and (acc is None or not acc > (baseline or 0)):
+        reasons.append(f"test accuracy {_pct(acc)} vs baseline {_pct(baseline)} "
+                       f"(n={len(test)}) — does not beat the model score")
+    good = not reasons and s is not None
+    meta["active"] = good
+    if not good:
+        meta["reason"] = "; ".join(reasons) or "model could not be fitted"
+    con.execute("DELETE FROM personal")       # no stale scores survive a failed gate
+    if good:
+        rows = []
+        for idx in d.groups.values():
+            order = idx[np.argsort(s[idx])]
+            for r, k in enumerate(order):
+                rows.append((int(d.ids[k]), round(100 * r / max(1, len(order) - 1))))
+        con.executemany("INSERT INTO personal(id, score) VALUES(?,?)", rows)
+    meta = {k: _plain(v) for k, v in meta.items()}
+    con.execute("DELETE FROM personal_meta")  # no keys left over from an earlier fit
+    con.executemany("INSERT INTO personal_meta(k, v) VALUES(?,?)",
+                    [(k, json.dumps(v, allow_nan=False)) for k, v in meta.items()])
     con.commit()
-    print("personal:", json.dumps(meta, indent=1))
+    print("personal:", json.dumps(meta, indent=1, ensure_ascii=False))
     return meta
 
 
 def status(con):
+    """The last fit's meta, JSON-safe: rows written by older versions may hold NaN or bad JSON."""
     con.executescript(SCHEMA)
-    return {k: json.loads(v) for k, v in con.execute("SELECT k, v FROM personal_meta")}
+    out = {}
+    for k, v in con.execute("SELECT k, v FROM personal_meta"):
+        try:
+            out[k] = _plain(json.loads(v))
+        except (TypeError, ValueError):
+            out[k] = None
+    out["active"] = bool(out.get("active"))
+    if not out["active"] and not out.get("reason"):
+        out["reason"] = "not trained yet"
+    return out
 
 
 def main(argv=None):
@@ -168,7 +206,7 @@ def main(argv=None):
     if a.cmd == "fit":
         cmd_fit(con, a)
     else:
-        print(json.dumps(status(con), indent=1))
+        print(json.dumps(status(con), indent=1, ensure_ascii=False))
 
 
 if __name__ == "__main__":
