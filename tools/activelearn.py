@@ -140,6 +140,15 @@ class Data:
             self.groups.setdefault(b, []).append(k)
         self.groups = {b: np.array(v) for b, v in self.groups.items() if len(v) >= 2}
         self.z, self.pct = self._within_burst()
+        # DINOv2 embeddings (unit norm) -- used only to avoid asking about near-duplicates
+        E = {i: np.frombuffer(e, np.float32) for i, e in con.execute(
+            "SELECT id, emb FROM photos WHERE emb IS NOT NULL")}
+        dim = len(next(iter(E.values()))) if E else 0
+        self.emb = np.zeros((len(self.ids), dim), np.float32)
+        for k, i in enumerate(self.ids):
+            v = E.get(int(i))
+            if v is not None and np.linalg.norm(v) > 0:
+                self.emb[k] = v / np.linalg.norm(v)
 
     def _within_burst(self):
         import warnings
@@ -407,6 +416,16 @@ def component_disagreement(data: Data, ia, ib):
 
 EXPLORE_DECAY_AT = 100   # decisions after which exploration drops to 10%
 
+# P(user answers "too similar") by DINOv2 cosine of the pair, measured on the user's first
+# 120 answers: <0.95 2% (n=40), 0.95-0.97 30% (n=20), 0.97-0.98 52% (n=31), >=0.98 79% (n=29).
+SIM_KNOTS = np.array([0.95, 0.96, 0.975, 0.985])
+SIM_P = np.array([0.02, 0.30, 0.52, 0.79])
+SIM_SKIP = 0.98          # never ask above this; either frame is fine per the user
+
+
+def p_too_similar(cos):
+    return np.interp(cos, SIM_KNOTS, SIM_P)
+
 
 def select_batch(data: Data, model: PairModel, seen: set, n=40, per_burst=2, top_k=8,
                  explore=0.3, seed=0):
@@ -427,6 +446,14 @@ def select_batch(data: Data, model: PairModel, seen: set, n=40, per_burst=2, top
     if not cand_a:
         return []
     A = np.array(cand_a); B = np.array(cand_b)
+    if data.emb.shape[1]:
+        cos = np.einsum("ij,ij->i", data.emb[A], data.emb[B])
+        keep = cos < SIM_SKIP
+        A, B, cos = A[keep], B[keep], cos[keep]
+        if not len(A):
+            return []
+    else:
+        cos = np.zeros(len(A))
     each = model.proba(A, B, each=True)
     p = each.mean(axis=0)
     tie = 1.0 - 2.0 * np.abs(p - 0.5)
@@ -434,7 +461,8 @@ def select_batch(data: Data, model: PairModel, seen: set, n=40, per_burst=2, top
     spread = np.minimum(each.std(axis=0) / 0.25, 1.0) if each.shape[0] > 1 else np.zeros_like(p)
     r = ranks(data, s)
     importance = np.where(np.minimum(r[A], r[B]) <= 2, 1.0, 0.6)
-    acq = (0.45 * tie + 0.35 * dis + 0.20 * spread) * importance
+    # expected information: an answer the user can actually give
+    acq = (0.45 * tie + 0.35 * dis + 0.20 * spread) * importance * (1.0 - p_too_similar(cos))
     rng = np.random.default_rng(seed + len(seen))
     # decaying exploration: the full share while the model is cold, 0.1 after EXPLORE_DECAY_AT
     share = explore if len(seen) < EXPLORE_DECAY_AT else min(explore, 0.1)
