@@ -91,7 +91,7 @@ class Store:
         c = self.con()
         rows = c.execute("""SELECT p.id, p.base, k.scene AS burst, p.capture_time, p.target_path, p.src_path,
                                    k.verdict, k.reasons, k.grp, k.focus, k.stars, k.suggest,
-                                   k.quality, COALESCE(k.deletable,0) deletable, COALESCE(k.category,'portrait') category,
+                                   k.quality, COALESCE(k.deletable,0) deletable, COALESCE(k.category,'uncategorised') category,
                                    COALESCE(m.pick,0) pick, m.stars mystars, m.id IS NOT NULL marked,
                                    ps.score personal
                               FROM photos p JOIN cull k ON k.id=p.id LEFT JOIN marks m ON m.id=p.id
@@ -426,7 +426,7 @@ function breakdownHtml(f){const s=f.sub||{};const k=Object.keys(s);if(!k.length)
  return '<div class=bd title="explanation only - does not change the stars">'+k.map(n=>`<span>${n}</span><span class=bar><i style="width:${s[n]}%"></i></span><span>${s[n]}</span>`).join('')+'</div>'}
 async function j(u,o){return (await fetch(u,o)).json()}
 function visible(b){return b.frames.filter(f=>!($('hiderej').checked&&f.deletable&&f.pick!==1))}
-const CATICON={portrait:'👤',documentary:'📰',landscape:'🏞'};
+const CATICON={portrait:'👤',documentary:'📰',landscape:'🏞',uncategorised:'❔'};
 function sceneCat(b){const c={};b.frames.forEach(f=>c[f.category]=(c[f.category]||0)+1);return Object.keys(c).sort((x,y)=>c[y]-c[x])[0]}
 function vbursts(){const want=$('cat').value;return bursts.filter(b=>visible(b).length&&(!want||sceneCat(b)===want)&&(!$('onlygrp').checked||b.frames.some(f=>f.verdict==='choose')))}
 async function loadShoots(){shoots=await j('/api/shoots');$('shoot').innerHTML=shoots.map(s=>`<option value="${s.shoot}">${s.shoot} (${s.n})</option>`).join('');
