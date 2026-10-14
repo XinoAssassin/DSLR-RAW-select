@@ -353,6 +353,18 @@ def user_pairs(con, data: Data, upto=None):
     return out[:upto] if upto is not None else out
 
 
+def tie_pairs(con, data: Data):
+    """'Too similar' answers (stored as choice='tie'): the user judged the two frames
+    interchangeable. Trained as a soft tie -- the pair in both directions at half weight,
+    i.e. a target of P(a beats b) = 0.5 -- so the model learns those differences don't matter."""
+    out = []
+    for a, b in con.execute("SELECT a, b FROM decisions WHERE choice='tie' ORDER BY id"):
+        if a in data.row and b in data.row:
+            ra, rb = data.row[a], data.row[b]
+            out += [(ra, rb, 1, 0.5), (ra, rb, 0, 0.5)]
+    return out
+
+
 def weak_pairs(data: Data, path, min_weight=0.0, scale=0.5):
     """Positive frame vs each non-positive sibling in its burst, down-weighted."""
     if not path or not os.path.exists(path) or scale <= 0:
@@ -556,7 +568,7 @@ kbd{background:#333;border-radius:3px;padding:1px 5px}
 .meta{font-size:12px;color:#999;margin-top:4px}
 </style></head><body>
 <div id="bar"><b id="prog"></b>
-<span><kbd>&larr;</kbd> left better &nbsp; <kbd>&rarr;</kbd> right better &nbsp; <kbd>&darr;</kbd> can't tell
+<span><kbd>&larr;</kbd> left better &nbsp; <kbd>&rarr;</kbd> right better &nbsp; <kbd>&darr;</kbd> too similar (either is fine)
 &nbsp; <kbd>s</kbd> skip &nbsp; <kbd>Backspace</kbd> undo &nbsp; <b>click</b> a point = 1:1 crop of both (focus check)</span></div>
 <div id="wrap"><div class="side"><img id="A"><div class="meta" id="mA"></div></div>
 <div class="side"><img id="B"><div class="meta" id="mB"></div></div></div>
@@ -774,7 +786,7 @@ def seen_pairs(con, data):
 def fit_model(con, data, weak, weak_scale, n_boot=5, upto=None, kind="auto"):
     up = user_pairs(con, data, upto)
     wp, npos = weak_pairs(data, weak, scale=weak_scale) if weak else ([], 0)
-    m = PairModel(data, kind).fit(up + wp, n_boot=n_boot if len(up) >= 20 else 0)
+    m = PairModel(data, kind).fit(up + tie_pairs(con, data) + wp, n_boot=n_boot if len(up) >= 20 else 0)
     return m, up, wp, npos
 
 
@@ -842,6 +854,7 @@ def cmd_fit(con, data, args, quiet=False):
 def cmd_curve(con, data, args):
     up = user_pairs(con, data)
     wp, npos = weak_pairs(data, args.weak, scale=args.weak_scale) if args.weak else ([], 0)
+    wp = wp + tie_pairs(con, data)       # ties train the model but are never test items
     if len(up) < 30:
         print(f"curve: only {len(up)} user decisions; need >= 30 for a held-out curve")
         return
@@ -854,7 +867,7 @@ def cmd_curve(con, data, args):
     print(f"curve: plateau at ~{n} decisions" if n is not None else
           "curve: no plateau yet -- keep labelling")
     ties = con.execute("SELECT SUM(choice='tie'), SUM(choice='skip'), COUNT(*), AVG(ms) FROM decisions").fetchone()
-    print(f"curve: {ties[2]} decisions logged ({ties[0] or 0} can't-tell, {ties[1] or 0} skipped), "
+    print(f"curve: {ties[2]} decisions logged ({ties[0] or 0} too-similar, {ties[1] or 0} skipped), "
           f"mean {int(ties[3] or 0)} ms per decision")
 
 
