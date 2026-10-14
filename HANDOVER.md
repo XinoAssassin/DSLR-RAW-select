@@ -470,6 +470,10 @@ user-flagged soft burst cleanly where the whole-face crop failed (a sharp prop i
   eye is visible. Gated to open, visible, near-frontal eyes it is 41% of 56 pairs (p=0.23), and
   the model now uses it only under that gate. Raw "other faces" counts point the wrong way
   because intended group shots dominate.
+- **At 142 decided pairs** (+54 ties): nested LOO 59% [51–67] with CV-chosen shrinkage (55% at
+  the old fixed l2); the unlabelled prior 46%. Accuracy on the loop's own pairs falls over time
+  (older half 59%, newer 51%) because the loop asks the hardest pairs — a fixed random test set
+  (`label --test 60`) is now the progress measure.
 - **Feature freeze:** ~60 stored columns, 43 used by the model; both companion/bystander
   heuristics (face-based and Keypoint R-CNN person-based) are stored but shelved.
 
