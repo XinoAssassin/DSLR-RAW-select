@@ -504,3 +504,16 @@ library is **not** used (user decision).
   pairs. Neither DINOv2 similarity nor person-head sharpness separates "blurred copy of the same
   shot" from "different framing" (cos 0.57–0.73 vs 0.54–0.68), so some motion-blurred frames are
   missed by design.
+
+### 8.6 Rating every frame (2026-10-14)
+
+User requirement: single shots rated on their own quality; burst / near-duplicate frames rated
+with the deletable ones auto-marked; review in a viewer, never in Lightroom. `cull.py` now works
+on **scenes** (capture gap <= 60 s and visually similar, cos >= 0.85): 550 scenes for 3,651
+frames, 137 single shots. Own quality = shoot percentile of topiq_nr + musiq -> 2-5 stars.
+Auto-delete inside groups only with a margin: marking every non-best member hit **12 of 28**
+exported frames at chance agreement; requiring a score gap >= 0.20 marks 9% of frames, **1 of 28**
+exported, and the user kept the other frame in 6/7 loop and 4/5 random test pairs (tuned on the
+same data — optimistic). Focus rules for standalone rejects stay weak: neither the median tile,
+DINOv2 similarity nor person-head sharpness separates real blur from different framing.
+`tools/viewer.py` shows all of it; the user's marks are stored only in the index.
