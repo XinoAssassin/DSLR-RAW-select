@@ -29,10 +29,12 @@ proposing an architecture, because they overturn the intuitive design:
   grouping AUC 0.978) but **blind to slight misfocus** (no response below ~2 full-res px of blur)
   and it **shifts absolute scores** — mostly on Lightroom-DNG previews (BRISQUE 1.84× DNG, 1.05× ARW).
 - Therefore: cheap preview pass for everything, real `rawpy` decode only for the shortlist.
-- The user's Lightroom catalog has **no ratings** (50,139 of 50,173 unrated). Supervision comes
-  from the user's pairwise decisions (`tools/activelearn.py`) plus individual edits/exports.
-- **Features are frozen** until the label count supports more: ~60 columns vs ~106 decided pairs.
-  Add a feature only if `activelearn.py curve` shows held-out accuracy move.
+- The user's Lightroom catalog has **no ratings** (50,139 of 50,173 unrated). Labels are thin:
+  183 pairwise decisions from the (shelved) loop, the user's exports/edits (`weak_labels.py`),
+  and from now on the user's marks in the viewer (`personal.py`). None of it is a clean held-out
+  set — the 41 random test pairs were also used to choose the quality score and the delete margin.
+- **Features are frozen** until the label count supports more: ~60 columns vs 183 decided pairs
+  (2026-10-14). Add a feature only if `activelearn.py curve` shows held-out accuracy move.
 - The viewer never writes to image files, sidecars or Lightroom: marks live in the index only.
 - The numbers above are n=426 (31 shoots); HANDOVER §8 has the details.
 
@@ -51,8 +53,10 @@ proposing an architecture, because they overturn the intuitive design:
   a config tweak) gets its own commit as soon as it is done. Do not batch unrelated changes,
   and do not leave finished work uncommitted. Stage files explicitly and check `git status`
   before committing; `tmp/`, the in-repo venv and renders are gitignored and must stay out.
-- Keep conclusions honest about sample size. Most numbers in `HANDOVER.md` rest on **24 images**;
-  label anything derived from a small n as provisional.
+- Keep conclusions honest about sample size. `HANDOVER.md` §1–5 were measured on **24 images**
+  and §8.1 re-measured them at n=426 (31 shoots); the culling and category numbers (§8.5–8.9) come
+  from 3,651 frames of 7 shoots in one year and were tuned on the same data. Label anything
+  derived from a small n, or evaluated in-sample, as provisional.
 
 ## Environment (this machine — verified working)
 
