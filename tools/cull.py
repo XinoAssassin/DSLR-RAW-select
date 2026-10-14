@@ -8,8 +8,8 @@ deliberately conservative -- this is a first screen, not a final selection:
 
   focus    the frame's sharpest 4x4 tile (half decode, Laplacian) is <= FOCUS_RATIO x the
            burst's sharpest frame. Tuned on the user's portrait data (`tune --portrait`,
-           2026-10-14): the eye-patch measure rejected an exported frame at every setting and
-           agreed with the user's choices only 44-64%; tile at 0.15 rejected ~1% of portrait
+           2026-10-14, re-run 2026-10-15 on scene grouping): the eye-patch measure agrees with
+           the user's choices only 39-58% (on 12-14 pairs), tile at 0.15 rejects ~1% of portrait
            frames and none of 22 exported ones. (0.35 = ~1 px of blur proved too eager.)
   eyes     a reliably measured face (>= 250 px, landmark fit) with blink >= BLINK_T while another
            frame of the same burst has the same face with open eyes (blink <= 0.3).
