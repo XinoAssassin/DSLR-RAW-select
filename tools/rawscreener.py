@@ -947,7 +947,9 @@ def cmd_score(con, stage, frac, workers, limit=None):
 
 
 def cmd_finalize(con, frac=0.15):
-    """Pick finalists for the S6 re-read, then rank WITHIN each burst.
+    """Rank WITHIN each burst, then pick finalists for the S6 re-read: the top `frac` of all
+    in-burst frames, but never fewer than each burst's best frame. S6 cost scales with the
+    finalist count, so the floor (one per burst) usually dominates on shoots of lone frames.
 
     Ranking is intra-burst by design: preview scores carry a constant in-camera
     sharpening offset (measured BRISQUE 27.1 preview vs 25.9 full on ARW), so absolute
@@ -972,14 +974,11 @@ def cmd_finalize(con, frac=0.15):
         sd = v.std()
         return (v - v.mean()) / sd if sd > 1e-9 else np.zeros_like(v)
 
-    nf = 0
+    ranked = []                 # (rank_in_burst, -score, id, burst, cv_reject)
     for bid, items in byburst.items():
         if len(items) < 2:
-            # a lone frame is its own finalist; nothing to rank it against
-            for r in items:
-                if not r[6]:
-                    con.execute("UPDATE photos SET finalist=1,score=0,rank_in_burst=1 WHERE id=?", (r[0],))
-                    nf += 1
+            # a lone frame has nothing to rank against
+            ranked.append((1, -0.0, items[0][0], bid, items[0][6]))
             continue
         iq = np.array([r[3] if r[3] is not None else np.nan for r in items], float)
         ae = np.array([r[4] if r[4] is not None else np.nan for r in items], float)
@@ -988,17 +987,33 @@ def cmd_finalize(con, frac=0.15):
             if np.isnan(arr).any():
                 arr[np.isnan(arr)] = np.nanmean(arr) if not np.isnan(arr).all() else 0.0
         score = 0.55 * z(iq) + 0.30 * z(ae) + 0.15 * z(la)   # focus proxy weighted low: preview can't see it
-        order = np.argsort(-score)
-        k = max(1, int(np.ceil(len(items) * frac)))
-        rank = {int(o): i + 1 for i, o in enumerate(order)}
-        for i, r in enumerate(items):
-            fin = 1 if (rank[i] <= k and not r[6]) else 0
-            con.execute("UPDATE photos SET score=?,rank_in_burst=?,finalist=? WHERE id=?",
-                        (float(score[i]), rank[i], fin, r[0]))
-            nf += fin
+        for i, o in enumerate(np.argsort(-score)):
+            ranked.append((i + 1, -float(score[o]), items[o][0], bid, items[o][6]))
+
+    # Global budget: frac of ALL in-burst frames, filled best-rank-first across bursts. Every
+    # burst still keeps its best non-rejected frame, so one finalist per burst is the floor.
+    # The old per-burst ceil(n*frac) made every lone frame and 2-frame burst a finalist:
+    # 33.0% realised at --frac 0.15 on the 7-shoot cache (3,651 frames, 985 bursts).
+    ranked.sort()
+    fin, seen = set(), set()
+    for rk, _, pid, bid, rej in ranked:
+        if not rej and bid not in seen:
+            fin.add(pid)
+            seen.add(bid)
+    n_floor = len(fin)
+    budget = int(np.ceil(len(ranked) * frac))
+    for rk, _, pid, bid, rej in ranked:
+        if len(fin) >= budget:
+            break
+        if not rej:
+            fin.add(pid)
+    for rk, negs, pid, bid, rej in ranked:
+        con.execute("UPDATE photos SET score=?,rank_in_burst=?,finalist=? WHERE id=?",
+                    (-negs, rk, int(pid in fin), pid))
     con.commit()
-    tot = con.execute("SELECT COUNT(*) FROM photos WHERE burst IS NOT NULL").fetchone()[0]
-    print(f"finalize: {nf} finalists of {tot} in-burst frames ({nf/max(1,tot):.1%}) -> S6 re-read")
+    nf, tot = len(fin), len(ranked)
+    print(f"finalize: {nf} finalists of {tot} in-burst frames ({nf/max(1,tot):.1%}); --frac {frac:g} "
+          f"budget {budget}, floor {n_floor} = best frame of each of {len(byburst)} bursts -> S6 re-read")
     return nf
 
 
@@ -1191,7 +1206,7 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=None)
 
     p = sub.add_parser("finalize", help="pick finalists for S6, rank within bursts")
-    p.add_argument("--frac", type=float, default=0.15, help="finalist fraction per burst")
+    p.add_argument("--frac", type=float, default=0.15, help="finalist budget as a fraction of all in-burst frames (each burst keeps its best)")
 
     p = sub.add_parser("vlm", help="S7: optional near-tie arbitration (off by default)")
     p.add_argument("--limit", type=int, default=20)
@@ -1205,7 +1220,7 @@ def main(argv=None):
     p = sub.add_parser("run", help="index -> preview -> cv -> embed -> bursts -> score -> finalize")
     p.add_argument("--shoot", default=None)
     p.add_argument("--limit", type=int, default=None)
-    p.add_argument("--frac", type=float, default=0.15)
+    p.add_argument("--frac", type=float, default=0.15, help="as for finalize")
     p.add_argument("--skip-final", action="store_true",
                    help="STOP after the wide pass (leaves focus unjudged -- not recommended)")
 
