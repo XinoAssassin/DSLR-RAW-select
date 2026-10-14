@@ -171,23 +171,71 @@ class Data:
 GBM_MIN_PAIRS = 150   # below this many labelled pairs, trees overfit; use the linear model
 
 
+class _Logit:
+    """Weighted L2 logistic regression without intercept (scipy only, no sklearn needed).
+    No intercept + mirrored pairs makes the pairwise model exactly antisymmetric."""
+
+    def __init__(self, l2=2.0):
+        self.l2 = l2
+        self.w = None
+
+    def fit(self, X, y, sample_weight=None):
+        from scipy.optimize import minimize
+        X = np.nan_to_num(np.asarray(X, float)); y = np.asarray(y, float)
+        sw = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, float)
+        sw = sw / sw.mean()
+
+        def f(w):
+            z = X @ w
+            loss = np.sum(sw * (np.logaddexp(0, z) - y * z)) + 0.5 * self.l2 * w @ w
+            g = X.T @ (sw * (1 / (1 + np.exp(-z)) - y)) + self.l2 * w
+            return loss, g
+        self.w = minimize(f, np.zeros(X.shape[1]), jac=True, method="L-BFGS-B").x
+        return self
+
+    def predict_proba(self, X):
+        p = 1 / (1 + np.exp(-(np.nan_to_num(np.asarray(X, float)) @ self.w)))
+        return np.c_[1 - p, p]
+
+
+class _LGB:
+    """LightGBM binary classifier through lgb.train (its sklearn wrapper needs scikit-learn)."""
+
+    def __init__(self, seed, n):
+        self.params = {"objective": "binary", "learning_rate": 0.05, "num_leaves": 7,
+                       "min_data_in_leaf": max(5, min(20, n // 20)), "bagging_fraction": 0.8,
+                       "bagging_freq": 1, "feature_fraction": 0.8, "lambda_l2": 1.0,
+                       "seed": seed, "verbose": -1}
+        self.rounds = 200 if n > 300 else 120
+        self.booster = None
+
+    def fit(self, X, y, sample_weight=None):
+        import lightgbm as lgb
+        ds = lgb.Dataset(np.asarray(X, float), label=np.asarray(y), weight=sample_weight)
+        self.booster = lgb.train(self.params, ds, num_boost_round=self.rounds)
+        return self
+
+    def predict_proba(self, X):
+        p = self.booster.predict(np.asarray(X, float))
+        return np.c_[1 - p, p]
+
+
 def _make_clf(seed=0, n=0, kind="auto"):
     if kind == "linear" or (kind == "auto" and n < GBM_MIN_PAIRS):
-        from sklearn.linear_model import LogisticRegression
-        # no intercept: with mirrored pairs the model is then exactly antisymmetric
-        return LogisticRegression(C=0.5, fit_intercept=False, max_iter=2000, random_state=seed), "linear"
+        return _Logit(), "linear"
     try:
-        import lightgbm as lgb
-        return lgb.LGBMClassifier(
-            n_estimators=200 if n > 300 else 120, learning_rate=0.05, num_leaves=7,
-            min_child_samples=max(5, min(20, n // 20)), subsample=0.8, subsample_freq=1,
-            colsample_bytree=0.8, reg_lambda=1.0, random_state=seed, verbose=-1), "lightgbm"
+        import lightgbm  # noqa: F401  (native API: no scikit-learn dependency)
+        return _LGB(seed, n), "lightgbm"
     except ImportError:
+        pass
+    try:
         from sklearn.ensemble import HistGradientBoostingClassifier
         return HistGradientBoostingClassifier(
             max_iter=150, learning_rate=0.06, max_leaf_nodes=7,
             min_samples_leaf=max(5, min(20, n // 20)), l2_regularization=1.0,
             random_state=seed), "sklearn-hgb"
+    except ImportError:
+        return _Logit(), "linear (no GBM library installed)"
 
 
 class PairModel:
@@ -530,16 +578,27 @@ class LabelSession:
     def zoom_jpeg(self, pid, fx, fy, size=600):
         """1:1 crop from the half_size decode (rawpy applies orientation itself)."""
         import cv2
-        import rawpy
         with self.lock:
             arr = self._half.get(pid)
         if arr is None:
+            try:
+                import rawpy
+            except ImportError:
+                rawpy = None
             c = self.con()
             src = c.execute("SELECT src_path FROM photos WHERE id=?", (pid,)).fetchone()[0]
-            c.close()
-            with rawpy.imread(src) as raw:
-                rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
-            arr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            if rawpy is None:
+                # Fallback: the preview cannot show slight misfocus; label the crop so the user knows.
+                arr = rs.load_preview(c, pid)
+                c.close()
+                arr = cv2.resize(arr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                cv2.putText(arr, "PREVIEW x2 (rawpy missing) - not a focus check", (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+            else:
+                c.close()
+                with rawpy.imread(src) as raw:
+                    rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
+                arr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             with self.lock:
                 if len(self._half) > 6:
                     self._half.pop(next(iter(self._half)))
