@@ -83,6 +83,10 @@ HEAD_BYTES = 1_500_000
 DNG_HEAD_BYTES = 2_500_000   # LR DNG previews sit up to ~2.5 MB in (HANDOVER 3.2)
 # 34 of 5,530 ARW (0.6%) keep the preview past 1 MB -- they need a second, larger read.
 ESCALATED_HEADS = (4_000_000, 16_000_000)
+# Bump when extract_preview can return different pixels for the same file; `preview` then
+# redoes older rows. 2 = DNG 2.5 MB head + tile-set skip (v1 returned 512x448 tiles).
+PREVIEW_VERSION = 2
+TILE_DIMS = (512, 448)         # LR DNG tile size: never a preview
 
 APPROX_BOOST = 7968 / 1616.0   # preview px -> full-res px, 42 MP A7R3
 
@@ -146,6 +150,10 @@ def connect(cache_dir: str) -> sqlite3.Connection:
     have = {r[1] for r in con.execute("PRAGMA table_info(photos)")}
     if "prev_cs" not in have:      # colour space of the embedded preview (see preview_colorspace)
         con.execute("ALTER TABLE photos ADD COLUMN prev_cs TEXT")
+    if "prev_ver" not in have:     # PREVIEW_VERSION that wrote prev_cache; NULL = older than v2
+        con.execute("ALTER TABLE photos ADD COLUMN prev_ver INTEGER")
+    if "prev_src" not in have:     # the src_path prev_cache was extracted from
+        con.execute("ALTER TABLE photos ADD COLUMN prev_src TEXT")
     con.execute("PRAGMA journal_mode=WAL")
     con.commit()
     return con
@@ -512,35 +520,75 @@ def _preview_worker(args):
         return {"id": pid, "err": f"{type(e).__name__}: {e}"}
 
 
+# Everything computed from a photo's pixels, i.e. stale once its preview or src_path changes.
+DERIVED_COLS = ("lapvar_prev", "clip_hi_prev", "clip_lo_prev", "mean_prev", "t_cv",
+                "emb", "emb_dim", "t_embed", "burst", "iqa_prev", "aes_prev", "t_iqa",
+                "iqa_half", "aes_half", "lapvar_half", "mean_half", "t_half",
+                "score", "rank_in_burst")
+
+
+def clear_derived(con, pid):
+    """Drop every result that came from this photo's old pixels, here and in the tables of
+    features.py / category.py / cull.py (if they exist), so each stage recomputes it.
+    A category the user set by hand (category.manual=1) is a label, not a result: kept."""
+    con.execute(f"UPDATE photos SET {', '.join(c + '=NULL' for c in DERIVED_COLS)}, "
+                "cv_reject=0, finalist=0 WHERE id=?", (pid,))
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for t in ("features", "persons", "cull"):
+        if t in tables:
+            con.execute(f"DELETE FROM {t} WHERE id=?", (pid,))
+    if "category" in tables:
+        manual = "manual" in {r[1] for r in con.execute("PRAGMA table_info(category)")}
+        con.execute("DELETE FROM category WHERE id=?" + (" AND NOT manual" if manual else ""), (pid,))
+
+
 def cmd_preview(con, cache_dir, limit, workers):
+    """S1/S2. Also redoes stale rows: extracted by an older PREVIEW_VERSION, from a file that
+    is no longer src_path (S0 re-pointed a twin from its DNG to its ARW), or holding a DNG
+    tile. Pixel-derived results are cleared only when the pixels really changed -- previews
+    are content-addressed (sha1 of the JPEG), so a re-extract of the same bytes keeps them."""
     cache = os.path.join(cache_dir, "previews")
     os.makedirs(cache, exist_ok=True)
-    q = "SELECT id, src_path FROM photos WHERE prev_cache IS NULL OR prev_cache=''"
+    q = """SELECT id, src_path, prev_cache, prev_src FROM photos
+            WHERE prev_cache IS NULL OR prev_cache='' OR prev_ver IS NULL OR prev_ver<?
+               OR prev_src IS NOT src_path OR (prev_w=? AND prev_h=?)"""
     if limit:
         q += f" LIMIT {int(limit)}"
-    work = [(i, p, cache) for i, p in con.execute(q)]
-    if not work:
+    rows = list(con.execute(q, (PREVIEW_VERSION, *TILE_DIMS)))
+    if not rows:
         print("S1: nothing to extract")
         return 0
-    print(f"S1: extracting {len(work)} previews with {workers} workers")
+    old = {i: (c, s) for i, _, c, s in rows}
+    work = [(i, p, cache) for i, p, _, _ in rows]
+    n_redo = sum(1 for c, _ in old.values() if c)
+    print(f"S1: extracting {len(work)} previews ({n_redo} stale redos) with {workers} workers")
     t0 = time.time()
-    done = err = 0
+    done = err = changed = 0
     with ProcessPoolExecutor(workers) as ex:
-        for r in ex.map(_preview_worker, work, chunksize=4):
+        for (pid, src, _), r in zip(work, ex.map(_preview_worker, work, chunksize=4)):
             if r.get("err"):
                 err += 1
                 print(f"  FAIL {r['id']}: {r['err']}")
                 continue
-            con.execute("UPDATE photos SET prev_cs=? WHERE id=?", (r.get("prev_cs"), r["id"]))
-            con.execute("""UPDATE photos SET prev_cache=?,prev_w=?,prev_h=?,prev_bytes=?,
-                             head_read=?,orient=?,orient_src=?,t_preview=? WHERE id=?""",
-                        (r["prev_cache"], r["prev_w"], r["prev_h"], r["prev_bytes"],
-                         r["head_read"], r["orient"], r["orient_src"], r["t_preview"], r["id"]))
+            old_cache, old_src = old[pid]
+            if old_cache and (os.path.basename(old_cache) != os.path.basename(r["prev_cache"])
+                              or (old_src and old_src != src)):
+                clear_derived(con, pid)
+                changed += 1
+            con.execute("""UPDATE photos SET prev_cache=?,prev_cs=?,prev_w=?,prev_h=?,prev_bytes=?,
+                             head_read=?,orient=?,orient_src=?,t_preview=?,prev_ver=?,prev_src=?
+                           WHERE id=?""",
+                        (r["prev_cache"], r.get("prev_cs"), r["prev_w"], r["prev_h"], r["prev_bytes"],
+                         r["head_read"], r["orient"], r["orient_src"], r["t_preview"],
+                         PREVIEW_VERSION, src, pid))
             done += 1
             if done % 100 == 0:
                 con.commit()
                 print(f"  {done}/{len(work)}  {time.time()-t0:.0f}s")
     con.commit()
+    if changed:
+        print(f"S1: {changed} redone previews changed pixels; their results were cleared -- re-run "
+              "cv / embed / bursts / score / finalize, features.py, category.py, cull.py")
     sizes = [r[0] for r in con.execute("SELECT prev_bytes FROM photos WHERE prev_bytes IS NOT NULL")]
     heads = [r[0] for r in con.execute("SELECT head_read FROM photos WHERE head_read IS NOT NULL")]
     dims = {}
@@ -556,12 +604,12 @@ def cmd_preview(con, cache_dir, limit, workers):
 
 def cmd_colorspace(con, cache_dir):
     """Backfill: record each preview's colour space; for Adobe RGB previews cache an sRGB copy,
-    point prev_cache at it, and clear everything computed from the old pixels (preview CV,
-    embeddings, preview IQA here; features.topiq_nr/musiq/clipiqa so features.py --stage iqa
-    recomputes). Half-size features come from rawpy's sRGB decode and are unaffected."""
+    point prev_cache at it, and clear everything computed from the old pixels (clear_derived:
+    bursts, finalists, features, persons, categories and cull rows included). Half-size
+    results come from rawpy's sRGB decode and would survive, but the features row mixes both
+    kinds, so they are recomputed too rather than tracked column by column."""
     rows = list(con.execute("SELECT id, src_path, prev_cache FROM photos WHERE prev_cache IS NOT NULL AND prev_cs IS NULL"))
     print(f"colorspace: {len(rows)} previews to classify")
-    has_feat = con.execute("SELECT name FROM sqlite_master WHERE name='features'").fetchone() is not None
     t0, n_conv, counts = time.time(), 0, {}
     for k, (pid, src, cpath) in enumerate(rows, 1):
         cs = preview_colorspace(src)
@@ -570,10 +618,8 @@ def cmd_colorspace(con, cache_dir):
             spath = cpath[:-4] + "_srgb.jpg"
             if not os.path.exists(spath):
                 _write_srgb_copy(cpath, spath)
-            con.execute("""UPDATE photos SET prev_cache=?, lapvar_prev=NULL, clip_hi_prev=NULL, clip_lo_prev=NULL,
-                           mean_prev=NULL, cv_reject=0, emb=NULL, iqa_prev=NULL, aes_prev=NULL WHERE id=?""", (spath, pid))
-            if has_feat:
-                con.execute("UPDATE features SET topiq_nr=NULL, musiq=NULL, clipiqa=NULL WHERE id=?", (pid,))
+            con.execute("UPDATE photos SET prev_cache=? WHERE id=?", (spath, pid))
+            clear_derived(con, pid)
             n_conv += 1
         con.execute("UPDATE photos SET prev_cs=? WHERE id=?", (cs, pid))
         if k % 200 == 0:
@@ -582,7 +628,7 @@ def cmd_colorspace(con, cache_dir):
     con.commit()
     print(f"colorspace: {counts}; converted {n_conv} Adobe RGB previews to sRGB in {time.time()-t0:.0f}s")
     if n_conv:
-        print("colorspace: now re-run: rawscreener cv / embed / score wide, features.py --stage iqa, cull.py run")
+        print("colorspace: now re-run: rawscreener cv / embed / bursts / score / finalize, features.py, category.py, cull.py")
 
 
 def load_preview(con, pid, rotate=True):
