@@ -390,8 +390,15 @@ def component_disagreement(data: Data, ia, ib):
     return r
 
 
-def select_batch(data: Data, model: PairModel, seen: set, n=40, per_burst=2, top_k=8):
-    """Highest-acquisition within-burst pairs not yet asked."""
+EXPLORE_DECAY_AT = 100   # decisions after which exploration drops to 10%
+
+
+def select_batch(data: Data, model: PairModel, seen: set, n=40, per_burst=2, top_k=8,
+                 explore=0.3, seed=0):
+    """Highest-acquisition within-burst pairs not yet asked, with a fraction `explore` of the
+    batch drawn uniformly from the same candidate set. Pure uncertainty sampling starts from
+    near-ties of a near-chance prior and learned less than random pairs for the first ~100
+    decisions in simulation; the random share fixes that cold start."""
     s = model.scores()
     cand_a, cand_b = [], []
     for idx in data.groups.values():
@@ -413,19 +420,31 @@ def select_batch(data: Data, model: PairModel, seen: set, n=40, per_burst=2, top
     r = ranks(data, s)
     importance = np.where(np.minimum(r[A], r[B]) <= 2, 1.0, 0.6)
     acq = (0.45 * tie + 0.35 * dis + 0.20 * spread) * importance
-    order = np.argsort(-acq)
-    picked, per, used = [], {}, set()
-    for k in order:
-        a, b = int(A[k]), int(B[k])
-        bid = data.burst[a]
-        if per.get(bid, 0) >= per_burst or a in used or b in used:
-            continue
-        why = "tie" if tie[k] >= max(dis[k], spread[k]) else ("disagree" if dis[k] >= spread[k] else "committee")
-        picked.append((a, b, float(acq[k]), why, float(p[k])))
-        per[bid] = per.get(bid, 0) + 1
-        used.update((a, b))
-        if len(picked) >= n:
-            break
+    rng = np.random.default_rng(seed + len(seen))
+    # decaying exploration: the full share while the model is cold, 0.1 after EXPLORE_DECAY_AT
+    share = explore if len(seen) < EXPLORE_DECAY_AT else min(explore, 0.1)
+    n_explore = int(round(n * share))
+    picked, per, used, taken = [], {}, set(), set()
+
+    def take(order, limit, label):
+        for k in order:
+            if len(picked) >= limit:
+                return
+            a, b = int(A[k]), int(B[k])
+            bid = data.burst[a]
+            if k in taken or per.get(bid, 0) >= per_burst or a in used or b in used:
+                continue
+            if label is None:
+                why = "tie" if tie[k] >= max(dis[k], spread[k]) else ("disagree" if dis[k] >= spread[k] else "committee")
+            else:
+                why = label
+            picked.append((a, b, float(acq[k]), why, float(p[k])))
+            per[bid] = per.get(bid, 0) + 1
+            used.update((a, b))
+            taken.add(k)
+
+    take(rng.permutation(len(A)), n_explore, "explore")      # pass 1: uniform exploration
+    take(np.argsort(-acq), n, None)                           # pass 2: most informative
     return picked
 
 
@@ -779,7 +798,8 @@ def cmd_prior(con, data, weak=None):
 
 def cmd_select(con, data, args, model=None):
     model = model or fit_model(con, data, args.weak, args.weak_scale, kind=args.model)[0]
-    batch = select_batch(data, model, seen_pairs(con, data), n=args.batch, per_burst=args.per_burst)
+    batch = select_batch(data, model, seen_pairs(con, data), n=args.batch, per_burst=args.per_burst,
+                         explore=args.explore)
     from collections import Counter
     print(f"select: {len(batch)} pairs (model={model.kind}); reasons {dict(Counter(b[3] for b in batch))}")
     for a, b, acq, why, p in batch[:args.show]:
@@ -876,7 +896,8 @@ def _sim_run(data: Data, util, mode, args, seed):
     while len(labelled) < args.max_labels:
         batch = []
         if mode == "active":
-            batch = [(a, b) for a, b, *_ in select_batch(data, m, seen, n=args.batch, per_burst=args.per_burst)]
+            batch = [(a, b) for a, b, *_ in select_batch(data, m, seen, n=args.batch, per_burst=args.per_burst,
+                                                         explore=args.explore, seed=seed)]
         # random mode, or topping up a short active batch so every run hits the same n
         taken = {key(a, b) for a, b in batch}
         pool = [p for p in all_pairs if key(*p) not in seen and key(*p) not in taken]
@@ -940,6 +961,9 @@ def main(argv=None):
     ap.add_argument("--weak", default=None, help="weak_labels.json from tools/weak_labels.py")
     ap.add_argument("--model", choices=["auto", "linear", "gbm"], default="auto",
                     help=f"pairwise model; auto = linear below {GBM_MIN_PAIRS} labelled pairs, then GBM")
+    ap.add_argument("--explore", type=float, default=0.5,
+                    help="share of each batch drawn at random for the first 100 decisions "
+                         "(then 0.1); fixes the cold start of pure uncertainty sampling")
     ap.add_argument("--weak-scale", type=float, default=0.5,
                     help="multiplier on weak-label weights in training (0 = use them for evaluation only)")
     sub = ap.add_subparsers(dest="cmd", required=True)
