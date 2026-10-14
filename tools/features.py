@@ -18,15 +18,17 @@ Two stages, run concurrently (CPU decode in a process pool, GPU work in this pro
                      half is not, so these are THE focus signals.
         -> faces:    YuNet on the half image (downscaled for detection): count, largest
                      face width in FULL-frame px, largest face area fraction, best score.
-                     Eyes are skipped: the eye-openness model (mediapipe) is not installed
-                     in this interpreter.
+                     Eye patches (lapvar_eye_max/min) at the largest face's two YuNet eye
+                     points. MAIN face = largest box (detect_faces), shared with content.
         -> exposure: mean luminance, clip_hi (>=250), clip_lo (<=5) on the half image.
         -> composition proxy: centroid of Laplacian energy on a 512 px blur-robust
                      thumbnail; distance to nearest rule-of-thirds point and to center.
                      A crude proxy, not a composition model.
 
   content  CPU, rawpy half_size decode again (separate stage, run with --stage content;
-        `all` does not include it). MAIN subject = largest YuNet face.
+        `all` does not include it). MAIN subject = largest YuNet face by box area, the
+        same face as the half stage's eye patches (detect_faces).
+        companions / bystanders alone use people_analysis's focus-chosen subject.
         -> gaze/pose/eyes (main face >= 250 full-px wide only): mediapipe FaceLandmarker on a
                      crop of 2.2x the face width resampled to 384 px wide (EXP 5d: whole
                      images and tight variable crops both fail). gaze_offcenter = |mean iris
@@ -139,7 +141,7 @@ COLUMNS = [
     ("bystander_salience", "REAL"),   # max over faces of (1 - relatedness) x eye-catch; 0 if none
     ("bystander_lookcam", "REAL"),    # unrelated faces facing the camera with eye-catch >= 0.3
     ("main_yaw5", "REAL"),            # |yaw| proxy of the main face from YuNet 5 points (0 = frontal)
-    ("people_v", "REAL"),             # marker = PEOPLE_V (3: v2 + full column set rewritten)
+    ("people_v", "REAL"),             # marker = PEOPLE_V (see there)
     # obstruction of the main face
     ("main_face_score", "REAL"),      # YuNet confidence of the main (largest) face
     ("occluder_frac", "REAL"),        # frac of face-box px with local |Lap| > OCC_K x eye-patch level
@@ -172,8 +174,10 @@ OCC_K = 6.0              # "much sharper than the eyes" factor for the occluder 
 OCC_W = 256              # face width the occluder map is computed at (scale + noise normalisation)
 EAR_PTS = {"r": (33, 160, 158, 133, 153, 144), "l": (362, 385, 387, 263, 373, 380)}
 # content-stage version (people_v marker); frames below it are recomputed. 2 = focus-based main
-# subject; 3 = every content column rewritten on each run (v2 kept stale landmark values when the
-# main face changed: 2 of 40 sampled frames, 2026-10-15)
+# subject for every content column; 3 = landmarks / occluder / other faces back on the largest
+# face (the half stage's eye-patch face; v2 gated half's eye patches with another face's blink and
+# yaw) and every content column rewritten on each run (v2 kept stale landmark values when the main
+# face changed: 2 of 40 sampled frames, 2026-10-15)
 PEOPLE_V = 3.0
 CONTENT_COLS = [c for c, _ in COLUMNS[COLUMNS.index(("gaze_offcenter", "REAL")):
                                        COLUMNS.index(("content_v", "REAL"))]]
@@ -230,6 +234,30 @@ def _thirds_dist(cx, cy, w, h):
     return d3, dc
 
 
+def detect_faces(rgb):
+    """YuNet on the half image downscaled to FACE_DET_LONG -> (faces, ds, dw, dh).
+    faces: YuNet rows in detection coords (scale ds of rgb), sorted LARGEST BOX AREA FIRST
+    (stable, so equal areas keep detector order); [] if none. The half and content stages both
+    call this, so faces[0] -- the MAIN face of both stages -- is the same face: the eye patches
+    (half) and the landmark gate blink / yaw / lm_fit (content) describe one face."""
+    import cv2
+    global _DET
+    h, w = rgb.shape[:2]
+    ypath, det = _DET
+    ds = min(1.0, FACE_DET_LONG / max(h, w))
+    dw, dh = max(1, int(round(w * ds))), max(1, int(round(h * ds)))
+    small = cv2.resize(rgb, (dw, dh), interpolation=cv2.INTER_AREA) if ds < 1 else rgb
+    small = cv2.cvtColor(small, cv2.COLOR_RGB2BGR)
+    if det is None:
+        det = cv2.FaceDetectorYN.create(ypath, "", (dw, dh), FACE_SCORE, 0.3, 5000)
+        _DET = (ypath, det)
+    det.setInputSize((dw, dh))
+    _, faces = det.detect(small)
+    if faces is None or not len(faces):
+        return [], ds, dw, dh
+    return sorted(faces, key=lambda r: -float(r[2] * r[3])), ds, dw, dh
+
+
 def _half_worker(args):
     pid, src = args
     t0 = time.time()
@@ -237,7 +265,6 @@ def _half_worker(args):
         import cv2
         import numpy as np
         import rawpy
-        global _DET
         with rawpy.imread(src) as raw:
             # identical params to rawscreener S6, so lapvar_half_log ~ log1p(photos.lapvar_half)
             rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
@@ -279,22 +306,14 @@ def _half_worker(args):
             out["subj_cx"], out["subj_cy"] = cx, cy
             out["subj_thirds_dist"], out["subj_center_dist"] = _thirds_dist(cx, cy, w, h)
 
-        # faces: YuNet on a downscaled copy of the half image
-        ypath, det = _DET
-        ds = min(1.0, FACE_DET_LONG / max(h, w))
-        dw, dh = max(1, int(round(w * ds))), max(1, int(round(h * ds)))
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        small = cv2.resize(bgr, (dw, dh), interpolation=cv2.INTER_AREA) if ds < 1 else bgr
-        if det is None:
-            det = cv2.FaceDetectorYN.create(ypath, "", (dw, dh), FACE_SCORE, 0.3, 5000)
-            _DET = (ypath, det)
-        det.setInputSize((dw, dh))
-        _, faces = det.detect(small)
-        del small, bgr, rgb
-        n = 0 if faces is None else len(faces)
+        # faces: YuNet on a downscaled copy of the half image; main face = largest box
+        # (detect_faces), the same face the content stage fits landmarks to
+        faces, ds, _, _ = detect_faces(rgb)
+        del rgb
+        n = len(faces)
         out["face_count"] = float(n)
         if n:
-            f = max(faces, key=lambda r: r[2] * r[3])
+            f = faces[0]
             fx, fy, fw, fh = (float(v) / ds for v in f[:4])     # half-image px
             out["face_max_px"] = fw * 2.0                         # full frame = half x 2
             out["face_area_frac"] = (fw * fh) / float(w * h)
@@ -503,7 +522,10 @@ def people_analysis(faces, g, ds, w, h):
 
 
 def _content_worker(args):
-    """Content features of the MAIN subject (largest YuNet face) on the rawpy half decode.
+    """Content features of the MAIN face on the rawpy half decode. MAIN = the largest YuNet face
+    by box area (detect_faces) -- the same face the half stage takes the eye patches from, so the
+    eye-focus gate (lm_fit, blink, head_yaw) and lapvar_eye_* describe one face. Only the shelved
+    companion/bystander aggregates use people_analysis's own focus-chosen subject.
     All columns stay NULL when there is no face (the ranker treats missing as burst average)."""
     pid, src = args
     t0 = time.time()
@@ -511,32 +533,22 @@ def _content_worker(args):
         import cv2
         import numpy as np
         import rawpy
-        global _DET
         with rawpy.imread(src) as raw:
             rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
         h, w = rgb.shape[:2]
         out = dict.fromkeys(CONTENT_COLS)          # full column set: no stale values survive
         out["content_v"] = 1.0
-        ypath, det = _DET
-        ds = min(1.0, FACE_DET_LONG / max(h, w))
-        dw, dh = max(1, int(round(w * ds))), max(1, int(round(h * ds)))
-        small = cv2.resize(rgb, (dw, dh), interpolation=cv2.INTER_AREA) if ds < 1 else rgb
-        small = cv2.cvtColor(small, cv2.COLOR_RGB2BGR)
-        if det is None:
-            det = cv2.FaceDetectorYN.create(ypath, "", (dw, dh), FACE_SCORE, 0.3, 5000)
-            _DET = (ypath, det)
-        det.setInputSize((dw, dh))
-        _, faces = det.detect(small)
-        del small
-        if faces is None or not len(faces):
+        faces, ds, dw, dh = detect_faces(rgb)      # largest first
+        if not faces:
             out["people_v"] = PEOPLE_V     # done: no face, so the people columns stay NULL
             out["t_content_f"] = time.time() - t0
             return pid, out, None
-        faces = sorted(faces, key=lambda r: -float(r[2] * r[3]))
         g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        # main subject = the face in focus (see people_analysis), not merely the largest
-        mi, _, pagg = people_analysis(faces, g, ds, w, h)
-        faces = [faces[mi]] + [r for k, r in enumerate(faces) if k != mi]
+        # The landmark / occluder / other-face measures stay on the largest face. people_analysis
+        # picks the face in focus as its subject; choosing the face to measure by its sharpness
+        # would make the eye-focus measure circular (a soft subject loses "main" to a sharp
+        # bystander), and its pick is unreliable (see its KNOWN LIMITS).
+        _, _, pagg = people_analysis(faces, g, ds, w, h)
         f = faces[0]
         mw = float(f[2]) / ds                                   # main face width, half px
         out["main_face_score"] = float(f[-1])
