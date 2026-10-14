@@ -31,7 +31,7 @@ Lightroom is running, and nothing is ever written back to it.
 
 | Stage | Command | What it does |
 |---|---|---|
-| S0 | `index [--shoot D] [--limit N]` | worklist + captureTime from the catalog (no NAS walk); keyed by basename, DNG is the identity/XMP target |
+| S0 | `index [--shoot D] [--limit N]` | worklist + captureTime from the catalog (no NAS walk); keyed by (shoot, basename); for an ARW/DNG twin the DNG is the catalog identity, the pixels come from the ARW |
 | S1/S2 | `preview [--limit N]` | header-only read of the embedded JPEG into the cache |
 | S3 | `cv` | Laplacian variance, highlight/shadow clipping |
 | S4 | `embed [--limit N] [--batch 16]` | DINOv2-S embeddings of previews |
@@ -84,7 +84,7 @@ on DNG, 1.05× on ARW), so never threshold on them — rank within bursts only.
 | S1 header read | 1.5 MB ARW / 2.5 MB DNG (0.6% of ARWs need a 4 MB / 16 MB escalation) |
 | Cached preview | ~400 KB JPEG, 1616×1080 (ARW); LR DNG previews only 1024×683 (~70 KB) |
 | S6 half_size decode | ~0.3 s ARW / ~1.2 s DNG (full decode 1.2 / 2.1 s — no ranking gain) |
-| NAS | header reads ~60 files/s with 16 workers; 13,075 previews in 297 s |
+| NAS | header reads 69 files/s with 16 threads (55 at 8, 13 serial); 13,075 previews in 297 s |
 
 The preview is taken from the ARW when a DNG twin exists, for resolution. (On 24 twins the DNG
 preview actually tracked full-decode rankings slightly better for nima — provisional.) LR DNGs
@@ -123,8 +123,8 @@ Compute half-size features only for the bursts you need.
   Both should be fixed (private namespace; omit the empty keyword field).
 - Color labels match by **text** against the active Color Label Set; `Green`/`Yellow` work
   only with the Lightroom Default set (other sets / languages show a white label).
-- Until the above is fixed, prefer `xmp --write` only on ARW-only shots, or use the dry-run
-  list to apply ratings inside Lightroom.
+- Because of the above, `xmp` only writes beside **ARW-only shots**; finalists with a DNG (twin
+  or DNG-only) are skipped and counted. The viewer's export lists are the way to act on those.
 - Most thresholds rest on n=24–426 images; treat them as provisional.
 
 ## Rating and culling — `cull.py` + `viewer.py` (the main workflow)
@@ -149,8 +149,9 @@ near-duplicate group. Frames with no comparable sibling are "single shots".
 
 **Categories** (`tools/category.py`). Each scene is a *portrait*, *documentary* (street, stage,
 events, group photos, still life) or *landscape*: CLIP ViT-B/16 zero-shot on the preview (best
-prompt per category), then the majority of the scene. 57/60 right on hand-labelled 2025 frames
-(a person-box rule: 51/60 — it called stage talks and group photos portraits). They route the cull:
+prompt per category), then the majority of the scene. 57/60 right on 60 2025 frames labelled by
+the agent (in-sample: the prompts were tuned on them; a person-box rule got 51/60 — it called
+stage talks and group photos portraits). They route the cull:
 
 | Category | What the cull does |
 |---|---|
@@ -170,19 +171,23 @@ get 1★ 🗑 when its group has a clearly better frame.
 |---|---|
 | 5 / 4 / 3 / 2 | own quality: shoot percentile of topiq_nr + musiq — top 10% / 35% / 70% / rest. Group members are capped one below their group's best (min 2) |
 | 2 ⚠ check | single shot with a possible flaw (focus? eyes? exposure?) and nothing to compare it with — look, never auto-deleted |
-| 1 🗑 | **suggested delete**: a confirmed flaw (much softer than a same-composition sibling, or eyes closed while open in a sibling), or a group member whose score (quality − focus penalty) is ≥ 0.20 below the group's best |
+| 1 🗑 | **suggested delete**: a confirmed flaw (much softer than a same-composition sibling, eyes closed while open in a sibling, or > 1.5 stops off the burst's median brightness), or a group member whose score (quality − focus penalty) is ≥ 0.20 below the group's best |
 
 Validation on 2025 (3,651 frames; 1,784 portrait / 666 documentary / 1,201 landscape): 168
 suggested deletes (5%) — before the category routing, 340 (9%); 0 of the user's 28 exported/edited
-frames among them (1 before); where a suggestion hit one frame of a pair the user judged, the user kept the
-other in 6/7 loop pairs and 4/5 random test pairs. Marking *every* non-best group member instead
+frames among them (1 before — the margin was chosen to keep this near zero, so it is a tuning
+constraint, not a test); where a suggestion hit one frame of a pair the user judged, the user kept the
+other in 6/7 loop pairs and 4/5 random test pairs (the same pairs the score was selected on). Marking *every* non-best group member instead
 hit 12 of 28 exported frames at chance agreement — the model cannot pick among near-equals.
 
-**Viewer keys:** ←/→ frame, ↑/↓ scene, `P` pick, `X` reject, `U` clear, `0`–`5` your stars,
-`A` accept the model's delete suggestions for the scene (your own marks win), `Z`/click 1:1 zoom
-from the half decode, `C` compare with the group's best, `G` next scene with a group, `F` hide
-suggested deletes, `K` change the scene's category. Exports: your picks, or the delete list (your rejects + suggestions you did not
-override) as plain file paths. Your marks live only in the index (table `marks`).
+**Viewer keys:** ←/→ frame, ↑/↓ scene, `P` pick, `X` reject, `U` clear (removes your mark, so
+the model's suggestion applies again), `0`–`5` your stars, `A` accept the model's delete
+suggestions for the scene (your own marks win), `Z`/click 1:1 zoom from the half decode, `C`
+compare with the group's best, `G` next scene with a group, `F` hide suggested deletes, `K`
+change the scene's category (re-culls the shoot with the thresholds of your last `cull.py run`).
+Exports: your picks, or the delete list (your rejects + suggestions you did not override) as
+plain file paths; the delete list names **both** files of an ARW/DNG twin, the others name the
+catalog identity (the DNG). Your marks live only in the index (table `marks`).
 
 **Breakdown panel.** Under each frame's rating: technical (topiq_nr + musiq), aesthetic
 (NIMA + LAION), sharpness and face sharpness (shoot percentiles), exposure (penalised for blown
