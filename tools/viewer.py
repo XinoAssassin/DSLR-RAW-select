@@ -292,6 +292,7 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>rawscreener v
 <div id="strip"></div></div></div>
 <script>
 let shoots=[],bursts=[],bi=0,fi=0,zoomOn=false,cmpOn=false,zx=.5,zy=.4;
+const TW=Math.round(320*Math.min(2,window.devicePixelRatio||1));   // sharp thumbnails on Retina/HiDPI
 const $=id=>document.getElementById(id);
 function modelLbl(f){if(f.deletable)return '🗑 suggest delete'+(f.reasons?' ('+f.reasons+')':' (clearly worse than its group\'s best)');
  if(f.verdict==='check')return '⚠ check: '+f.reasons;return f.verdict==='choose'?'near-duplicate group':'single shot / unique'}
@@ -307,7 +308,7 @@ function render(){const c=cur();if(!c){$('side').innerHTML='';$('strip').innerHT
  $('side').innerHTML=c.vb.map((b,i)=>{const n=b.frames.length,r=b.frames.filter(f=>f.deletable).length,g=new Set(b.frames.filter(f=>f.grp).map(f=>f.grp)).size,p=b.frames.filter(f=>f.pick===1).length;
   return `<div class="b ${i===bi?'cur':''}" onclick="bi=${i};fi=0;render()">${b.burst.split('#')[1]||b.burst}<br><small>${n} frame${n>1?'s':''}${g?' · '+g+' group'+(g>1?'s':''):''}${r?' · 🗑'+r:''}${p?' · <span class=mine>'+p+' picked</span>':''}</small></div>`}).join('');
  const gid={};c.b.frames.forEach(f=>{if(f.grp&&!(f.grp in gid))gid[f.grp]=Object.keys(gid).length%4});
- $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=320"><span class="s star">${stars(f.stars)}</span><span class="m">${f.pick===1?'✅':f.pick===-1?'❌':f.deletable?'🗑':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
+ $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=${TW}"><span class="s star">${stars(f.stars)}</span><span class="m">${f.pick===1?'✅':f.pick===-1?'❌':f.deletable?'🗑':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
  const t=$('strip').children[fi];if(t)t.scrollIntoView({block:'nearest',inline:'center'});
  const f=c.f;$('big').src='/img/'+f.id;
  $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length}<br><span class=star>model: ${stars(f.stars)}</span> ${modelLbl(f)}${f.quality!=null?'<br><small>own quality: top '+Math.max(1,Math.round((1-f.quality)*100))+'% of the shoot':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`;
