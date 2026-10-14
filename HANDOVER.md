@@ -529,3 +529,14 @@ the viewer sends the original Adobe RGB pixels tagged with an Adobe RGB ICC prof
 `tools/iccprofiles.py`; Windows' `AdobeRGB` entry is a 0-byte placeholder). The conversion matches
 LittleCMS exactly on test patches and to 0.03 levels on real previews. A rawpy sRGB decode is not
 a valid colour reference for camera previews (no Creative Style: chroma 8.5 vs 10.9–13.0).
+
+### 8.8 More ratings? (2026-10-14)
+
+Candidate sub-ratings vs the user's choices (random test pairs n=22–41 / loop pairs n=92–142):
+current score (topiq_nr + musiq percentile) 68% / 56%; topiq_nr or musiq alone 63% / 51%; face
+sharpness 60% / 43%; NIMA 50% / 56%; LAION 48% / 56%; exposure 39–54%; eyes open 50%; gaze 45% /
+59%; head frontal and face size ~50%. None beats the current score, so they are shown in the
+viewer as an explanatory breakdown only. A personal score (`tools/personal.py`) trains on the
+user's viewer marks (ordinary frames, unlike the loop's hardest pairs) and is published only if
+it beats the current score on the random test set. Ranking single shots against each other is not
+needed (user).
