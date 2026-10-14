@@ -109,6 +109,12 @@ class Store:
 
     def mark(self, pid, pick=None, stars=None, clear_stars=False):
         c = self.con()
+        if pick == 0 and clear_stars:
+            # U = clear: remove the row, so the model's suggestion (if any) applies again
+            c.execute("DELETE FROM marks WHERE id=?", (pid,))
+            c.commit()
+            c.close()
+            return {"id": pid, "pick": 0, "mystars": None, "marked": 0}
         cur = c.execute("SELECT pick, stars FROM marks WHERE id=?", (pid,)).fetchone()
         p0, s0 = (cur["pick"], cur["stars"]) if cur else (0, None)
         p1 = p0 if pick is None else pick
@@ -117,7 +123,7 @@ class Store:
                   (pid, p1, s1, time.time()))
         c.commit()
         c.close()
-        return {"id": pid, "pick": p1, "mystars": s1}
+        return {"id": pid, "pick": p1, "mystars": s1, "marked": 1}
 
     def accept_deletes(self, scene):
         """Copy the model's delete suggestions of one scene into the user's marks, without
