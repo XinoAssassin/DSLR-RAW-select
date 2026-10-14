@@ -10,8 +10,12 @@ short index.
 
 ## Current phase
 
-The pipeline in `tools/` is built and runs end to end (see `tools/README.md`). The current work
-is learning the user's taste — active learning plus catalog weak labels — see `HANDOVER.md` §7–8.
+The pipeline in `tools/` is built and runs end to end (see `tools/README.md`). The working tool
+is **`cull.py` + `category.py` + `viewer.py`**: rapid initial screening, not precise ranking.
+Portrait scenes get the full cull (near-duplicate groups, suggested deletes, model stars);
+documentary and landscape scenes only get out-of-focus marks. The learned taste ranker
+(`activelearn.py`) is **shelved** — it did not beat a single IQA score on the random test set —
+and the personal score in the viewer stays hidden until it does. See `HANDOVER.md` §7–8.
 Keep the docs current: measurements → `HANDOVER.md`, tool usage → `tools/README.md`, packages →
 `ENVIRONMENT.md`; each doc update is its own commit.
 
@@ -29,6 +33,7 @@ proposing an architecture, because they overturn the intuitive design:
   from the user's pairwise decisions (`tools/activelearn.py`) plus individual edits/exports.
 - **Features are frozen** until the label count supports more: ~60 columns vs ~106 decided pairs.
   Add a feature only if `activelearn.py curve` shows held-out accuracy move.
+- The viewer never writes to image files, sidecars or Lightroom: marks live in the index only.
 - The numbers above are n=426 (31 shoots); HANDOVER §8 has the details.
 
 ## Conventions
