@@ -605,6 +605,12 @@ class LabelSession:
         self.done_ids = []
         self.lock = threading.Lock()
         self._half = {}
+        # Random placement, fresh every session. Alternating by pair index put the model's
+        # favourite on a fixed side and repeated the same placement on a retest; the user
+        # measurably favours the right-hand frame (42/61 over two sessions, independent of
+        # where the prior's favourite was), so placement must not correlate with content.
+        rng = np.random.default_rng()
+        self.swap = rng.random(len(batch)) < 0.5
 
     def con(self):
         c = sqlite3.connect(self.con_path, timeout=30)
@@ -658,7 +664,7 @@ class LabelSession:
         if self.i >= len(self.batch):
             return {"done": True, "n": len(self.done_ids)}
         a, b, acq, why, p = self.batch[self.i]
-        if (self.i % 2) == 1:              # alternate sides so position bias averages out
+        if self.swap[self.i]:              # random side per pair (see LabelSession.__init__)
             a, b = b, a
         d = self.d
         return {"done": False, "k": self.i, "i": self.i, "n": len(self.batch), "burst": d.burst[a],
@@ -669,7 +675,7 @@ class LabelSession:
         if k != self.i or choice not in ("a", "b", "tie", "skip"):
             return
         a, b, acq, why, p = self.batch[k]
-        if (k % 2) == 1:
+        if self.swap[k]:
             a, b = b, a
         c = self.con()
         cur = c.execute("INSERT INTO decisions(ts,a,b,choice,batch,reason,ms) VALUES(?,?,?,?,?,?,?)",
