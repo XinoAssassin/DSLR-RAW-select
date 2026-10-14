@@ -81,11 +81,27 @@ them — rank within bursts only.
 | Step | Per file |
 |---|---|
 | Full ARW on disk | ~82 MB |
-| S1 header read | ~1–1.5 MB read (0.6% of ARWs need a 4 MB / 16 MB escalation) |
-| Cached preview | ~400 KB JPEG, 1616×1080 (ARW); LR DNG previews only 1024×683 |
+| S1 header read | 1.5 MB ARW / 2.5 MB DNG (0.6% of ARWs need a 4 MB / 16 MB escalation) |
+| Cached preview | ~400 KB JPEG, 1616×1080 (ARW); LR DNG previews only 1024×683 (~70 KB) |
 | S6 half_size decode | ~0.3 s ARW / ~1.2 s DNG (full decode 1.2 / 2.1 s — no ranking gain) |
+| NAS | header reads ~60 files/s with 16 workers; 13,075 previews in 297 s |
 
-The preview is always taken from the ARW even when a DNG twin exists (larger, less processed).
+The preview is taken from the ARW when a DNG twin exists, for resolution. (On 24 twins the DNG
+preview actually tracked full-decode rankings slightly better for nima — provisional.) LR DNGs
+also contain 512×448 JPEG *tiles*; the extractor skips any size that occurs 3+ times in a file.
+
+## Working from the NAS
+
+The catalog is the index, so point `--src` at the year folder of the catalog root (use forward
+slashes in bash — backslashes before `$var` get eaten):
+
+```bash
+$PY tools/rawscreener.py --cache 'D:\rawscreen_nas' --src "P:/DSLR/2023" index --shoot 2023-07-21
+$PY tools/rawscreener.py --cache 'D:\rawscreen_nas' --workers 16 preview   # then cv, embed, bursts, score wide
+```
+
+Skip `run` on the NAS: its S6 step reads every finalist's full file (38–82 MB) over the share.
+Compute half-size features only for the bursts you need.
 
 ## Known limitations
 
@@ -113,34 +129,59 @@ The preview is always taken from the ARW even when a DNG twin exists (larger, le
 
 ## Teaching it your taste — `features.py`, `weak_labels.py`, `activelearn.py`
 
-The component scores do not encode the user's taste: on the 25 bursts that contain a frame
-the user exported or individually edited, the equal-weight fused score puts that frame first
-in 32% of bursts against 20% for a random pick (n=25, ±9 pts). So the fused score is learned
-from the user's own pairwise decisions.
+The component scores do not encode the user's taste: the equal-weight fused score agrees with
+the user's own pairwise decisions 47–49% of the time, and puts the frame the user exported first
+in 32% of bursts against 20% for a random pick (n=25). So the score is learned from the user.
 
 ```bash
 PY=./Scripts/python.exe
-$PY tools/rawscreener.py --cache C run --shoot 2025-07-12   # S0..S6 for the shoot
-$PY tools/features.py    --cache C                          # + topiq/musiq/clipiqa, half-size focus, faces
-$PY tools/weak_labels.py --out C/weak_labels.json           # exports + individual edits (free labels)
+$PY tools/rawscreener.py --cache C run --shoot 2025-07-12          # S0..S6 for the shoot
+$PY tools/features.py    --cache C --workers 12                    # iqa + half (focus, eye patches, faces)
+$PY tools/features.py    --cache C --workers 12 --stage content    # gaze, head pose, blink, people
+$PY tools/weak_labels.py --years all --out C/weak_labels.json      # individual edits + exports, all years
 $PY tools/activelearn.py --cache C --weak C/weak_labels.json prior          # baseline vs your picks
-$PY tools/activelearn.py --cache C --weak C/weak_labels.json label --rounds 4
-#   opens http://127.0.0.1:8765/ : ← left better, → right better, ↓ can't tell, s skip,
-#   Backspace undo, click a point = 1:1 crops of both frames from the half-size decode
+$PY tools/activelearn.py --cache C --weak C/weak_labels.json label --rounds 6 --host 0.0.0.0
+#   open http://<this-PC>:8765/ : ← left better, → right better, ↓ too similar (either is fine),
+#   s skip, Backspace undo, click a point = 1:1 crops of both frames from the half-size decode
 $PY tools/activelearn.py --cache C --weak C/weak_labels.json curve          # learning curve + plateau
 $PY tools/activelearn.py --cache C --weak C/weak_labels.json fit            # write learned scores
 ```
+
+### features.py stages
+
+| Stage | Marker | Columns (all per frame, in table `features`) |
+|---|---|---|
+| `iqa` | `topiq_nr` | topiq_nr, musiq, clipiqa on the preview (GPU) |
+| `half` | `half_ok`, `eyes_v` | half-size Laplacian focus (whole, 4×4 tiles, sharpest tile position), face count/size, face-crop focus, **eye-patch focus** (`lapvar_eye_max/min`), exposure clipping, subject-position proxy |
+| `content` | `content_v`, `people_v` | for the main face ≥ 250 px: gaze, head yaw/pitch, blink, EAR (mediapipe FaceLandmarker); companions / bystanders / bystander eye-catch; occluder proxy |
+
+`--stage all` runs `iqa` + `half`; `content` runs only when asked. Every stage is resumable.
+The people columns (`people_v` 2) are a **weak face-only heuristic** — see the limits in
+`features.people_analysis`; a person-detector version is being built.
+
+### weak_labels.py
+
+`--years all` reads every catalog year. Bulk steps (the same develop step at the same second on
+≥ 20 images, e.g. Auto on a whole folder) are not choices; individual edits and individual exports
+are. 2025 picks appear only as exports in `D:\GoogleDrive\Lightroom_Output` (Apple workflow).
+Immich is deliberately not a source.
+
+### activelearn.py
 
 - Every decision is stored in `index.sqlite` (`decisions`) the moment it is made; stopping
   early loses nothing, and `label` resumes where you left off.
 - Pairs are within-burst only. Each batch mixes uniformly random pairs (50% for the first 100
   decisions, then 10%) with the pairs the model is least sure of: near-ties, component
-  disagreement (e.g. sharp but weak aesthetics), bootstrap-committee spread. Pairs that decide
-  a burst's pick count more.
-- Model: linear pairwise logistic below 150 decisions, then linear vs LightGBM chosen by
-  cross-validation. Weak labels enter as down-weighted pairs (`--weak-scale`, default 0.5;
-  0 keeps them as an independent yardstick).
-- **Budget (simulation, not your taste):** against synthetic users over 555 bursts with 10%
-  random answers, the loop is within 2 pts of its plateau (~92% burst-pick accuracy) after
-  ~300 decisions; random pairs reach only ~85% at 500. `curve` reports the real number from
-  your own decisions: held-out accuracy on your latest 25% of answers plus pick stability.
+  disagreement, bootstrap-committee spread. Pairs that decide a burst's pick count more.
+- **Near-duplicates are not asked:** pairs with DINOv2 cosine ≥ 0.98 are skipped and the rest are
+  weighted by the measured chance of a usable answer (the user answered "too similar" 79% of the
+  time at ≥ 0.98, 2% below 0.95).
+- **Left/right placement is random** per pair (the user favoured the right-hand frame 42/61).
+- "Too similar" answers train as soft ties (target 0.5), never as test items.
+- Model: linear pairwise logistic below 150 effective labelled pairs, then linear vs LightGBM by
+  cross-validation. Weak labels enter as down-weighted pairs (`--weak-scale`, default 0.5; 0 keeps
+  them as an independent yardstick).
+- `--host 0.0.0.0` serves the page to the LAN (no authentication; default 127.0.0.1).
+- **Budget:** the user agreed with themselves on 75% of repeated hard pairs, i.e. ~30% effectively
+  random answers. Simulated at that noise, the loop plateaus around **500 decided pairs** (~83%
+  burst-pick accuracy vs ~75% for random pairs). `curve` reports the real number from your answers.
