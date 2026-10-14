@@ -10,8 +10,13 @@ short index.
 
 ## Current phase
 
-Exploratory / measurement phase is complete. **No production code exists yet** — `tools/` is empty.
-The next milestone is the pipeline described in `HANDOVER.md` §6.
+The pipeline in `tools/` is built and runs end to end (see `tools/README.md`). The current work
+is learning the user's taste — active learning plus catalog weak labels — see `HANDOVER.md` §7–8.
+Keep the docs current: measurements → `HANDOVER.md`, tool usage → `tools/README.md`, packages →
+`ENVIRONMENT.md`; each doc update is its own commit.
+
+Data rules: labels come from the Lightroom catalog and `D:\GoogleDrive\Lightroom_Output` only —
+**do not use `P:\Immich`** (user decision). Never write to `D:\Pictures`, `P:\` or the catalog.
 
 Do not re-derive conclusions that are already measured. In particular, re-read these before
 proposing an architecture, because they overturn the intuitive design:
