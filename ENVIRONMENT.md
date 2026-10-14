@@ -33,8 +33,22 @@ E:\Develop\DSLR-RAW-select\Scripts\python.exe   (Python 3.12.10)
 torch 2.11.0+cu128 / torchvision 0.26.0+cu128   cuda=True, arch list includes sm_120, GPU matmul OK
 rawpy 0.27.1   pyiqa 0.1.16   timm 1.0.30   scipy 1.18.1   scikit-learn 1.9.1
 lightgbm 4.7.0   mediapipe 1.1.0   onnxruntime 1.31.0   numpy 2.5.4   Pillow 12.3.0
+transformers 5.19.0 (CLIP for category.py)   accelerate 1.15.0
 opencv 5.0.0     # FaceDetectorYN (YuNet) present; CascadeClassifier gone -- nothing here uses Haar
 ```
+
+### Model files the tools need (not in git)
+
+| File | Used by | Where it comes from |
+|---|---|---|
+| `tmp/yunet.onnx` (233 KB) | `features.py` half/content, `cull.py` (faces) | `face_detection_yunet_2023mar.onnx` from https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet (also looked for in `%TEMP%`) |
+| `tmp/face_landmarker.task` (3.8 MB) | `features.py content` (blink, gaze, pose) | https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task |
+| Keypoint R-CNN COCO_V1 (226 MB) | `features.py person` (shelved) | downloaded by torchvision on first use into `~/.cache/torch/hub/checkpoints/` |
+| `openai/clip-vit-base-patch16` (1.2 GB) | `category.py` | Hugging Face hub on first run, no token |
+| pyiqa weights (topiq_nr, musiq, nima, laion_aes, brisque) | `features.py iqa`, `rawscreener.py` | downloaded by pyiqa on first use into `~/.cache/torch/hub/` |
+
+`tmp/` is gitignored: a fresh clone must fetch the first two files by hand before the `half`,
+`content` and `person` stages run.
 
 `imagehash` is not installed in the venv; `tools/weak_labels.py` treats it as optional.
 `mediapipe` 1.1.0 has only the Tasks API (no `mp.solutions`); FaceLandmarker needs the
@@ -43,7 +57,7 @@ opencv 5.0.0     # FaceDetectorYN (YuNet) present; CascadeClassifier gone -- not
 ## System Python packages (original exploratory environment)
 
 The experiments in `experiments/` were run with the system interpreter below. It still works,
-but it lacks lightgbm and mediapipe.
+but it lacks lightgbm, mediapipe and onnxruntime; nothing under `tools/` should run on it.
 
 ```
 torch==2.11.0+cu128
@@ -51,7 +65,7 @@ torchvision==0.26.0+cu128
 numpy==2.5.2
 rawpy==0.27.1
 Pillow==12.3.0
-opencv-python-headless==4.14.0.94     # MUST be <5, see below
+opencv-python-headless==4.14.0.94     # the experiments used Haar; tools/ use YuNet and run on 5.0.0
 scipy==1.18.1
 pyiqa==0.1.16
 timm==1.0.30
@@ -63,8 +77,8 @@ accelerate==1.15.0
 sentencepiece==0.2.2
 ```
 
-**Deliberately not installed:** `onnxruntime`, `open_clip` — add them only when a chosen model
-actually needs them.
+`onnxruntime` and `open_clip` were deliberately left out of the system Python; the venv has
+`onnxruntime` (mediapipe needs it) and uses `transformers` for CLIP, not `open_clip`.
 
 ## Install commands
 
@@ -77,6 +91,14 @@ uv pip install --system --force-reinstall torch torchvision \
 
 uv pip install --system rawpy pillow "opencv-python-headless<5" scipy \
     pyiqa timm transformers imagehash scikit-learn hdbscan accelerate sentencepiece
+```
+
+Those two lines are the historical system-Python install. For the project venv (what `tools/`
+run on) use `requirements.txt` with the same cu128 index, no OpenCV pin:
+
+```sh
+Scripts/python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+Scripts/python.exe -m pip install -r requirements.txt
 ```
 
 ## Verify the GPU actually works
@@ -95,7 +117,7 @@ with `no kernel image is available for execution on the device`.
 |---|---|
 | CPU-only torch wheel | `cuda.is_available() == False`; everything silently runs on CPU |
 | Torch built for cu121/cu124 | `no kernel image is available for execution on the device` |
-| `opencv-python-headless` 5.x | `AttributeError: module 'cv2' has no attribute 'CascadeClassifier'` |
+| `opencv-python-headless` 5.x with Haar code | `AttributeError: module 'cv2' has no attribute 'CascadeClassifier'` — only `experiments/` use Haar; `tools/` use YuNet |
 | Un-capped images fed to MUSIQ | `torch.OutOfMemoryError: Tried to allocate 39.01 GiB` (then spills to system RAM) |
 | Default Windows console encoding | Chinese output prints as `????` / mojibake; set `PYTHONUTF8=1` |
 | bash `/tmp` on this box | maps to `C:\Users\phnjs\AppData\Local\Temp` — keep paths explicit |
@@ -116,4 +138,5 @@ Hugging Face / pyiqa weights land in `C:\Users\phnjs\.cache\torch\hub\`. Already
 `musiq_koniq_ckpt`, `brisque_svm_weights`, plus whatever `topiq_nr` / `nima` / `clipiqa` pulled.
 The YuNet face model used in EXP 5 is a standalone 233 KB ONNX file.
 `tools/category.py` pulls `openai/clip-vit-base-patch16` from the Hugging Face hub on first run
-(1.2 GB under `C:\Users\phnjs\.cache\huggingface\hub\`); no token needed.
+(1.2 GB under `C:\Users\phnjs\.cache\huggingface\hub\`); no token needed. The YuNet and
+mediapipe files live in the gitignored `tmp/` — see "Model files the tools need" above.
