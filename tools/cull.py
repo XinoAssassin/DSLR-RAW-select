@@ -58,15 +58,59 @@ CREATE TABLE IF NOT EXISTS cull (
   reasons TEXT,                  -- comma list for rejects: focus, eyes, exposure
   grp     TEXT,                  -- near-duplicate group id for 'choose'
   focus   REAL,                  -- focus ratio vs the burst's sharpest (1.0 = sharpest)
-  ts      REAL
+  ts      REAL,
+  stars   INTEGER,               -- model rating, see model_stars()
+  suggest REAL                   -- within-group quality z (topiq_nr + musiq) used for the 4-star pick
 );
 """
+
+
+def ensure_schema(con):
+    con.executescript(SCHEMA)
+    have = {r[1] for r in con.execute("PRAGMA table_info(cull)")}
+    for col, typ in (("stars", "INTEGER"), ("suggest", "REAL")):
+        if col not in have:
+            con.execute(f"ALTER TABLE cull ADD COLUMN {col} {typ}")
+    con.commit()
+
+
+def model_stars(res, rows):
+    """Coarse model rating, a HINT for the viewer -- never written to files or Lightroom.
+      1 = rejected (obvious flaw)       2 = in a choose-group, not the suggestion
+      3 = unique keep                   4 = the suggested frame of its choose-group
+    The suggestion is the best mean within-group z of topiq_nr and musiq: the two single
+    scores that agreed most with the user on the random test set (68% / 63% of 41 pairs).
+    Within near-duplicates that is only a weak preference -- hence no 5 stars."""
+    R = {r["id"]: r for r in rows}
+    groups = defaultdict(list)
+    for i, (v, _, g, _) in res.items():
+        if v == "choose":
+            groups[g].append(i)
+    suggest = {}
+    for g, ids in groups.items():
+        z = np.zeros(len(ids))
+        for k in ("topiq", "musiq"):
+            v = np.array([R[i][k] if R[i][k] is not None else np.nan for i in ids], float)
+            if np.isfinite(v).sum() >= 2 and np.nanstd(v) > 1e-9:
+                z += np.nan_to_num((v - np.nanmean(v)) / np.nanstd(v))
+        for i, zz in zip(ids, z):
+            suggest[i] = float(zz)
+    stars = {}
+    for i, (v, _, g, _) in res.items():
+        if v == "reject":
+            stars[i] = 1
+        elif v == "keep":
+            stars[i] = 3
+        else:
+            ids = groups[g]
+            stars[i] = 4 if i == max(ids, key=lambda j: suggest.get(j, 0.0)) else 2
+    return stars, suggest
 
 
 def load(con, shoot=None):
     q = """SELECT p.id, p.shoot, p.base, p.burst, p.emb,
                   f.lapvar_half_tile_max, f.lapvar_eye_max, f.lm_fit, f.blink, f.head_yaw, f.lapvar_half_log,
-                  f.face_max_px, f.face_cx, f.face_cy, f.mean_half, f.clip_hi_half
+                  f.face_max_px, f.face_cx, f.face_cy, f.mean_half, f.clip_hi_half, f.topiq_nr, f.musiq
              FROM photos p LEFT JOIN features f ON f.id = p.id
             WHERE p.burst IS NOT NULL AND p.prev_cache IS NOT NULL"""
     args = []
@@ -74,7 +118,7 @@ def load(con, shoot=None):
         q += " AND p.shoot = ?"
         args.append(shoot)
     cols = ["id", "shoot", "base", "burst", "emb", "tile", "eye", "lm_fit", "blink", "yaw", "whole",
-            "face_px", "fcx", "fcy", "mean", "clip_hi"]
+            "face_px", "fcx", "fcy", "mean", "clip_hi", "topiq", "musiq"]
     rows = []
     for r in con.execute(q, args):
         d = dict(zip(cols, r))
@@ -165,7 +209,7 @@ def cull_burst(frames, focus_ratio=FOCUS_RATIO, blink_t=BLINK_T, sim_t=SIM_T, me
 
 
 def cmd_run(con, args):
-    con.executescript(SCHEMA)
+    ensure_schema(con)
     rows = load(con, args.shoot)
     by = defaultdict(list)
     for r in rows:
@@ -174,8 +218,9 @@ def cmd_run(con, args):
     now, res = time.time(), {}
     for frames in by.values():
         res.update(cull_burst(frames, args.focus_ratio, args.blink, args.sim, args.measure))
-    con.executemany("INSERT OR REPLACE INTO cull(id,verdict,reasons,grp,focus,ts) VALUES(?,?,?,?,?,?)",
-                    [(i, v, rs, g, f, now) for i, (v, rs, g, f) in res.items()])
+    stars, suggest = model_stars(res, rows)
+    con.executemany("INSERT OR REPLACE INTO cull(id,verdict,reasons,grp,focus,ts,stars,suggest) VALUES(?,?,?,?,?,?,?,?)",
+                    [(i, v, rs, g, f, now, stars[i], suggest.get(i)) for i, (v, rs, g, f) in res.items()])
     con.executemany("UPDATE photos SET verdict=? WHERE id=?", [(v, i) for i, (v, _, _, _) in res.items()])
     con.commit()
     c = Counter(v for v, *_ in res.values())
@@ -184,6 +229,7 @@ def cmd_run(con, args):
     print(f"cull: {len(res)} frames in {len(by)} bursts -> reject {c['reject']} ({c['reject']/len(res):.0%}), "
           f"choose-from-group {c['choose']} in {len(groups)} groups, keep {c['keep']}")
     print(f"cull: reject reasons {dict(why)}")
+    print(f"cull: model stars {dict(sorted(Counter(stars.values()).items()))}  (1 reject, 2 group member, 3 keep, 4 group suggestion)")
 
 
 def cmd_report(con, args):
