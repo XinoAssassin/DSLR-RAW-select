@@ -20,6 +20,7 @@ model suggestions you did not override). The viewer never touches Lightroom or t
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sqlite3
@@ -38,6 +39,7 @@ except Exception:
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import rawscreener as rs  # noqa: E402
+import iccprofiles  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS marks (
@@ -50,7 +52,8 @@ CREATE TABLE IF NOT EXISTS marks (
 
 
 class Store:
-    def __init__(self, cache):
+    def __init__(self, cache, display="native"):
+        self.display = display
         self.db = os.path.join(cache, "index.sqlite")
         if not os.path.exists(self.db):
             sys.exit(f"no index at {self.db}")
@@ -134,7 +137,27 @@ class Store:
         return rows
 
     # ---- images -------------------------------------------------------------------------
+    def _native_adobe(self, c, pid):
+        """The camera's original Adobe RGB preview, oriented, unconverted (None if unavailable)."""
+        import cv2
+        row = c.execute("SELECT prev_cache, orient FROM photos WHERE id=?", (pid,)).fetchone()
+        if not row or not row[0] or not row[0].endswith("_srgb.jpg"):
+            return None
+        orig = row[0][:-len("_srgb.jpg")] + ".jpg"
+        img = cv2.imread(orig, cv2.IMREAD_COLOR) if os.path.exists(orig) else None
+        if img is None:
+            return None
+        k = rs.ORIENT_ROT.get(int(row[1] or 0))
+        if k in (1, -1):
+            img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE if k == 1 else cv2.ROTATE_90_COUNTERCLOCKWISE)
+        elif k == 2:
+            img = cv2.rotate(img, cv2.ROTATE_180)
+        return img
+
     def jpeg(self, pid, width=None):
+        """Preview JPEG with an embedded ICC profile so the browser colour-manages it.
+        display='native': Adobe RGB previews are sent unconverted, tagged Adobe RGB (full gamut on
+        wide-gamut / HDR screens); display='srgb': everything is sent as converted sRGB."""
         import cv2
         key = (pid, width)
         with self.lock:
@@ -142,14 +165,20 @@ class Store:
                 self.thumbs.move_to_end(key)
                 return self.thumbs[key]
         c = self.con()
-        img = rs.load_preview(c, pid)
+        img, icc = None, iccprofiles.srgb_icc()
+        cs = c.execute("SELECT prev_cs FROM photos WHERE id=?", (pid,)).fetchone()
+        if self.display == "native" and cs and cs[0] == "AdobeRGB":
+            img = self._native_adobe(c, pid)
+            if img is not None:
+                icc = iccprofiles.adobe_rgb_icc()
+        if img is None:
+            img = rs.load_preview(c, pid)          # sRGB (Adobe RGB previews are cached converted)
         c.close()
         if img is None:
             return None
         if width and img.shape[1] > width:
             img = cv2.resize(img, (width, int(img.shape[0] * width / img.shape[1])), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88 if width else 92])
-        data = buf.tobytes() if ok else None
+        data = _encode(img, icc, 88 if width else 92)
         with self.lock:
             self.thumbs[key] = data
             while len(self.thumbs) > 600:
@@ -157,7 +186,8 @@ class Store:
         return data
 
     def zoom(self, pid, fx, fy, size=640):
-        """1:1 crop from the rawpy half_size decode (the preview cannot show slight misfocus)."""
+        """1:1 crop from the rawpy half_size decode (the preview cannot show slight misfocus).
+        rawpy renders sRGB by default; the crop is tagged sRGB."""
         import cv2
         import rawpy
         with self.lock:
@@ -169,7 +199,8 @@ class Store:
             src = c.execute("SELECT src_path FROM photos WHERE id=?", (pid,)).fetchone()[0]
             c.close()
             with rawpy.imread(src) as raw:
-                rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
+                rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8,
+                                      output_color=rawpy.ColorSpace.sRGB)
             arr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             with self.lock:
                 self.halves[pid] = arr
@@ -179,8 +210,52 @@ class Store:
         cx, cy = int(fx * w), int(fy * h)
         x0 = min(max(0, cx - size // 2), max(0, w - size))
         y0 = min(max(0, cy - size // 2), max(0, h - size))
-        ok, buf = cv2.imencode(".jpg", arr[y0:y0 + size, x0:x0 + size], [cv2.IMWRITE_JPEG_QUALITY, 94])
-        return buf.tobytes() if ok else None
+        return _encode(arr[y0:y0 + size, x0:x0 + size], iccprofiles.srgb_icc(), 94)
+
+
+COLORTEST = """<!doctype html><html><head><meta charset="utf-8"><title>colour test</title>
+<style>body{background:#202020;color:#ddd;font:14px system-ui;padding:20px}img{width:600px;display:block;margin:6px 0 18px}</style></head><body>
+<h3>Colour-management check (Windows display profile)</h3>
+<p>Same patches, three encodings. Patch rows: neutral greys, skin/sky/foliage tones (inside sRGB),
+then very saturated Adobe RGB colours (outside sRGB).</p>
+<p><b>1. Adobe RGB pixels, tagged Adobe RGB</b> (what the viewer sends in native mode)</p><img src="/colortest/adobe">
+<p><b>2. Converted to sRGB, tagged sRGB</b></p><img src="/colortest/srgb">
+<p><b>3. Adobe RGB pixels, untagged</b> (what the viewer sent before)</p><img src="/colortest/untagged">
+<p>Correct: 1 and 2 match on the first two rows; 3 looks duller. On a wide-gamut / HDR display the
+last row of 1 is more saturated than in 2 (sRGB clips it). If 1 and 3 look identical, the browser
+is not colour-managing - check chrome://flags "Force color profile" is Default and that Windows has
+a profile assigned to the monitor.</p></body></html>"""
+
+
+def colortest_image(kind):
+    import numpy as np
+    rows = [
+        [(i * 255 // 5,) * 3 for i in range(6)],                                   # neutrals
+        [(205, 150, 125), (225, 185, 165), (120, 160, 210), (90, 140, 200), (80, 130, 70), (150, 170, 90)],
+        [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 255, 255), (255, 0, 255), (40, 220, 90)],  # saturated
+    ]
+    tile = 100
+    img = np.zeros((tile * len(rows), tile * 6, 3), np.uint8)
+    for r, row in enumerate(rows):
+        for c, rgb in enumerate(row):
+            img[r * tile:(r + 1) * tile, c * tile:(c + 1) * tile] = rgb
+    bgr = img[..., ::-1].copy()                    # these values are Adobe RGB
+    if kind == "srgb":
+        return _encode(rs.adobergb_to_srgb(bgr), iccprofiles.srgb_icc(), 95)
+    if kind == "untagged":
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.fromarray(img).save(buf, "PNG")
+        return buf.getvalue()
+    return _encode(bgr, iccprofiles.adobe_rgb_icc(), 95)
+
+
+def _encode(bgr, icc, quality):
+    """BGR uint8 -> JPEG bytes with the ICC profile embedded (cv2 cannot embed profiles)."""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(bgr[..., ::-1]).save(buf, "JPEG", quality=quality, icc_profile=icc)
+    return buf.getvalue()
 
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>rawscreener viewer</title>
@@ -211,7 +286,7 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>rawscreener v
 <label><input type="checkbox" id="hiderej"> hide deletable</label>
 <label><input type="checkbox" id="onlygrp"> groups only</label>
 <button id="exp">export picks</button><button id="expd">export delete list</button><span id="stat"></span>
-<span id="help">&larr;&rarr; frame &uarr;&darr; scene &middot; P pick X reject U clear 0-5 stars &middot; A accept model deletes &middot; Z/click zoom C compare G next group F filter</span></div>
+<a href="/colortest" target="_blank" style="color:#8ab">colour test</a> <span id="help">&larr;&rarr; frame &uarr;&darr; scene &middot; P pick X reject U clear 0-5 stars &middot; A accept model deletes &middot; Z/click zoom C compare G next group F filter</span></div>
 <div id="main"><div id="side"></div><div id="view">
 <div id="stage"><img id="big"><div id="badge"></div><div id="zoom"><div><img id="z1"><div id="z1t"></div></div><div><img id="z2"><div id="z2t"></div></div></div></div>
 <div id="strip"></div></div></div>
@@ -288,6 +363,11 @@ def serve(store: Store, host, port):
                 if u.path == "/api/export":
                     rows = store.export(q["shoot"][0], q.get("kind", ["picks"])[0])
                     return self.send(200, ("\n".join(rows) + "\n").encode("utf-8"), "text/plain; charset=utf-8")
+                if u.path == "/colortest":
+                    return self.send(200, COLORTEST.encode("utf-8"), "text/html; charset=utf-8")
+                if u.path.startswith("/colortest/"):
+                    kind = u.path.rsplit("/", 1)[1]
+                    return self.send(200, colortest_image(kind), "image/png" if kind == "untagged" else "image/jpeg")
                 if u.path.startswith("/img/"):
                     w = int(q["w"][0]) if "w" in q else None
                     b = store.jpeg(int(u.path[5:]), w)
@@ -324,8 +404,11 @@ def main(argv=None):
     ap.add_argument("--cache", required=True)
     ap.add_argument("--port", type=int, default=8770)
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to serve the LAN (no authentication)")
+    ap.add_argument("--display", choices=["native", "srgb"], default="native",
+                    help="native: Adobe RGB previews sent unconverted with an Adobe RGB profile (best on "
+                         "wide-gamut/HDR screens); srgb: everything converted to sRGB")
     a = ap.parse_args(argv)
-    serve(Store(a.cache), a.host, a.port)
+    serve(Store(a.cache, a.display), a.host, a.port)
 
 
 if __name__ == "__main__":
