@@ -1,0 +1,389 @@
+# DSLR RAW Screening Assistant — Handover Document
+
+> **Status: exploratory / planning phase complete, prototype NOT yet written.**
+> This document records everything measured so far so work can continue without re-running experiments.
+>
+> Author of experiments: Claude (pi harness). Handover target: Opus (or any successor model).
+> Last updated: session ending 2026-10-13.
+
+---
+
+## 0. TL;DR — the three findings that shape the whole design
+
+1. **You never need to download or decode full RAW files.** Sony A7R3 `.ARW` carries an embedded
+   `1616×1080` JPEG preview at byte offset **~0.14 MB**. Extracting it needs only a ~1–2 MB header
+   read. This drops I/O per photo from ~82 MB to ~2 MB (**40×**).
+2. **For *ranking* (the actual culling task), the preview is nearly as good as full RAW.**
+   Learned IQA Spearman ρ(preview, full) = **0.82–0.92**; DINOv2 embedding AUC is actually
+   *higher* on preview (**0.961**) than on full decode (0.933).
+3. **For *absolute thresholds*, the preview is dangerous.** Camera JPEG previews carry in-camera
+   sharpening + compression, so BRISQUE reads **48.1 on preview vs 20.8 on full** (2.3×).
+   Any hard cut-off must be calibrated on previews, or use *relative* ranking within a shoot.
+
+**Bottom line:** preview-based pipeline is viable for a two-stage funnel (preview for the wide pass,
+half-size decode only for finalists). It is *not* viable for detecting slight misfocus.
+
+---
+
+## 1. Machine & environment (measured, not assumed)
+
+| Item | Value |
+|---|---|
+| CPU | AMD Ryzen 9 7950X3D, 16C / 32T |
+| RAM | 48 GB DDR5-5600 (2×24 GB) |
+| GPU | **NVIDIA RTX 5080, 16 GB** (Blackwell, **compute capability sm_120**) |
+| OS | Windows 11 Pro |
+| Python | 3.12.10 (`C:\Users\phnjs\AppData\Local\Programs\Python\Python312`) |
+| `uv` | present (used for installs) |
+| ffmpeg | `T:\ffmpeg\ffmpeg.exe` |
+| CUDA toolkit | v13.4 (`nvcc` present) |
+| Local D: | 7.2 TB total, 4.4 TB free, **1.5 GB/s read** |
+
+### Critical environment gotchas (each actually cost time)
+
+- **PyTorch must be cu128+ for sm_120.** Default `pip install torch` gives a CPU-only build on this
+  machine. Working command:
+  ```
+  uv pip install --system --force-reinstall torch torchvision --index-url https://download.pytorch.org/whl/cu128
+  ```
+  Verified working: `torch 2.11.0+cu128`, `arch list` includes `sm_120`, matmul on GPU OK.
+  Older cu121/cu124 wheels fail with `no kernel image is available for execution on the device`.
+- **`opencv-python-headless` 5.x removed `cv2.CascadeClassifier`.** Pin to `<5`
+  (`opencv-python-headless==4.14.0.94`) if any classical CV / Haar / objdetect is needed.
+- **MUSIQ / transformer IQA on full 8K images blows up VRAM**: attention tried to allocate
+  **39 GB** on a 16 GB card and spilled into system RAM. Always cap the long side before running IQA.
+- Windows bash `/tmp` maps to `C:\Users\phnjs\AppData\Local\Temp` — keep paths explicit.
+
+---
+
+## 2. Data inventory (measured on this machine)
+
+### 2.1 `D:\Pictures\DSLRs\2025` (primary test corpus)
+
+- **498 GB** total, 31 shoot folders (`2025-04-22` … `2025-12-31`).
+- **5,530 `.ARW`** @ **81.7 MB** average (A7R3 42 MP uncompressed).
+- **1,386 `.DNG`** @ **38.8 MB** average. Breakdown:
+  - **1,371 are `_NJS…`** → these are the user's **Lightroom lossless-compressed DNGs**.
+  - 15 are `DJI_…` → drone DNG (different sensor, 720×1280 portrait preview, `_D` suffix).
+- Also 44 `.xmp` sidecars, 15 `.JPG` (DJI companions), 3 `.mp4`.
+- **Evidence of duplicates:** in `2025-05-17`, 1022 ARW + 616 DNG, of which **491 share the same
+  basename**. Keying by basename is mandatory or photos get analyzed twice.
+
+Per-folder file counts ranged from 6 to **1,669** (`2025-05-17`).
+
+### 2.2 Lightroom catalog
+
+`C:\Users\phnjs\Pictures\Lightroom\Lightroom Catalog-v13-3.lrcat` — **726 MB**, 127 tables,
+**50,173 images** in `Adobe_images`.
+
+Root folders recorded: `D:/Pictures/DSLRs/`, `P:/DSLR/`, `D:/GoogleDrive/Lightroom_Output/`.
+
+Year distribution: 2024→19,666 · 2023→14,444 · 2016→8,045 · 2025→6,419 · 2026→1,041 · rest small.
+
+⚠️ **The catalog has essentially NO labels to learn from:**
+`rating = None` for **50,139** of 50,173; only 7×3★, 1×4★, 26×5★. `pick=1` for exactly 1 image.
+**⇒ There is no ground-truth dataset. Supervision must be bootstrapped** (active learning or manual
+seed labelling). This invalidates the earlier "train an LTR on your own ratings" plan as written.
+
+Read it **read-only** while LR may be open:
+```python
+sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+```
+
+Useful join (verified):
+`Adobe_images.rootFile → AgLibraryFile.id_local`, `AgLibraryFile.folder → AgLibraryFolder.id_local`,
+`AgLibraryFolder.rootFolder → AgLibraryRootFolder.id_local` (column is `absolutePath`).
+
+### 2.3 NAS (was the bottleneck; user reports it is now fixed)
+
+- Shares: `L: Download`, `M: Movies`, `P: Pictures`, `S: highspeed` — all on `\\192.168.2.33`.
+- Client: Intel I225-V 2.5 GbE, IP `192.168.2.38`; ping to NAS < 1 ms.
+- **Measured throughput was only ~12 MB/s**, and **4 parallel streams did NOT aggregate**
+  (3.2 + 3.0 + 3.0 + 2.9 ≈ 12 MB/s total) → server-side or SMB-side cap, not link saturation.
+- **User later reported this has been fixed.** ⚠️ **NOT re-measured in this session — verify first.**
+- Even at 12 MB/s the preview trick made full-corpus ingest feasible: 5,530 × 2 MB ≈ **11 GB** vs
+  498 GB for full pulls.
+
+Relevant NAS paths seen: `P:/DSLR/` (by year), `P:/DSLR_output/`, `P:/DSLR_portrait_RAW/`
+(BW2024, CP30), `P:/DCIM/`, `P:/uncataloged/`, `P:/Immich/`.
+
+---
+
+## 3. The preview-extraction technique (core of the pipeline)
+
+### 3.1 Measured preview facts
+
+| Container | Embedded preview | Offset | Notes |
+|---|---|---|---|
+| A7R3 `.ARW` (82 MB) | **1616×1080, ~305–430 KB** | **0.14 MB** | plus a 120×160 thumbnail at 0.04 MB |
+| LR lossless `.DNG` (35 MB) | **1024×683**, ~60 KB | 0.35 MB | **low-res** — see §5 |
+| DJI `.DNG` (11.5 MB) | 720×1280 | 0.09 MB | portrait, different pipeline |
+
+`rawpy.extract_thumb()` returns **the same 1616×1080 JPEG** as a raw byte-scan — the two agree.
+
+### 3.2 Header-only extractor (validated, no full download)
+
+```python
+import struct
+
+def jpeg_dims(b: bytes):
+    """Return (w, h) from the first SOF marker in a JPEG byte string."""
+    i = 2
+    while i < len(b) - 9:
+        if b[i] != 0xFF:
+            return None
+        m = b[i + 1]
+        if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+            i += 2
+            continue
+        if m == 0xD9:
+            return None
+        l = struct.unpack(">H", b[i + 2:i + 4])[0]
+        if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+            return struct.unpack(">HH", b[i + 5:i + 9])
+        i += 2 + l
+    return None
+
+
+def extract_preview(path, head_bytes=2_500_000, min_w=320):
+    """Read only the file header; return the largest usable embedded JPEG."""
+    with open(path, "rb") as fh:
+        b = fh.read(head_bytes)
+    best = None
+    i = b.find(b"\xff\xd8\xff")
+    while i != -1:
+        j = b.find(b"\xff\xd9", i)
+        if j != -1:
+            seg = b[i:j + 2]
+            d = jpeg_dims(seg)
+            if d and d[0] >= min_w and (best is None or len(seg) > len(best)):
+                best = seg
+        i = b.find(b"\xff\xd8\xff", i + 3)
+    return best
+```
+
+Validated live over SMB: 10/10 files, ~150–330 ms each, previews decoded cleanly with ffmpeg.
+**`head_bytes=1_000_000` suffices for ARW; `2_500_000` for DNG.**
+
+### 3.3 Extraction-cost table (single file, RTX 5080 box)
+
+| Method | Time | Resolution | Notes |
+|---|---|---|---|
+| Embedded preview (header read) | **8 ms** | 1616×1080 | what the pipeline should use |
+| `rawpy` `half_size=True` | **194 ms** | 3984×2660 | good fallback for finalists |
+| `rawpy` full postprocess | **806 ms** | 7968×5320 | never needed for screening |
+
+---
+
+## 4. Experiment log — what was run and what came out
+
+All scripts live in `experiments/`, raw outputs in `results/`.
+Paired dataset: **24 ARW** across 6 shoots (portrait + general), each rendered 4 ways:
+`prev` (embedded), `half`, `full`, `fullatprev` (full raw decode downscaled to preview size —
+this variant **isolates process differences from resolution differences**).
+
+### EXP 1 — IQA ranking fidelity  (`iqa_cmp2.py` → `results/iqa_cap1024.json`)
+
+All inputs capped to long side **1024 px** (IQA models are trained at ~1K; also required to fit VRAM).
+Spearman ρ vs the `full` decode:
+
+| metric | prev | fullatprev | half | full |
+|---|---|---|---|---|
+| musiq | 0.823 | 0.930 | 0.994 | 1.000 |
+| topiq_nr | **0.923** | 0.972 | 0.999 | 1.000 |
+| nima | 0.816 | 0.975 | 0.997 | 1.000 |
+| clipiqa | 0.877 | 0.893 | 0.981 | 1.000 |
+
+Mean-score bias (variant mean ÷ full mean) was **small: 0.94–1.02** for learned metrics.
+Running time after cap: **17–24 ms/img** (`prev`/`half`/`fullatprev`), `musiq` on `prev` pays a
+one-off 316 ms due to first-call resize.
+
+**Reading:** `half` is essentially lossless for ranking (ρ≥0.98). Real camera `prev` ranks solidly
+but not perfectly (ρ 0.82–0.92) — and notably it is *not* explained by resolution alone
+(compare against `fullatprev`, which shares the preview's resolution but is a clean raw decode).
+
+### EXP 2a — top-k selection overlap  (`exp2.py`)
+
+| metric | top-10% | top-15% | top-25% | top-50% |
+|---|---|---|---|---|
+| musiq (preview) | 100% | 67% | 83% | 75% |
+| **topiq_nr (preview)** | **0%** | 33% | 83% | 100% |
+| musiq (half) | 50% | 67% | 100% | 100% |
+| topiq_nr (half) | 100% | 100% | 100% | 100% |
+
+⚠️ Thin-sample warning: top-10% here is **2 of 24 images**. The `topiq_nr` 0% is one flipped pair,
+not a robust result. **Re-run on ≥300 images before trusting any of this.** Watch for the known
+failure mode: `topiq_nr` (NR-IQA) responds to resolution/sharpness, so it may be picking the
+sharpest *file*, not the best photo.
+
+### EXP 2b — blur / defocus sensitivity  (THIS IS THE HARD LIMIT)
+
+Score drop relative to each path's own sharp baseline (1.000 = did not notice):
+
+| metric | path | σ=0.0 | σ=0.5 | σ=1.0 | σ=1.5 | σ=2.0 | σ=3.0 |
+|---|---|---|---|---|---|---|---|
+| musiq | prev | 1.000 | 1.000 | 1.000 | 0.993 | 0.965 | 0.854 |
+| musiq | half | 1.000 | 1.000 | **0.948** | 0.806 | 0.666 | 0.492 |
+| topiq_nr | prev | 1.000 | 1.000 | 1.000 | 0.979 | 0.893 | 0.676 |
+| topiq_nr | half | 1.000 | 1.000 | **0.824** | 0.611 | 0.507 | 0.395 |
+
+**Conclusion: slight misfocus (σ ≤ 1 px at full-res) is invisible in the preview.**
+Classical Laplacian agrees: at σ 0.0→0.5→1.0 the preview's Laplacian differential was
+**+0.00σ, +0.00σ, +0.02σ**, while full decode was **+0.63σ, +1.28σ, +0.88σ**; overall
+Spearman ρ(prev, full) for the blur ladder was only **0.492**.
+
+**⇒ If near-miss focus detection matters, the finalists MUST be re-read at `half_size` or full.**
+
+### EXP 2c — within-burst ranking (the real culling task)
+
+Consecutive frames, 6 per burst, top-1 pick agreement between preview and full ranking:
+
+| metric | mean ρ | bursts where pick matched |
+|---|---|---|
+| musiq (NIMA-like NR) | 0.586 | 2 / 4 |
+| **topiq_nr** | **0.929** | 3 / 4 |
+
+`topiq_nr` is the clear winner for within-burst ranking. Sample here is small (4 bursts).
+
+### EXP 3 — embeddings & clustering  (`exp3_embed.py`)
+
+DINOv2 ViT-S/14 (`vit_small_patch14_dinov2.lvd142m`), capped 518 px, cosine similarity.
+Ground truth = "same shoot folder = same scene".
+
+| variant | AUC | same-scene sim | diff-scene sim | margin |
+|---|---|---|---|---|
+| **DINOv2-S / prev** | **0.961** | +0.602 | +0.097 | +0.505 |
+| DINOv2-S / half | 0.933 | +0.592 | +0.109 | +0.482 |
+| DINOv2-S / full | 0.933 | +0.588 | +0.105 | +0.483 |
+| pHash / any | **0.585–0.593** | — | — | — |
+
+**The preview is the *best* variant here** — the clean raw decode is *less* discriminative for
+scene identity. **pHash is useless for this task** (AUC ≈ 0.59, barely above chance) — do not use
+perceptual hashes for scene grouping.
+
+Agglomerative clustering (cosine, average linkage):
+
+| variant | thr | clusters (truth 6) | ARI | NMI |
+|---|---|---|---|---|
+| prev | 0.45 | 11 | 0.755 | 0.891 |
+| prev | 0.65 | 6 | 0.738 | 0.872 |
+| half | 0.55 | 11 | 0.755 | 0.891 |
+| half | 0.65 | 8 | **0.799** | **0.901** |
+
+Preview and half are comparable for clustering. True bursts need EXIF `captureTime` as a second
+channel — the catalog already has it, and EXP 3 clusters at the *folder* level, not yet at burst level.
+
+### EXP 4a — aesthetics  (`exp4_aes.py`)
+
+| metric | ρ(prev, full) | ρ(half, full) | top-25% overlap prev | half | bias prev/full |
+|---|---|---|---|---|---|
+| nima | +0.816 | +0.997 | 83% | 100% | 1.007 |
+| topiq_iaa | +0.812 | +0.999 | 67% | 100% | 1.021 |
+| clipiqa+ | +0.866 | +0.984 | 67% | 100% | 1.091 |
+| laion_aes | +0.837 | +0.991 | 83% | 83% | 1.007 |
+
+**Aesthetics is where the preview gap is most visible: top-25% overlap drops to 67–83%** (vs 100%
+for half). Confirms the §4 EXP1 story: the camera's processed JPEG shifts *specific* judgments even
+though it barely shifts the overall mean. **Final aesthetic shortlists should use half-size.**
+
+### EXP 4b — de-dup  (**INCOMPLETE — script crashed**)
+
+`exp4_aes.py` failed at `imagehash.ahash` (`AttributeError` — this `imagehash` build exposes only
+`phash`/`dhash`). Fix: drop `ahash`, or use `imagehash.average_hash`. EXP 3 already shows **pHash is
+near-useless for scene grouping**, but that is a different question from *exact duplicate* detection –
+still worth measuring. **Not yet answered.**
+
+### EXP 4c — DNG specifics  (**INCOMPLETE — never ran**, script died in 4b)
+
+Known from §3.1 by inspection instead: LR lossless DNGs embed only a **1024×683** preview (vs the
+A7R3's 1616×1080) → **preview-only screening is weakest exactly on the DNG files you edited.**
+Also **not yet measured:** how many 2025 files are DNG-only (no ARW twin) — the earlier scan only
+proved 491 basenames coexist in one folder.
+
+### EXP 5 — face / closed-eye on preview  (**PARTIAL, done outside the scripted suite**)
+
+YuNet (`face_detection_yunet_2023mar.onnx`, 233 KB) on 20 ARW, preview vs full:
+
+- **Large faces (≥250 px in the 42 MP frame, i.e. ~50 px in preview): reliably detected.**
+- **Small faces (<150 px in frame): frequently missed** (5 of 20 disagreed on face present/absent).
+- Agreed on face present/absent for **16 / 20 = 80%**.
+- A first attempt with Haar cascades was **discarded** — it produced 61 spurious "faces" on
+  full-res images. Do not use Haar.
+- **Not yet measured:** whether EAR (eye-aspect-ratio) closed-eye thresholds survive at ~50 px eye
+  regions. **This is the single highest-value remaining face experiment.**
+
+### EXP 6 — VLM arbitration  (**NOT STARTED**)
+
+No VLM was run. Planned: Qwen2.5-VL-7B (AWQ, ~6 GB) or InternVL2.5-8B on 16 GB; Florence-2-base for
+bulk tagging. **Not started.**
+
+---
+
+## 5. Learnings that contradict the original plan
+
+1. **"Train an LTR on your LR ratings" — dead as written.** 50,139 / 50,173 images are unrated and
+   exactly one is picked. There is no supervision. Must bootstrap (active learning, or a manual seed set).
+2. **Preview ≠ free for absolute thresholds.** BRISQUE 48.1 vs 20.8; `topiq_nr` +1.3% vs `fullatprev`
+   −5.9%. Calibrate on previews, or rank relatively within a shoot.
+3. **`fullatprev` beats `prev` on every metric.** The preview's error is **processing** (in-camera
+   sharpening, JPEG), not resolution — proven by the fact that a clean raw decode *at the same
+   resolution* scores closer to `full`. So you cannot fix the gap by upscaling a preview.
+4. **The preview is genuinely *better* for embeddings** (AUC 0.961 vs 0.933) — in-camera tone
+   processing apparently normalizes away scene-unrelated variation. Use previews for grouping.
+5. **pHash is not a scene-similarity tool** (AUC 0.59). Reserve it for exact/near-exact dupes only.
+6. **The LR catalog is more useful as a free index than as a label source.** Its `captureTime` and
+   path records avoid slow NAS directory walks entirely.
+
+---
+
+## 6. Recommended architecture (revised by the data)
+
+```
+S0  Query lrcat (read-only SQLite)      → worklist + captureTime, zero NAS cost
+S1  Header-read 1–2 MB → embedded JPEG  → 82 MB → ~400 KB, 8 ms/file
+S2  Local cache (D: has 4.4 TB free)    → never touch NAS twice for the same file
+S3  Cheap CV pass (OpenCV, CPU)         → Laplacian var, histogram clipping
+S4  DINOv2-S embeddings + captureTime   → burst grouping   [PREVIEW is optimal here]
+S5  IQA + IAA scoring                   → wide pass on preview; rank within burst
+S6  Re-read FINALISTS at half_size      → this is where real focus/aesthetic calls get made
+                                            (only ~10–15% of files; 194 ms each)
+S7  VLM only on near-ties               → Qwen2.5-VL-7B AWQ, ~5% of files
+S8  Write XMP sidecar                   → Lightroom reads directly
+```
+
+**Why the funnel matters:** EXP 2b proves preview cannot judge slight misfocus, and EXP 4a shows
+aesthetic top-25% degrades to 67–83%. So: **use the cheap preview for everything wide, then spend
+real decode time on the shortlist.** That inverts the naive "decode everything small" approach and
+is the central design conclusion of this investigation.
+
+---
+
+## 7. Immediate next steps for whoever picks this up
+
+**Priority order (each item is small and independently valuable):**
+
+1. **Re-verify the NAS fix.** User says throughput is solved; it was never re-measured. Everything
+   downstream assumes files can be read faster than 12 MB/s.
+2. **Fix and finish EXP 4b** (drop `ahash`) and **run EXP 4c** (DNG-only file counts, LR-DNG preview
+   fidelity vs ARW). Both scripts are already in `experiments/exp4_aes.py`; only the tail is missing.
+3. **Scale the paired dataset.** Every conclusion here rests on **24 images / 6 shoots**. Rebuild
+   `build.py` with n≥300 across ≥20 shoots before trusting *any* ρ or top-k number. Cheap: the
+   pipeline already works and takes ~10 min.
+4. **Run EXP 5's missing half: closed-eye / EAR on previews.** Highest-value unanswered question —
+   it decides whether the preview pass can filter blinked frames or whether those must also go to
+   the finalist re-read.
+5. **Then** EXP 6 (VLM) and the S8 XMP writer.
+6. **Bootstrap supervision.** Two options: (a) active learning — let the score ensemble pick its
+   most-uncertain pairs and have the user adjudicate only those; (b) manually rate ~300 pairs as a
+   seed set. Without this, component scores can never be fused into a personal "keep/delete" score.
+
+**Known-unsound claims to re-test, do not build on them:**
+- EXP 2a top-k overlap numbers (n=2–12 per bucket).
+- EXP 2c burst result (4 bursts only).
+- The "topiq_nr is best for bursts" claim — plausible but thin.
+- Anything about VLM value (unmeasured).
+
+**Housekeeping:** the `extract_preview`/`jpeg_dims` functions in §3.2 are validated and ready to
+reuse. `results/meta.json` holds per-file decode timings and resolutions; `results/iqa_cap1024.json`
+holds the raw EXP 1 scores. The 900+ PNG renders in `%TEMP%\imgtests` are **regenerable** (~3 min via
+`build.py`) and were deliberately not copied into the repo — rebuild rather than ship them.
