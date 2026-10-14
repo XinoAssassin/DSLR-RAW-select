@@ -10,15 +10,20 @@
 
 ## 0. TL;DR — the three findings that shape the whole design
 
-1. **You never need to download or decode full RAW files.** Sony A7R3 `.ARW` carries an embedded
-   `1616×1080` JPEG preview at byte offset **~0.14 MB**. Extracting it needs only a ~1–2 MB header
-   read. This drops I/O per photo from ~82 MB to ~2 MB (**40×**).
-2. **For *ranking* (the actual culling task), the preview is nearly as good as full RAW.**
-   Learned IQA Spearman ρ(preview, full) = **0.82–0.92**; DINOv2 embedding AUC is actually
-   *higher* on preview (**0.961**) than on full decode (0.933).
-3. **For *absolute thresholds*, the preview is dangerous.** Camera JPEG previews carry in-camera
-   sharpening + compression, so BRISQUE reads **48.1 on preview vs 20.8 on full** (2.3×).
-   Any hard cut-off must be calibrated on previews, or use *relative* ranking within a shoot.
+*(Numbers below are the n=426 / 31-shoot results of §8.1; the original n=24 figures were
+superseded where they differ.)*
+
+1. **The wide pass never needs to decode RAW files.** Sony A7R3 `.ARW` carries an embedded
+   `1616×1080` JPEG preview (~0.39 MB); a 1.5 MB header read gets it (LR DNGs: 1024×683 preview,
+   2.5 MB header). I/O per photo drops from ~82 MB to ~1.5 MB (**~54×**).
+2. **For *ranking and grouping*, the preview is good but not lossless.** IQA Spearman
+   ρ(preview, full) = **0.75–0.92** depending on the metric (nima best at 0.922); half-size
+   decode is ~lossless (0.996–1.000). DINOv2 grouping is **equal** on preview and full
+   (shoot AUC ~0.88; burst AUC **0.978**).
+3. **The preview is blind to slight misfocus and shifts absolute scores.** Native Laplacian
+   on the preview does not react until ~2 full-res px of blur (half reacts at 1 px). Absolute
+   offsets are mostly a Lightroom-DNG effect: BRISQUE preview/full **1.05× on ARW, 1.84× on DNG**.
+   Rank *within a burst*; never threshold on preview scores.
 
 **Bottom line:** preview-based pipeline is viable for a two-stage funnel (preview for the wide pass,
 half-size decode only for finalists). It is *not* viable for detecting slight misfocus.
@@ -121,7 +126,13 @@ Relevant NAS paths seen: `P:/DSLR/` (by year), `P:/DSLR_output/`, `P:/DSLR_portr
 
 `rawpy.extract_thumb()` returns **the same 1616×1080 JPEG** as a raw byte-scan — the two agree.
 
-### 3.2 Header-only extractor (validated, no full download)
+### 3.2 Header-only extractor  (**SUPERSEDED — do not reuse this code**)
+
+> The code below is kept as a record. Over the full 2025 tree it returned an unusable segment for
+> **693 of 5,530 ARW (12.5%)** (non-decodable fragments, or the preview beyond 1 MB), it has no
+> orientation handling, and on Lightroom DNGs it can return a 512×448 *tile*. Use
+> `tools/rawscreener.extract_preview()` instead (largest decodable JPEG, 2.5 MB head for DNG, tile
+> sets skipped, escalating reads). See §8.1.
 
 ```python
 import struct
@@ -245,7 +256,7 @@ Consecutive frames, 6 per burst, top-1 pick agreement between preview and full r
 
 `topiq_nr` is the clear winner for within-burst ranking. Sample here is small (4 bursts).
 
-### EXP 3 — embeddings & clustering  (`exp3_embed.py`)
+### EXP 3 — embeddings & clustering  (`exp3_embed.py`; **n=24 — superseded by §8.1**: the preview advantage did not replicate)
 
 DINOv2 ViT-S/14 (`vit_small_patch14_dinov2.lvd142m`), capped 518 px, cosine similarity.
 Ground truth = "same shoot folder = same scene".
@@ -345,7 +356,8 @@ cannot separate, and it cannot see focus. Not used in S7. Re-test only with a di
 
 1. **"Train an LTR on your LR ratings" — dead as written.** 50,139 / 50,173 images are unrated and
    exactly one is picked. There is no supervision. Must bootstrap (active learning, or a manual seed set).
-2. **Preview ≠ free for absolute thresholds.** BRISQUE 48.1 vs 20.8; `topiq_nr` +1.3% vs `fullatprev`
+2. **Preview ≠ free for absolute thresholds.** (n=24 figure BRISQUE 48.1 vs 20.8; at n=426 the offset is
+   1.05× on ARW and 1.84× on LR-DNG previews — §8.1.) `topiq_nr` +1.3% vs `fullatprev`
    −5.9%. Calibrate on previews, or rank relatively within a shoot.
 3. **`fullatprev` beats `prev` on every metric.** The preview's error is **processing** (in-camera
    sharpening, JPEG), not resolution — proven by the fact that a clean raw decode *at the same
@@ -365,10 +377,11 @@ S0  Query lrcat (read-only SQLite)      → worklist + captureTime, zero NAS cos
 S1  Header-read 1–2 MB → embedded JPEG  → 82 MB → ~400 KB, 8 ms/file
 S2  Local cache (D: has 4.4 TB free)    → never touch NAS twice for the same file
 S3  Cheap CV pass (OpenCV, CPU)         → Laplacian var, histogram clipping
-S4  DINOv2-S embeddings + captureTime   → burst grouping   [PREVIEW is optimal here]
+S4  DINOv2-S embeddings + captureTime   → burst grouping   [preview = full here, and far cheaper]
 S5  IQA + IAA scoring                   → wide pass on preview; rank within burst (nima, laion_aes)
 S6  Re-read FINALISTS at half_size      → this is where real focus/aesthetic calls get made
-                                            (only ~10–15% of files; 194 ms each)
+                                            (~0.3 s ARW / ~1.2 s DNG each under load;
+                                            194 ms was a single-file ARW timing)
 S7  VLM only on near-ties               → DROPPED (EXP 6: at chance on hard pairs, blind to focus)
 S8  Write XMP sidecar                   → Lightroom reads directly
 ```
