@@ -414,7 +414,8 @@ required. The learned taste ranker is shelved (see §8.5).
 
 Next, in order:
 1. **Use `tools/cull.py` on real shoots** (after `tools/category.py`, §8.9) and have the user review its reject sheets; tune with
-   `cull.py tune --portrait` as more decisions come in. Its known weak spot is motion blur that
+   `cull.py tune --portrait` as more decisions come in (since 2026-10-15 `tune` scores on the
+   same scenes `run` uses; earlier tune numbers were on 2-s bursts). Its known weak spot is motion blur that
    changes a frame's appearance (missed, not wrongly rejected).
 2. **Selection happens in `tools/viewer.py`** (model stars + the user's own marks, stored only in the index; nothing written to files or Lightroom). If results ever need to reach Lightroom: XMP only beside ARW targets with no existing sidecar
    (sidecars beside DNGs are read as the DNG's metadata); otherwise a list/collection.
@@ -479,9 +480,12 @@ user-flagged soft burst cleanly where the whole-face crop failed (a sharp prop i
   (66%, p≈0.02). The apparent preference for the *less* sharp eye patch (63% of 92 pairs) was
   mostly artefact — blinks (hard lash line), glasses glare, and patches landing on hair when no
   eye is visible. Gated to open, visible, near-frontal eyes it is 41% of 56 pairs (p=0.23), and
-  the model now uses it only under that gate. Raw "other faces" counts point the wrong way
+  the model now uses it only under that gate. *(Both eye numbers are superseded: until 2026-10-15
+  the gate's blink/yaw came from a different face than the eye patch in a third of multi-face
+  frames — §8.10.)* Raw "other faces" counts point the wrong way
   because intended group shots dominate.
-- **At 142 decided pairs** (+54 ties): nested LOO 59% [51–67] with CV-chosen shrinkage (55% at
+- **At 142 decided pairs** (+54 ties): nested LOO 59% [51–67] with CV-chosen shrinkage (pair-level
+  folds — see §8.10 for the burst-level numbers; 55% at
   the old fixed l2); the unlabelled prior 46%. Accuracy on the loop's own pairs falls over time
   (older half 59%, newer 51%) because the loop asks the hardest pairs — a fixed random test set
   (`label --test 60`) is now the progress measure.
@@ -508,10 +512,12 @@ library is **not** used (user decision).
   transfer to ordinary pairs; the ranker is shelved.
 - **`tools/cull.py`** (rules in `tools/README.md`), tuned on the user's portrait frames
   (face >= 250 px; `tune --portrait`): the eye-patch focus measure rejected an exported frame at
-  every setting and agreed with the user 44–64%; the sharpest-tile measure at 0.15 rejected ~1%
-  and no exported frame. Visual review of the rejects showed two failure modes, both fixed: focus
+  every setting and agreed with the user 44–64% *(does not reproduce on the 2026-10-15 index:
+  0 exported frames rejected at any eye setting, agreement 39–58% on 12–14 pairs)*; the
+  sharpest-tile measure at 0.15 rejected ~1% and no exported frame. Visual review of the rejects showed two failure modes, both fixed: focus
   compared across different compositions in one burst (stage wide shot vs close-ups), and an
-  absolute clipping rule firing on bright skies. Final 2025 run: 23 rejects (12 focus, 11 eyes),
+  absolute clipping rule firing on bright skies. Final 2025 run: 23 rejects (12 focus, 11 eyes;
+  after the 2026-10-15 re-run 33: 24 focus, 9 eyes),
   **0 of 28 exported frames rejected**; 557 choose-groups contain 53 of the user's 71 "too similar"
   pairs. Neither DINOv2 similarity nor person-head sharpness separates "blurred copy of the same
   shot" from "different framing" (cos 0.57–0.73 vs 0.54–0.68), so some motion-blurred frames are
@@ -562,13 +568,59 @@ On 60 2025 frames labelled by the agent from contact sheets (P 30 / L 19 / D 11 
 n=60**: the prompts were refined on these same frames, and the user has not checked the labels):
 CLIP 56/60 per frame, 57/60 after the scene vote; a person-box heuristic (dominant person =
 portrait) 51/60 — crowds behind a subject and stage talks broke it. Expect lower accuracy on
-frames the prompts were not tuned on; the viewer's category filter and `K` are the check. 2025 result: portrait 1,784, documentary 666
-(mostly 2025-07-12's stage sessions — checked, not a smoothing artefact), landscape 1,201.
+frames the prompts were not tuned on; the viewer's category filter and `K` are the check.
+2025 result (re-run 2026-10-15 on the fixed previews; the 57/60 held): portrait 1,787,
+documentary 663 (mostly 2025-07-12's stage sessions — checked, not a smoothing artefact),
+landscape 1,201.
 
 `cull.py` now keeps, for documentary and landscape frames, only focus rejects and focus checks
-(`only_focus`). 2025: reject 31 (portrait 14 / documentary 10 / landscape 7), check 4, 258 groups
-(portrait only); suggested deletes 168 (5%, was 340); 0 of the user's 28 exported frames
-suggested (was 1) — a constraint the thresholds were tuned to satisfy, not an independent result. Group-photo focus flags were checked at 1:1 — the flagged frames really are
+(`only_focus`). 2025, re-run 2026-10-15: reject 33 (portrait 16 / documentary 10 / landscape 7),
+check 4, 261 groups (portrait only); suggested deletes 196 (5%, was 340 before the routing);
+0 of the user's 28 exported frames suggested — a constraint the thresholds were tuned to satisfy,
+not an independent result; 25 of the user's 71 "too similar" pairs land in one group. Group-photo focus flags were checked at 1:1 — the flagged frames really are
 softer than their best sibling. Wrong categories are fixed per scene with `K` in the viewer
 (`category.manual=1`, survives re-smoothing).
+
+### 8.10 Twelve review defects fixed; cache re-run (2026-10-15)
+
+An external review of the code found twelve defects; all are fixed (one commit each) and the
+2025 cache was recomputed. What the fixes changed in the measurements:
+
+- **455 twins were scored on the DNG preview.** For ARW/DNG twins where only the DNG is in the
+  catalog (455, all in 2025-05-17), S0 never looked for the ARW on disk, so they had the 1024×683
+  Lightroom preview (4 of them a 512×448 tile) instead of the 1616×1080 one. S0 now finds the ARW;
+  `preview` carries a version and source marker and redoes stale rows, clearing everything
+  computed from the old pixels (bursts, finalists, features, persons, category except manual,
+  cull). After the re-run: 3,526 ARW / 125 DNG-only previews. The §8.5–8.9 numbers before this
+  date were measured with those 455 frames on the small preview.
+- **The eye gate mixed two faces.** The eye patches (half stage) came from the largest YuNet face,
+  the gate's blink/yaw (content stage) from the focus-chosen face: on 120 random multi-face frames
+  the two differed in 39, the landmark columns changed in 20 and the gate flipped in 12 (1,606 of
+  3,651 frames have more than one face). Both stages now use the largest face (`people_v` 3; the
+  focus-based choice would make an eye-sharpness measure circular). All §8.3 eye-gate numbers
+  predate this.
+- **CV folds were pair-level and scored ties.** With burst-level folds and ties kept out of the
+  test folds, the chosen L2 moved from 100 to 2 (59% burst-CV) and the fixed-test accuracy with
+  weak labels from 20/41 to 23/41 (without: 19/41 → 16/41). Pair-level folds had hidden the
+  linear-vs-LightGBM gap because ties counted as a sure 50% for both. Shelved verdict unchanged.
+- **`tune` grouped by 2-s bursts, `run` by scenes.** On scenes it recommends the same (eye 0.25 /
+  blink 0.6 on 12–14 pairs; no tile setting reaches the 10-pair minimum), so the defaults stay.
+- **Exposure reject compared across a whole scene.** Now against same-shot siblings (cos ≥ 0.90).
+  Either way it fired 0 times on 3,651 frames: the half-decode brightness comes from rawpy with
+  auto-brightness, which cancels most exposure differences. The rule is kept but is nearly blind.
+- **Finalists were 33% of frames at `--frac 0.15`.** `--frac` is now a budget over in-burst frames
+  with each burst keeping its best; on this library the one-per-burst floor gives 973 (26.7%).
+- **Uncategorised frames got the portrait cull**; they now get the conservative one and `run`
+  warns. **Accepted deletes survived a re-cull**; they are dropped when the model no longer
+  suggests them, and starring an `A`-accepted frame releases it. **Ctrl+A** no longer accepts;
+  **mark writes** are one UPSERT; the **personal trainer** no longer crashes without test pairs
+  or emits NaN JSON; **iqa/person failures** are recorded instead of retried every run; the
+  **content stage** rewrites its full column set.
+- **Delete export** names both files of a twin; **S8** never writes beside a DNG.
+
+Before → after the re-run (same rules): scenes 549 → 542, groups 258 → 261, rejects 31 → 33
+(focus 23 → 24, eyes 8 → 9), suggested deletes 168 → 196 (5%), exported frames suggested 0 → 0,
+"too similar" pairs grouped 24/71 → 25/71, category labels 57/60 → 57/60. The person-box
+category heuristic cannot be re-scored (the `persons` rows of the 455 twins were cleared and the
+shelved stage was not re-run).
 
