@@ -517,3 +517,15 @@ exported, and the user kept the other frame in 6/7 loop and 4/5 random test pair
 same data — optimistic). Focus rules for standalone rejects stay weak: neither the median tile,
 DINOv2 similarity nor person-head sharpness separates real blur from different framing.
 `tools/viewer.py` shows all of it; the user's marks are stored only in the index.
+
+### 8.7 Colour management (2026-10-14)
+
+The embedded preview JPEGs carry no ICC profile or EXIF colour-space tag; the RAW's TIFF header
+does. Measured: the 2025 A7R3 ARWs are **Adobe RGB** (9 of 10 shoots; 3,071 of 3,651 frames in
+`D:\rawscreen_al`), Lightroom DNG previews are sRGB (NAS: 13,900 sRGB, 149 Adobe RGB). Until now
+they were shown and scored as sRGB (desaturated; ARW and DNG in one shoot scored on different
+colour footings). Fix: Adobe RGB previews are cached as converted sRGB copies for all scoring;
+the viewer sends the original Adobe RGB pixels tagged with an Adobe RGB ICC profile (built in
+`tools/iccprofiles.py`; Windows' `AdobeRGB` entry is a 0-byte placeholder). The conversion matches
+LittleCMS exactly on test patches and to 0.03 levels on real previews. A rawpy sRGB decode is not
+a valid colour reference for camera previews (no Creative Style: chroma 8.5 vs 10.9–13.0).
