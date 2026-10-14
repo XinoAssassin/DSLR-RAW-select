@@ -1,6 +1,6 @@
 # DSLR RAW Screening Assistant — Handover Document
 
-> **Status: exploratory / planning phase complete, prototype NOT yet written.**
+> **Status (2026-10-14): pipeline built in `tools/`; learning the user's taste in progress — see §7 and §8.**
 > This document records everything measured so far so work can continue without re-running experiments.
 >
 > Author of experiments: Claude (pi harness). Handover target: Opus (or any successor model).
@@ -286,19 +286,9 @@ channel — the catalog already has it, and EXP 3 clusters at the *folder* level
 for half). Confirms the §4 EXP1 story: the camera's processed JPEG shifts *specific* judgments even
 though it barely shifts the overall mean. **Final aesthetic shortlists should use half-size.**
 
-### EXP 4b — de-dup  (**INCOMPLETE — script crashed**)
+### EXP 4b — de-dup  (**answered at n=426, see §8.1**: perceptual hashes cannot separate a duplicate from the next burst frame; 0 byte-identical files in 6,931)
 
-`exp4_aes.py` failed at `imagehash.ahash` (`AttributeError` — this `imagehash` build exposes only
-`phash`/`dhash`). Fix: drop `ahash`, or use `imagehash.average_hash`. EXP 3 already shows **pHash is
-near-useless for scene grouping**, but that is a different question from *exact duplicate* detection –
-still worth measuring. **Not yet answered.**
-
-### EXP 4c — DNG specifics  (**INCOMPLETE — never ran**, script died in 4b)
-
-Known from §3.1 by inspection instead: LR lossless DNGs embed only a **1024×683** preview (vs the
-A7R3's 1616×1080) → **preview-only screening is weakest exactly on the DNG files you edited.**
-Also **not yet measured:** how many 2025 files are DNG-only (no ARW twin) — the earlier scan only
-proved 491 basenames coexist in one folder.
+### EXP 4c — DNG specifics  (**answered, see §8.1**: 718 LR-DNG-only shots in 2025; "DNG = the edited files" is false)
 
 ### EXP 5 — face / closed-eye on preview  (**PARTIAL, done outside the scripted suite**)
 
@@ -309,8 +299,8 @@ YuNet (`face_detection_yunet_2023mar.onnx`, 233 KB) on 20 ARW, preview vs full:
 - Agreed on face present/absent for **16 / 20 = 80%**.
 - A first attempt with Haar cascades was **discarded** — it produced 61 spurious "faces" on
   full-res images. Do not use Haar.
-- **Not yet measured:** whether EAR (eye-aspect-ratio) closed-eye thresholds survive at ~50 px eye
-  regions. **This is the single highest-value remaining face experiment.**
+- **Answered (EXP 5d, §8.2):** preview and half decode agree on the eye verdict only for faces
+  **>= 250 px wide in the full frame**; below that neither pass can judge eyes.
 
 ### EXP 6 — VLM arbitration  (run 2026-10-14; verdict: **drop from the culling decision**)
 
@@ -360,8 +350,8 @@ cannot separate, and it cannot see focus. Not used in S7. Re-test only with a di
 3. **`fullatprev` beats `prev` on every metric.** The preview's error is **processing** (in-camera
    sharpening, JPEG), not resolution — proven by the fact that a clean raw decode *at the same
    resolution* scores closer to `full`. So you cannot fix the gap by upscaling a preview.
-4. **The preview is genuinely *better* for embeddings** (AUC 0.961 vs 0.933) — in-camera tone
-   processing apparently normalizes away scene-unrelated variation. Use previews for grouping.
+4. ~~The preview is genuinely *better* for embeddings~~ **Did not replicate at n=426** (prev 0.877,
+   half 0.880, full 0.879). The preview is *equal* for grouping, and much cheaper — use it for that.
 5. **pHash is not a scene-similarity tool** (AUC 0.59). Reserve it for exact/near-exact dupes only.
 6. **The LR catalog is more useful as a free index than as a label source.** Its `captureTime` and
    path records avoid slow NAS directory walks entirely.
@@ -376,10 +366,10 @@ S1  Header-read 1–2 MB → embedded JPEG  → 82 MB → ~400 KB, 8 ms/file
 S2  Local cache (D: has 4.4 TB free)    → never touch NAS twice for the same file
 S3  Cheap CV pass (OpenCV, CPU)         → Laplacian var, histogram clipping
 S4  DINOv2-S embeddings + captureTime   → burst grouping   [PREVIEW is optimal here]
-S5  IQA + IAA scoring                   → wide pass on preview; rank within burst
+S5  IQA + IAA scoring                   → wide pass on preview; rank within burst (nima, laion_aes)
 S6  Re-read FINALISTS at half_size      → this is where real focus/aesthetic calls get made
                                             (only ~10–15% of files; 194 ms each)
-S7  VLM only on near-ties               → Qwen2.5-VL-7B AWQ, ~5% of files
+S7  VLM only on near-ties               → DROPPED (EXP 6: at chance on hard pairs, blind to focus)
 S8  Write XMP sidecar                   → Lightroom reads directly
 ```
 
@@ -390,32 +380,84 @@ is the central design conclusion of this investigation.
 
 ---
 
-## 7. Immediate next steps for whoever picks this up
+## 7. Where things stand / next steps  (updated 2026-10-14)
 
-**Priority order (each item is small and independently valuable):**
+Done since the first handover: NAS re-measured (§8.1), paired dataset rebuilt at n=426 (§8.1),
+EXP 4b/4c/5d answered, EXP 6 (VLM) run and dropped, production pipeline `tools/` built, active
+learning loop running with real user decisions (§8.3), weak labels from all catalog years (§8.4).
 
-1. **Re-verify the NAS fix.** User says throughput is solved; it was never re-measured. Everything
-   downstream assumes files can be read faster than 12 MB/s.
-2. **Fix and finish EXP 4b** (drop `ahash`) and **run EXP 4c** (DNG-only file counts, LR-DNG preview
-   fidelity vs ARW). Both scripts are already in `experiments/exp4_aes.py`; only the tail is missing.
-3. **Scale the paired dataset.** Every conclusion here rests on **24 images / 6 shoots**. Rebuild
-   `build.py` with n≥300 across ≥20 shoots before trusting *any* ρ or top-k number. Cheap: the
-   pipeline already works and takes ~10 min.
-4. **Run EXP 5's missing half: closed-eye / EAR on previews.** Highest-value unanswered question —
-   it decides whether the preview pass can filter blinked frames or whether those must also go to
-   the finalist re-read.
-5. **Then** EXP 6 (VLM) and the S8 XMP writer.
-6. **Bootstrap supervision.** Two options: (a) active learning — let the score ensemble pick its
-   most-uncertain pairs and have the user adjudicate only those; (b) manually rate ~300 pairs as a
-   seed set. Without this, component scores can never be fused into a personal "keep/delete" score.
+Next, in order:
+1. **Person-detector subject analysis** (in progress): find the main subject as the person in
+   focus, separate intended companions from unrelated-but-eye-catching bystanders (user's
+   definition). The face-only heuristic (`features.people_analysis`) is documented as unreliable.
+2. **Train on the NAS years, test on 2025.** Index of 28 NAS folders is built (`D:\rawscreen_nas`,
+   14,049 photos, 343 strong user choices); compute half-size/content features for bursts that
+   contain a choice, train on 2021–2024, evaluate on the user's 2025 decisions and exports.
+3. **More user decisions** (target ~500 decided pairs; 106 so far).
+4. **Wire the learned score into the pipeline**: S6 re-rank, finalist budget, XMP only for ARW
+   targets (sidecars beside DNGs are read as the DNG's metadata — see `tools/README.md`).
 
-**Known-unsound claims to re-test, do not build on them:**
-- EXP 2a top-k overlap numbers (n=2–12 per bucket).
-- EXP 2c burst result (4 bursts only).
-- The "topiq_nr is best for bursts" claim — plausible but thin.
-- Anything about VLM value (unmeasured).
+**Housekeeping:** experiment scripts (`experiments/`) and their JSON (`results/`) are kept on disk
+but not versioned. The paired dataset lives in `%TEMP%\imgtests_n300` (34 GB, regenerable with
+`experiments/build.py`). Working caches: `%TEMP%\rawscreen_al` (2025, 7 shoots, user decisions),
+`D:\rawscreen_nas` (NAS training set).
 
-**Housekeeping:** the `extract_preview`/`jpeg_dims` functions in §3.2 are validated and ready to
-reuse. `results/meta.json` holds per-file decode timings and resolutions; `results/iqa_cap1024.json`
-holds the raw EXP 1 scores. The 900+ PNG renders in `%TEMP%\imgtests` are **regenerable** (~3 min via
-`build.py`) and were deliberately not copied into the repo — rebuild rather than ship them.
+---
+
+## 8. Measurements since the first handover (2026-10-14)
+
+### 8.1 Rebuild at n=426 (31 shoots, 340 ARW + 86 DNG, 24 real bursts)
+
+- **NAS:** single stream 90–100 MB/s (was 12); 4 streams 109 MB/s, 8 streams 115 MB/s — parallelism
+  adds ~20%. Header reads are latency-bound: 13 files/s serial, 55 at 8 threads, 69 at 16.
+- **Extractor (§3.2) defects:** it failed on 693 of 5,530 ARW (12.5%): 659 returned non-decodable
+  fragments with garbage SOF sizes, 34 had the preview beyond 1 MB. Fixed in `tools/rawscreener.py`
+  (largest *decodable* JPEG; DNGs need a 2.5 MB head and their 512x448 tile sets must be skipped).
+  The embedded JPEG carries no orientation; rotate by rawpy `sizes.flip`.
+- **IQA rho(preview, full), cluster-bootstrap CI:** nima 0.922, musiq 0.896, clipiqa 0.883,
+  topiq_nr 0.818 (4th of 5; it led at n=24), brisque 0.748. half is ~lossless (0.996–1.000).
+- **BRISQUE offset is a DNG-preview effect:** ARW prev/full 27.1/25.9 (1.05x, CI includes 1);
+  LR-DNG 41.2/22.4 (1.84x). The "48.1 vs 20.8" headline is DNG-driven.
+- **Blur (the legacy ladder was invalid** — it applied 2.5x more blur to half than to prev):
+  native Laplacian, median ratio at sigma 1.0 full-res px: prev 1.000, half 0.350, full 0.044;
+  prev first responds at sigma 2.0. Half is blind to sigma 0.5 (0.997 vs full 0.370).
+- **Real bursts (24):** top-1 pick matches full — preview 12–15/24, half 21–22/24.
+- **Embeddings:** shoot-level AUC equal for all variants (~0.88); **burst-level AUC 0.978**
+  (same-burst cos 0.934 vs 0.355).
+- **De-dup:** 0 byte-identical groups in 6,931 files; burst-adjacent frames reach Hamming 0 on every
+  perceptual hash, so hashes cannot tell "same shot twice" from "next frame".
+- **2025 catalog:** 653 ARW/DNG twins, 718 LR-DNG-only shots; only 0.3% of ARW / 2.2% of DNG carry
+  any real develop edit (`hasDevelopAdjustmentsEx` is set on 100% and means nothing).
+
+### 8.2 Faces and eyes (EXP 5d)
+
+YuNet has 5 landmarks only — no EAR from it. mediapipe FaceLandmarker on a **fixed-size** face crop
+(whole images and variable crops both fail). Plausibility test: below 250 px face width the
+full-res model calls 38–73% of faces "closed" (montages show open eyes) → model failure, not blinks.
+At **>= 250 px** preview and half agree (recall 90%, false alarm 4–5%). Provisional: no confirmed real
+blink in the sample. Eye-patch sharpness (patches at the two YuNet eye points) separates a
+user-flagged soft burst cleanly where the whole-face crop failed (a sharp prop in front of the face).
+
+### 8.3 Active learning with the user (`tools/activelearn.py`)
+
+- **The component scores do not encode the user's taste:** the fused score agrees with the user's
+  decided pairs 47–49%; it puts the user's exported frame first in 32% of bursts (chance 20%, n=25).
+- **User consistency:** batch 1 was repeated (same 40 pairs): same choice on **18/24 (75%)** pairs
+  decided both times — the practical ceiling for any model on hard pairs. Implies ~30% effectively
+  random answers; the simulated label budget at that noise is **~500 decided pairs**.
+- **Position bias:** right-hand frame chosen 42/61 regardless of content → sides now randomised.
+- **"Too similar" (down arrow) means interchangeable**, not unsure; trained as soft ties. It tracks
+  DINOv2 cosine: 2% below 0.95, 79% at >= 0.98 → pairs at cosine >= 0.98 are no longer asked.
+- **At 106 decided pairs** (+51 ties), leave-one-out: ~62–66% with all features, ~70% with the
+  content features only — intervals overlap; not conclusive.
+- **Content signal (n=61–106 pairs):** the user prefers the frame with more camera-directed gaze
+  (66%, p≈0.02) and, surprisingly, the *less* sharp eye patch (63%, p≈0.002 — unexplained). Raw
+  "other faces" counts point the wrong way because intended group shots dominate.
+
+### 8.4 Weak labels from the catalog (`tools/weak_labels.py --years all`)
+
+Bulk steps (same step at the same second on >= 20 images — e.g. 2023's Auto on 7,010 frames) are not
+choices. Individual edits/exports give **424 strong labels** (2023: 214, 2024: 92, 2025: 47, …),
+1,963 choice-vs-sibling pairs in 237 bursts. Since the user moved to an Apple workflow, 2025 picks
+show up only as exports in `D:\GoogleDrive\Lightroom_Output` (53 files, Apr–Oct 2025). The Immich
+library is **not** used (user decision).
