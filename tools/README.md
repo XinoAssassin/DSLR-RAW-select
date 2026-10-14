@@ -154,10 +154,17 @@ $PY tools/activelearn.py --cache C --weak C/weak_labels.json fit            # wr
 | `iqa` | `topiq_nr` | topiq_nr, musiq, clipiqa on the preview (GPU) |
 | `half` | `half_ok`, `eyes_v` | half-size Laplacian focus (whole, 4×4 tiles, sharpest tile position), face count/size, face-crop focus, **eye-patch focus** (`lapvar_eye_max/min`), exposure clipping, subject-position proxy |
 | `content` | `content_v`, `people_v` | for the main face ≥ 250 px: gaze, head yaw/pitch, blink, EAR (mediapipe FaceLandmarker); companions / bystanders / bystander eye-catch; occluder proxy |
+| `person` | `pdet_v`, `person_v` | Keypoint R-CNN people on the preview (table `persons`), head sharpness on the half decode, main subject = person in focus, companions vs unrelated bystanders (`p_*`) |
 
-`--stage all` runs `iqa` + `half`; `content` runs only when asked. Every stage is resumable.
-The people columns (`people_v` 2) are a **weak face-only heuristic** — see the limits in
-`features.people_analysis`; a person-detector version is being built.
+`--stage all` runs `iqa` + `half`; `content` and `person` run only when asked. Every stage is
+resumable.
+
+**Feature freeze (2026-10-14).** ~60 columns against ~106 decided pairs. Both companion/bystander
+heuristics are stored but **shelved** (`activelearn.SHELVED`, excluded from the model): the
+face-based one picks the wrong main subject; the person-based one gets the main subject right in
+8 of 12 hard cases but the companion/bystander split in only ~4 (group photos, shallow-focus
+co-subjects, duplicate boxes, camera crews). Add a feature to the model only when `curve` on
+many more decisions shows held-out accuracy move.
 
 ### weak_labels.py
 
