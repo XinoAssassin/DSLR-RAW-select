@@ -49,6 +49,11 @@ EYE_FACE_MIN = 250.0
 EXPO_STOPS = 1.0
 SIM_T = 0.97
 SAME_SHOT = 0.90   # focus is only compared between frames of the same composition
+SCENE_GAP_S = 60.0   # frames chain into one scene within this capture-time gap ...
+SCENE_SIM = 0.85     # ... when they look like the same subject (cos to one of the last few)
+ABS_FOCUS = 0.15     # no comparable sibling: sharpest tile <= this x the shoot median -> check
+ABS_BLINK = 0.8      # no open-eyed sibling: blink >= this -> check
+ABS_EXPO_STOPS = 1.5 # no sibling: brightness more than this from the shoot median -> check
 FOCUS_MEASURE = "tile"
 
 SCHEMA = """
@@ -60,7 +65,10 @@ CREATE TABLE IF NOT EXISTS cull (
   focus   REAL,                  -- focus ratio vs the burst's sharpest (1.0 = sharpest)
   ts      REAL,
   stars   INTEGER,               -- model rating, see model_stars()
-  suggest REAL                   -- within-group quality z (topiq_nr + musiq) used for the 4-star pick
+  suggest REAL,                  -- within-group quality z (topiq_nr + musiq) used for the 4-star pick
+  scene   TEXT,                  -- scene id: frames chained by time gap and visual similarity
+  quality REAL,                  -- own quality: mean shoot-percentile of topiq_nr and musiq (0..1)
+  deletable INTEGER DEFAULT 0    -- model suggests deleting: confirmed flaw, or a worse near-duplicate
 );
 """
 
@@ -68,56 +76,104 @@ CREATE TABLE IF NOT EXISTS cull (
 def ensure_schema(con):
     con.executescript(SCHEMA)
     have = {r[1] for r in con.execute("PRAGMA table_info(cull)")}
-    for col, typ in (("stars", "INTEGER"), ("suggest", "REAL")):
+    for col, typ in (("stars", "INTEGER"), ("suggest", "REAL"), ("scene", "TEXT"),
+                     ("quality", "REAL"), ("deletable", "INTEGER")):
         if col not in have:
             con.execute(f"ALTER TABLE cull ADD COLUMN {col} {typ}")
     con.commit()
 
 
+STAR_CUTS = ((0.90, 5), (0.65, 4), (0.30, 3))   # quality percentile -> stars; below -> 2
+# A group member is auto-marked deletable only when it is CLEARLY worse than the group's best.
+# Marking every non-best member hit 12 of the user's 28 exported frames and matched the user's
+# choices at chance (46%); a 0.15 score gap hit 1/28 with 82% agreement, 0.25 hit 0/28 with 90%
+# (tuned on the same data -- optimistic). Similarity alone ("near-identical") was no better.
+DELETE_GAP = 0.20
+
+
+def quality(rows):
+    """Own quality of each frame = mean of its shoot-percentiles of topiq_nr and musiq (the two
+    single scores that agreed most with the user on the random test set, 68% / 63% of 41 pairs).
+    Percentiles are per shoot, so a dim indoor shoot is not graded against a sunny one."""
+    by = defaultdict(list)
+    for r in rows:
+        by[r["shoot"]].append(r)
+    q = {}
+    for fr in by.values():
+        cols = []
+        for k in ("topiq", "musiq"):
+            v = np.array([r[k] if r[k] is not None else np.nan for r in fr], float)
+            ok = np.isfinite(v)
+            pct = np.full(len(v), np.nan)
+            if ok.sum() >= 2:
+                order = v[ok].argsort().argsort()
+                pct[ok] = order / (ok.sum() - 1)
+            cols.append(pct)
+        m = np.nanmean(np.vstack(cols), axis=0)
+        for r, x in zip(fr, m):
+            q[r["id"]] = float(x) if np.isfinite(x) else 0.5
+    return q
+
+
+def stars_from_quality(x):
+    for cut, st in STAR_CUTS:
+        if x >= cut:
+            return st
+    return 2
+
+
 def model_stars(res, rows):
-    """Coarse model rating, a HINT for the viewer -- never written to files or Lightroom.
-      1 = rejected (obvious flaw)       2 = in a choose-group, not the suggestion
-      3 = unique keep                   4 = the suggested frame of its choose-group
-    The suggestion is the best mean within-group z of topiq_nr and musiq: the two single
-    scores that agreed most with the user on the random test set (68% / 63% of 41 pairs).
-    Within near-duplicates that is only a weak preference -- hence no 5 stars."""
-    R = {r["id"]: r for r in rows}
+    """Model rating -- a HINT for the viewer, never written to files or Lightroom.
+
+    Single shots / unique frames: stars from their OWN quality (shoot percentile):
+        5 = top 10%, 4 = top 35%, 3 = top 70%, 2 = the rest; a possible flaw with nothing to
+        compare against gets 'check' (2 stars) but is never auto-marked deletable.
+    Near-duplicate groups: ranked inside the group by own quality minus a focus penalty
+        (log focus ratio vs the sharpest same-shot sibling); every member keeps its own quality
+        stars, capped one below the group's best (min 2); members at least DELETE_GAP below the
+        best are marked DELETABLE and get 1 star (the rest are left for the user to choose among).
+    1 star always means "the model suggests deleting this" (confirmed flaw or clearly worse duplicate).
+    Confirmed flaws (verdict reject): 1 star, deletable.
+    Returns (stars, rank_score, quality, deletable)."""
+    q = quality(rows)
     groups = defaultdict(list)
     for i, (v, _, g, _) in res.items():
         if v == "choose":
             groups[g].append(i)
-    suggest = {}
-    for g, ids in groups.items():
-        z = np.zeros(len(ids))
-        for k in ("topiq", "musiq"):
-            v = np.array([R[i][k] if R[i][k] is not None else np.nan for i in ids], float)
-            if np.isfinite(v).sum() >= 2 and np.nanstd(v) > 1e-9:
-                z += np.nan_to_num((v - np.nanmean(v)) / np.nanstd(v))
-        for i, zz in zip(ids, z):
-            suggest[i] = float(zz)
-    stars = {}
+    score = {}
+    for i, (v, _, _, f) in res.items():
+        score[i] = q[i] + 0.15 * math.log(max(f or 1.0, 1e-3))
+    stars, deletable = {}, {}
     for i, (v, _, g, _) in res.items():
+        own = stars_from_quality(q[i])
         if v == "reject":
-            stars[i] = 1
+            stars[i], deletable[i] = 1, 1
+        elif v == "check":
+            stars[i], deletable[i] = 2, 0
         elif v == "keep":
-            stars[i] = 3
+            stars[i], deletable[i] = own, 0
         else:
-            ids = groups[g]
-            stars[i] = 4 if i == max(ids, key=lambda j: suggest.get(j, 0.0)) else 2
-    return stars, suggest
+            best = max(groups[g], key=lambda j: score[j])
+            if i == best:
+                stars[i], deletable[i] = own, 0
+            else:
+                deletable[i] = int(score[best] - score[i] >= DELETE_GAP)
+                # 1 star is reserved for frames the model suggests deleting
+                stars[i] = 1 if deletable[i] else max(2, min(own, stars_from_quality(q[best]) - 1))
+    return stars, score, q, deletable
 
 
 def load(con, shoot=None):
-    q = """SELECT p.id, p.shoot, p.base, p.burst, p.emb,
+    q = """SELECT p.id, p.shoot, p.base, p.burst, p.capture_time, p.emb,
                   f.lapvar_half_tile_max, f.lapvar_eye_max, f.lm_fit, f.blink, f.head_yaw, f.lapvar_half_log,
                   f.face_max_px, f.face_cx, f.face_cy, f.mean_half, f.clip_hi_half, f.topiq_nr, f.musiq
              FROM photos p LEFT JOIN features f ON f.id = p.id
-            WHERE p.burst IS NOT NULL AND p.prev_cache IS NOT NULL"""
+            WHERE p.prev_cache IS NOT NULL"""
     args = []
     if shoot:
         q += " AND p.shoot = ?"
         args.append(shoot)
-    cols = ["id", "shoot", "base", "burst", "emb", "tile", "eye", "lm_fit", "blink", "yaw", "whole",
+    cols = ["id", "shoot", "base", "burst", "ctime", "emb", "tile", "eye", "lm_fit", "blink", "yaw", "whole",
             "face_px", "fcx", "fcy", "mean", "clip_hi", "topiq", "musiq"]
     rows = []
     for r in con.execute(q, args):
@@ -202,34 +258,117 @@ def cull_burst(frames, focus_ratio=FOCUS_RATIO, blink_t=BLINK_T, sim_t=SIM_T, me
                     comp.append(y)
                     stack.append(y)
         if len(comp) >= 2:
-            gid = f"{r['burst']}#g{min(c['base'] for c in comp)}"
+            gid = f"{r['shoot']}#g{min(c['base'] for c in comp)}"
             for c in comp:
                 out[c["id"]][0], out[c["id"]][2] = "choose", gid
     return out
 
 
+def _epoch(ct):
+    import time as _t
+    try:
+        return _t.mktime(_t.strptime(ct[:19], "%Y-%m-%dT%H:%M:%S"))
+    except Exception:
+        return None
+
+
+def build_scenes(rows):
+    """Every frame belongs to a scene: frames in capture order chain into one scene while the
+    gap is <= SCENE_GAP_S and the frame looks like one of the previous few (cos >= SCENE_SIM).
+    Bursts (<= 2 s) only covered sequences; a pose repeated 10 s later is the same choice."""
+    by_shoot = defaultdict(list)
+    for r in rows:
+        by_shoot[r["shoot"]].append(r)
+    scenes = {}
+    for shoot, fr in by_shoot.items():
+        fr.sort(key=lambda r: (r["ctime"] or "", r["base"]))
+        cur, last_t = [], None
+        def flush():
+            if cur:
+                sid = f"{shoot}#{cur[0]['base']}"
+                for x in cur:
+                    scenes[x["id"]] = sid
+        for r in fr:
+            t = _epoch(r["ctime"]) if r["ctime"] else None
+            linked = False
+            if cur and t is not None and last_t is not None and t - last_t <= SCENE_GAP_S and r["emb"] is not None:
+                linked = any(o["emb"] is not None and float(r["emb"] @ o["emb"]) >= SCENE_SIM for o in cur[-5:])
+            if not linked:
+                flush()
+                cur = []
+            cur.append(r)
+            last_t = t if t is not None else last_t
+        flush()
+    return scenes
+
+
+def absolute_checks(rows, res, scenes):
+    """Frames with no comparable sibling in their scene (no other frame at cos >= SAME_SHOT)
+    cannot be rejected relative to anything. They are checked against the whole shoot and get
+    the softer verdict 'check' (2 stars) -- a look, not a reject."""
+    by_scene = defaultdict(list)
+    for r in rows:
+        by_scene[scenes[r["id"]]].append(r)
+    shoot_tile = defaultdict(list)
+    shoot_mean = defaultdict(list)
+    for r in rows:
+        if r["tile"] is not None:
+            shoot_tile[r["shoot"]].append(r["tile"])
+        if r["mean"]:
+            shoot_mean[r["shoot"]].append(r["mean"])
+    med_tile = {k: float(np.median(v)) for k, v in shoot_tile.items()}
+    med_mean = {k: float(np.median(v)) for k, v in shoot_mean.items()}
+    n = 0
+    for r in rows:
+        v = res[r["id"]]
+        if v[0] == "reject":
+            continue
+        sib = [o for o in by_scene[scenes[r["id"]]] if o is not r and o["emb"] is not None and r["emb"] is not None
+               and float(r["emb"] @ o["emb"]) >= SAME_SHOT]
+        if sib:
+            continue
+        why = []
+        if r["tile"] is not None and r["shoot"] in med_tile and math.exp(r["tile"] - med_tile[r["shoot"]]) <= ABS_FOCUS:
+            why.append("focus?")
+        if ((r["face_px"] or 0) >= EYE_FACE_MIN and r["lm_fit"] == 1 and r["blink"] is not None
+                and r["blink"] >= ABS_BLINK):
+            why.append("eyes?")
+        if r["mean"] and r["shoot"] in med_mean and abs(math.log2(r["mean"] / med_mean[r["shoot"]])) > ABS_EXPO_STOPS:
+            why.append("exposure?")
+        if why and v[0] == "keep":
+            v[0], v[1] = "check", ",".join(why)
+            n += 1
+    return n
+
+
 def cmd_run(con, args):
     ensure_schema(con)
     rows = load(con, args.shoot)
+    scenes = build_scenes(rows)
     by = defaultdict(list)
     for r in rows:
-        by[r["burst"]].append(r)
+        by[scenes[r["id"]]].append(r)
     import time
     now, res = time.time(), {}
     for frames in by.values():
         res.update(cull_burst(frames, args.focus_ratio, args.blink, args.sim, args.measure))
-    stars, suggest = model_stars(res, rows)
-    con.executemany("INSERT OR REPLACE INTO cull(id,verdict,reasons,grp,focus,ts,stars,suggest) VALUES(?,?,?,?,?,?,?,?)",
-                    [(i, v, rs, g, f, now, stars[i], suggest.get(i)) for i, (v, rs, g, f) in res.items()])
+    n_check = absolute_checks(rows, res, scenes)
+    stars, suggest, qual, deletable = model_stars(res, rows)
+    con.executemany("""INSERT OR REPLACE INTO cull(id,verdict,reasons,grp,focus,ts,stars,suggest,scene,quality,deletable)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    [(i, v, rs, g, f, now, stars[i], suggest.get(i), scenes[i], qual[i], deletable[i])
+                     for i, (v, rs, g, f) in res.items()])
     con.executemany("UPDATE photos SET verdict=? WHERE id=?", [(v, i) for i, (v, _, _, _) in res.items()])
     con.commit()
     c = Counter(v for v, *_ in res.values())
     why = Counter(x for v, rs, *_ in res.values() if v == "reject" for x in rs.split(","))
     groups = {g for v, _, g, _ in res.values() if g}
-    print(f"cull: {len(res)} frames in {len(by)} bursts -> reject {c['reject']} ({c['reject']/len(res):.0%}), "
+    print(f"cull: {len(res)} frames in {len(by)} scenes ({sum(len(v) == 1 for v in by.values())} single-frame) -> "
+          f"reject {c['reject']} ({c['reject']/len(res):.0%}), check {c['check']}, "
           f"choose-from-group {c['choose']} in {len(groups)} groups, keep {c['keep']}")
     print(f"cull: reject reasons {dict(why)}")
-    print(f"cull: model stars {dict(sorted(Counter(stars.values()).items()))}  (1 reject, 2 group member, 3 keep, 4 group suggestion)")
+    print(f"cull: model stars {dict(sorted(Counter(stars.values()).items()))}; "
+          f"deletable {sum(deletable.values())} ({sum(deletable.values())/len(res):.0%})")
 
 
 def cmd_report(con, args):
