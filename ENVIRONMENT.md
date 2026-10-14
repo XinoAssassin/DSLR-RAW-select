@@ -115,3 +115,5 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 Hugging Face / pyiqa weights land in `C:\Users\phnjs\.cache\torch\hub\`. Already downloaded:
 `musiq_koniq_ckpt`, `brisque_svm_weights`, plus whatever `topiq_nr` / `nima` / `clipiqa` pulled.
 The YuNet face model used in EXP 5 is a standalone 233 KB ONNX file.
+`tools/category.py` pulls `openai/clip-vit-base-patch16` from the Hugging Face hub on first run
+(1.2 GB under `C:\Users\phnjs\.cache\huggingface\hub\`); no token needed.
