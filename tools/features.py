@@ -25,13 +25,30 @@ Two stages, run concurrently (CPU decode in a process pool, GPU work in this pro
                      thumbnail; distance to nearest rule-of-thirds point and to center.
                      A crude proxy, not a composition model.
 
+  content  CPU, rawpy half_size decode again (separate stage, run with --stage content;
+        `all` does not include it). MAIN subject = largest YuNet face.
+        -> gaze/pose/eyes (main face >= 250 full-px wide only): mediapipe FaceLandmarker on a
+                     crop of 2.2x the face width resampled to 384 px wide (EXP 5d: whole
+                     images and tight variable crops both fail). gaze_offcenter = |mean iris
+                     offset from the eye centre| / eye width; head_yaw/head_pitch = |angles|
+                     from the facial transformation matrix; blink blendshape; ear_min;
+                     lm_fit (fit success) and lm_disagree (YuNet vs mediapipe 5-point
+                     distance / face width; mediapipe exposes no presence score).
+        -> extraneous people: other faces >= 25% of the main face width: count, largest
+                     relative width, relative face-crop sharpness of the sharpest one,
+                     count whose centre is in the central 60% of the frame.
+        -> obstruction proxy: YuNet score of the main face; occluder_frac = fraction of the
+                     face box whose local |Laplacian| (face resampled to 256 px) exceeds 6x
+                     the sharper eye patch's level -- a sharp prop in front of a soft face.
+        All content columns stay NULL when there is no face.
+
 Idempotent per stage: a stage is skipped for a row once its marker column is non-null
-(`topiq_nr` for iqa, `half_ok` for half; half_ok=0 records a failed decode so it is not
-retried forever -- delete the row or reset half_ok to NULL to retry).
+(`topiq_nr` for iqa, `half_ok` for half, `content_v` for content; half_ok=0 / content_v=0
+record a failed decode so it is not retried forever -- reset the marker to NULL to retry).
 
 Usage:
     python tools/features.py --cache <dir> [--shoot X] [--limit N] [--workers 6]
-                             [--stage all|iqa|half]
+                             [--stage all|iqa|half|content]
 """
 from __future__ import annotations
 
@@ -95,7 +112,37 @@ COLUMNS = [
     ("subj_thirds_dist", "REAL"),       # dist to nearest thirds point (frame-diag units)
     ("subj_center_dist", "REAL"),       # dist to frame centre (frame-diag units)
     ("t_half_f", "REAL"),
+    # content stage (rawpy half decode; MAIN subject = largest YuNet face). See _content_worker.
+    # gaze / pose / eyes: mediapipe FaceLandmarker, only for main faces >= LM_MIN_FACE_PX wide
+    ("gaze_offcenter", "REAL"),   # |mean iris offset from eye centre| / eye width; low = at camera
+    ("head_yaw", "REAL"),         # |yaw| degrees from the facial transformation matrix
+    ("head_pitch", "REAL"),       # |pitch| degrees
+    ("blink", "REAL"),            # mean eyeBlinkLeft/Right blendshape, 0..1
+    ("ear_min", "REAL"),          # min 6-point eye aspect ratio of the two eyes
+    ("lm_fit", "REAL"),           # 1 = landmarker fitted the main face, 0 = it failed (big face)
+    ("lm_disagree", "REAL"),      # YuNet vs mediapipe 5-point distance / face width (fit quality)
+    # extraneous people (any main face)
+    ("other_faces", "REAL"),          # other faces >= 25% of main face width
+    ("other_face_max_rel", "REAL"),   # largest other face width / main face width; 0 if none
+    ("other_face_sharp_rel", "REAL"), # log1p lapvar(sharpest other face) / same for main; 0 if none
+    ("other_faces_central", "REAL"),  # of those, centre inside the central 60% of the frame
+    # obstruction of the main face
+    ("main_face_score", "REAL"),      # YuNet confidence of the main (largest) face
+    ("occluder_frac", "REAL"),        # frac of face-box px with local |Lap| > OCC_K x eye-patch level
+    ("content_v", "REAL"),            # marker: 1 = done, 0 = decode failed
+    ("t_content_f", "REAL"),
 ]
+
+LM_MIN_FACE_PX = 250     # full-frame px; measured (EXP 5d) below this landmark fits are unreliable
+LM_WORK = 384            # fixed working width of the face crop fed to mediapipe
+LM_MARGIN = 1.1          # crop half-width = LM_MARGIN x max(face w, h)  (EXP 5d framing)
+LM_ASPECT = 1.3          # crop height / width
+OTHER_MIN_REL = 0.25     # other faces smaller than this fraction of the main face are ignored
+OCC_K = 6.0              # "much sharper than the eyes" factor for the occluder proxy
+OCC_W = 256              # face width the occluder map is computed at (scale + noise normalisation)
+EAR_PTS = {"r": (33, 160, 158, 133, 153, 144), "l": (362, 385, 387, 263, 373, 380)}
+CONTENT_COLS = [c for c, _ in COLUMNS[COLUMNS.index(("gaze_offcenter", "REAL")):]
+                if c not in ("content_v", "t_content_f")]
 
 
 def find_yunet():
@@ -240,6 +287,202 @@ def _half_worker(args):
 
 
 # ===========================================================================
+# content stage -- runs in worker processes
+# ===========================================================================
+
+_LM = None
+
+
+def _init_content_worker(yunet_path, task_path):
+    global _DET, _LM
+    import cv2
+    cv2.setNumThreads(1)
+    _DET = (yunet_path, None)
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
+    _LM = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=task_path),
+        running_mode=vision.RunningMode.IMAGE, num_faces=1,
+        min_face_detection_confidence=0.2, min_face_presence_confidence=0.2,
+        min_tracking_confidence=0.2, output_face_blendshapes=True,
+        output_facial_transformation_matrixes=True))
+
+
+def find_landmarker():
+    p = os.path.join(os.path.dirname(HERE), "tmp", "face_landmarker.task")
+    if not os.path.exists(p):
+        raise FileNotFoundError(p)
+    return p
+
+
+def _ear(P, side):
+    import numpy as np
+    p1, p2, p3, p4, p5, p6 = (P[i] for i in EAR_PTS[side])
+    hz = np.linalg.norm(p1 - p4)
+    if hz < 1e-9:
+        return float("nan")
+    return float((np.linalg.norm(p2 - p6) + np.linalg.norm(p3 - p5)) / (2 * hz))
+
+
+def _landmarks(rgb, f, ds):
+    """mediapipe on a fixed-size crop of YuNet face f (detector coords, scale ds vs rgb).
+    Returns a dict of gaze/pose/eye features, or {"lm_fit": 0.0} if no face was fitted."""
+    import cv2
+    import numpy as np
+    import mediapipe as mp
+    h, w = rgb.shape[:2]
+    fx, fy, fw, fh = (float(v) / ds for v in f[:4])
+    cx, cy = fx + fw / 2, fy + fh / 2
+    hw = max(fw, fh) * LM_MARGIN
+    hh = hw * LM_ASPECT
+    x0, x1 = int(max(0, cx - hw)), int(min(w, cx + hw))
+    y0, y1 = int(max(0, cy - hh)), int(min(h, cy + hh))
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return {"lm_fit": 0.0}
+    s = LM_WORK / (x1 - x0)                  # isotropic resample: keep the face undistorted
+    cw, ch = LM_WORK, max(16, int(round((y1 - y0) * s)))
+    crop = cv2.resize(rgb[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LANCZOS4)
+    res = _LM.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(crop)))
+    if not res.face_landmarks:
+        return {"lm_fit": 0.0}
+    P = np.array([[p.x * cw, p.y * ch] for p in res.face_landmarks[0]])   # crop px, isotropic
+    out = {"lm_fit": 1.0}
+    out["ear_min"] = float(np.nanmin([_ear(P, "r"), _ear(P, "l")]))
+    if res.face_blendshapes:
+        bs = {c.category_name: float(c.score) for c in res.face_blendshapes[0]}
+        out["blink"] = 0.5 * (bs.get("eyeBlinkLeft", 0.0) + bs.get("eyeBlinkRight", 0.0))
+    if len(P) >= 478:                         # iris landmarks present
+        offs = []
+        for c1, c2, up, lo, iris in ((33, 133, 159, 145, 468), (362, 263, 386, 374, 473)):
+            ew = np.linalg.norm(P[c1] - P[c2])
+            if ew < 1e-6:
+                continue
+            dx = (P[iris][0] - 0.5 * (P[c1][0] + P[c2][0])) / ew
+            dy = (P[iris][1] - 0.5 * (P[up][1] + P[lo][1])) / ew
+            offs.append((dx, dy))
+        if offs:
+            m = np.mean(offs, axis=0)         # conjugate gaze: both eyes move together
+            out["gaze_offcenter"] = float(np.hypot(m[0], m[1]))
+    if res.facial_transformation_matrixes:
+        R = np.asarray(res.facial_transformation_matrixes[0])[:3, :3]
+        R = R / np.cbrt(max(abs(np.linalg.det(R)), 1e-12))
+        out["head_yaw"] = abs(math.degrees(math.asin(max(-1.0, min(1.0, -R[2, 0])))))
+        out["head_pitch"] = abs(math.degrees(math.atan2(R[2, 1], R[2, 2])))
+    # agreement of YuNet's 5 points with the mediapipe equivalents (occlusion / bad-fit proxy)
+    yn = np.array([[float(f[4 + 2 * k]) / ds, float(f[5 + 2 * k]) / ds] for k in range(5)])
+    yn = (yn - [x0, y0]) * s
+    mpp = np.array([0.5 * (P[33] + P[133]), 0.5 * (P[362] + P[263]), P[1], P[61], P[291]])
+    # match eyes and mouth corners by x order (left/right naming differs between models)
+    yn_e, mp_e = yn[:2][np.argsort(yn[:2, 0])], mpp[:2][np.argsort(mpp[:2, 0])]
+    yn_m, mp_m = yn[3:][np.argsort(yn[3:, 0])], mpp[3:][np.argsort(mpp[3:, 0])]
+    d = np.r_[np.linalg.norm(yn_e - mp_e, axis=1), np.linalg.norm(yn[2] - mpp[2]),
+              np.linalg.norm(yn_m - mp_m, axis=1)]
+    out["lm_disagree"] = float(d.mean() / max(fw * s, 1e-6))
+    return out
+
+
+def _content_worker(args):
+    """Content features of the MAIN subject (largest YuNet face) on the rawpy half decode.
+    All columns stay NULL when there is no face (the ranker treats missing as burst average)."""
+    pid, src = args
+    t0 = time.time()
+    try:
+        import cv2
+        import numpy as np
+        import rawpy
+        global _DET
+        with rawpy.imread(src) as raw:
+            rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
+        h, w = rgb.shape[:2]
+        out = {"content_v": 1.0}
+        ypath, det = _DET
+        ds = min(1.0, FACE_DET_LONG / max(h, w))
+        dw, dh = max(1, int(round(w * ds))), max(1, int(round(h * ds)))
+        small = cv2.resize(rgb, (dw, dh), interpolation=cv2.INTER_AREA) if ds < 1 else rgb
+        small = cv2.cvtColor(small, cv2.COLOR_RGB2BGR)
+        if det is None:
+            det = cv2.FaceDetectorYN.create(ypath, "", (dw, dh), FACE_SCORE, 0.3, 5000)
+            _DET = (ypath, det)
+        det.setInputSize((dw, dh))
+        _, faces = det.detect(small)
+        del small
+        if faces is None or not len(faces):
+            out["t_content_f"] = time.time() - t0
+            return pid, out, None
+        faces = sorted(faces, key=lambda r: -float(r[2] * r[3]))
+        f = faces[0]
+        mw = float(f[2]) / ds                                   # main face width, half px
+        out["main_face_score"] = float(f[-1])
+        g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+        def box(r):
+            x, y, bw, bh = (float(v) / ds for v in r[:4])
+            return (max(0, int(x)), max(0, int(y)), min(w, int(x + bw)), min(h, int(y + bh)))
+
+        def face_lap(r):
+            x0, y0, x1, y1 = box(r)
+            if x1 - x0 < 8 or y1 - y0 < 8:
+                return float("nan")
+            return math.log1p(float(cv2.Laplacian(g[y0:y1, x0:x1], cv2.CV_32F).var()))
+
+        # --- extraneous people -------------------------------------------------------
+        others = [r for r in faces[1:] if float(r[2]) / ds >= OTHER_MIN_REL * mw]
+        out["other_faces"] = float(len(others))
+        out["other_face_max_rel"] = max((float(r[2]) / ds / mw for r in others), default=0.0)
+        cen = 0
+        for r in others:
+            ocx = (float(r[0]) + float(r[2]) / 2) / dw
+            ocy = (float(r[1]) + float(r[3]) / 2) / dh
+            cen += int(0.2 <= ocx <= 0.8 and 0.2 <= ocy <= 0.8)
+        out["other_faces_central"] = float(cen)
+        main_lap = face_lap(f)
+        if others and np.isfinite(main_lap) and main_lap > 0:
+            ol = [v for v in (face_lap(r) for r in others) if np.isfinite(v)]
+            out["other_face_sharp_rel"] = max(ol) / main_lap if ol else 0.0
+        else:
+            out["other_face_sharp_rel"] = 0.0
+
+        # --- foreground occluder proxy -----------------------------------------------
+        # Local sharpness map = Gaussian-smoothed |Laplacian|. Reference = its mean over the
+        # sharper YuNet eye patch. A face that is itself in focus has its eyes among the
+        # sharpest things in the box, so few px exceed OCC_K x the eye level; a sharp prop
+        # (stick, hand, hair strand, mic) in front of a soft face does.
+        # The box (+15% pad) is first resampled so the face is OCC_W px wide: at native half
+        # res the Laplacian of a dark, soft face is pure sensor noise (eye level ~ median of
+        # the box on _NJS2637), so nothing could stand out. Measured on the 2025-05-17
+        # _NJS2636-2642 burst: stick frame 2637 0.018, sharp frames 2641/2642 0.004/0.006,
+        # soft clean frames 2639/2640 0.000/0.002. Weak separation -- it is a proxy.
+        x0, y0, x1, y1 = box(f)
+        if x1 - x0 >= 16 and y1 - y0 >= 16:
+            pad = int(0.15 * mw)
+            X0, Y0 = max(0, x0 - pad), max(0, y0 - pad)
+            X1, Y1 = min(w, x1 + pad), min(h, y1 + pad)
+            S = OCC_W / mw
+            sub = cv2.resize(g[Y0:Y1, X0:X1], (max(8, int((X1 - X0) * S)), max(8, int((Y1 - Y0) * S))),
+                             interpolation=cv2.INTER_AREA if S < 1 else cv2.INTER_LINEAR)
+            E = cv2.GaussianBlur(np.abs(cv2.Laplacian(sub, cv2.CV_32F)), (0, 0), 3.0)
+            r = int(OCC_W * 0.12)
+            eye_lv = []
+            for k in (0, 1):
+                ex = int((float(f[4 + 2 * k]) / ds - X0) * S)
+                ey = int((float(f[5 + 2 * k]) / ds - Y0) * S)
+                p = E[max(0, ey - r): ey + r, max(0, ex - r): ex + r]
+                if p.size >= 64:
+                    eye_lv.append(float(p.mean()))
+            inner = E[int((y0 - Y0) * S): int((y1 - Y0) * S), int((x0 - X0) * S): int((x1 - X0) * S)]
+            if eye_lv and max(eye_lv) > 1e-6 and inner.size:
+                out["occluder_frac"] = float((inner > OCC_K * max(eye_lv)).mean())
+
+        # --- gaze / pose / eyes (big faces only) -------------------------------------
+        if mw * 2.0 >= LM_MIN_FACE_PX:
+            out.update(_landmarks(rgb, f, ds))
+        out["t_content_f"] = time.time() - t0
+        return pid, out, None
+    except Exception as e:
+        return pid, {"content_v": 0.0, "t_content_f": time.time() - t0}, f"{type(e).__name__}: {e}"
+
+
+# ===========================================================================
 # iqa stage -- GPU, main process
 # ===========================================================================
 
@@ -286,13 +529,56 @@ class IQA:
 # driver
 # ===========================================================================
 
+def run_content(con, where, params, lim, workers):
+    """content stage: own process pool (mediapipe per worker), resumable on content_v."""
+    from concurrent.futures import as_completed
+    work = list(con.execute(
+        f"""SELECT p.id, p.src_path FROM photos p LEFT JOIN features f ON f.id=p.id
+            WHERE {where} AND f.content_v IS NULL ORDER BY p.id{lim}""", params))
+    print(f"features: content {len(work)} to do ({workers} workers)")
+    if not work:
+        return 0
+    t0 = time.time()
+    ok = err = since = 0
+    tsum = 0.0
+    ex = ProcessPoolExecutor(workers, initializer=_init_content_worker,
+                             initargs=(find_yunet(), find_landmarker()))
+    try:
+        futs = [ex.submit(_content_worker, w) for w in work]
+        for fu in as_completed(futs):
+            pid, vals, e = fu.result()
+            upsert(con, pid, vals)
+            since += 1
+            if e:
+                err += 1
+                print(f"  content FAIL {pid}: {e}")
+            else:
+                ok += 1
+                tsum += vals.get("t_content_f", 0.0)
+                if ok % 200 == 0:
+                    print(f"  content {ok}/{len(work)}  {time.time()-t0:.0f}s", flush=True)
+            if since >= COMMIT_EVERY:
+                con.commit()
+                since = 0
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True)
+        con.commit()
+    el = time.time() - t0
+    print("-" * 70)
+    print(f"content: {ok} ok, {err} failed, wall {el:.0f}s -> {ok/max(el,1e-9):.2f} img/s"
+          f"  (mean {1000*tsum/max(ok,1):.0f} ms/img per worker, incl. half decode)")
+    con.close()
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="component features for the AL ranker")
     ap.add_argument("--cache", required=True, help="dir holding rawscreener's index.sqlite")
     ap.add_argument("--shoot", default=None)
     ap.add_argument("--limit", type=int, default=None, help="max rows per stage")
     ap.add_argument("--workers", type=int, default=6, help="half-decode processes")
-    ap.add_argument("--stage", choices=["all", "iqa", "half"], default="all")
+    ap.add_argument("--stage", choices=["all", "iqa", "half", "content"], default="all",
+                    help="all = iqa + half; content runs only when asked for explicitly")
     a = ap.parse_args(argv)
 
     db = os.path.join(a.cache, "index.sqlite")
@@ -308,6 +594,8 @@ def main(argv=None):
         where += " AND p.shoot=?"
         params.append(a.shoot)
     lim = f" LIMIT {int(a.limit)}" if a.limit else ""
+    if a.stage == "content":
+        return run_content(con, where, params, lim, a.workers)
     iqa_work = half_work = []
     if a.stage in ("all", "iqa"):
         iqa_work = list(con.execute(
