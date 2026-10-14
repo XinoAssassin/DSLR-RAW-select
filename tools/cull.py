@@ -378,6 +378,9 @@ def cmd_run(con, args):
     only_focus(rows, res)
     stars, suggest, qual, deletable = model_stars(res, rows)
     catof = {r["id"]: r["cat"] for r in rows}
+    # remember the thresholds, so a re-cull from the viewer (K) uses the same ones
+    con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('cull_args', ?)", (json.dumps(
+        {"focus_ratio": args.focus_ratio, "blink": args.blink, "sim": args.sim, "measure": args.measure}),))
     con.executemany("""INSERT OR REPLACE INTO cull(id,verdict,reasons,grp,focus,ts,stars,suggest,scene,quality,deletable,category)
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     [(i, v, rs, g, f, now, stars[i], suggest.get(i), scenes[i], qual[i], deletable[i], catof[i])
@@ -570,6 +573,14 @@ def cmd_tune(con, args):
         share = np.mean([v[0] == "choose" for v in Vs.values()])
         print(f"  sim {sim:.2f}: too-similar pairs grouped {tr}/{len(ties)}, decided pairs grouped "
               f"{fd}/{len(dec)}, frames in choose-groups {share:.0%}")
+
+
+def last_args(con):
+    """CLI flags of the last `run` on this index (default thresholds if it never ran)."""
+    r = con.execute("SELECT v FROM meta WHERE k='cull_args'").fetchone()
+    a = json.loads(r[0]) if r else {}
+    return ["--focus-ratio", str(a.get("focus_ratio", FOCUS_RATIO)), "--blink", str(a.get("blink", BLINK_T)),
+            "--sim", str(a.get("sim", SIM_T)), "--measure", a.get("measure", FOCUS_MEASURE)]
 
 
 def main(argv=None):

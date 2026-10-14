@@ -153,9 +153,10 @@ class Store:
                          ON CONFLICT(id) DO UPDATE SET cat=excluded.cat, manual=1""",
                       [(r[0], cat, cat) for r in rows])
         c.commit()
+        flags = cull.last_args(c)      # same thresholds as the last cull run, not the defaults
         c.close()
         if rows:
-            cull.main(["--cache", os.path.dirname(self.db), "run", "--shoot", rows[0][1]])
+            cull.main(["--cache", os.path.dirname(self.db), "run", "--shoot", rows[0][1]] + flags)
         return len(rows)
 
     def personal_fit(self):
