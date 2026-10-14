@@ -143,6 +143,9 @@ def connect(cache_dir: str) -> sqlite3.Connection:
     db = os.path.join(cache_dir, "index.sqlite")
     con = sqlite3.connect(db, timeout=60)
     con.executescript(SCHEMA)
+    have = {r[1] for r in con.execute("PRAGMA table_info(photos)")}
+    if "prev_cs" not in have:      # colour space of the embedded preview (see preview_colorspace)
+        con.execute("ALTER TABLE photos ADD COLUMN prev_cs TEXT")
     con.execute("PRAGMA journal_mode=WAL")
     con.commit()
     return con
@@ -358,6 +361,110 @@ def index_from_catalog(con, catalog, cache_dir, src_root, year_prefix=None, limi
 
 
 # ===========================================================================
+# colour management
+# ===========================================================================
+# The embedded JPEGs carry NO ICC profile and no EXIF colour-space tag; the RAW's own TIFF
+# header says what they are. Measured on this library: Lightroom DNG previews are sRGB
+# (DNG PreviewColorSpace = 2, 28 shoots); the A7R3 ARWs of 2025 are Adobe RGB (EXIF ColorSpace
+# = uncalibrated + Interop "R03", 9 of 10 shoots). Shown or scored as if sRGB, Adobe RGB
+# previews look desaturated and do not match rawpy's sRGB decodes. Adobe RGB previews are
+# therefore cached converted to sRGB; the original embedded JPEG is kept beside them.
+
+def _tiff_tags(buf):
+    if buf[:2] == b"II":
+        e = "<"
+    elif buf[:2] == b"MM":
+        e = ">"
+    else:
+        return {}
+    out, seen = {}, set()
+
+    def ifd(off, depth=0):
+        if off in seen or off <= 0 or off + 2 > len(buf) or depth > 6:
+            return
+        seen.add(off)
+        n = struct.unpack(e + "H", buf[off:off + 2])[0]
+        for k in range(n):
+            q = off + 2 + 12 * k
+            if q + 12 > len(buf):
+                return
+            tag, typ, cnt = struct.unpack(e + "HHI", buf[q:q + 8])
+            raw = buf[q + 8:q + 12]
+            if typ == 3:
+                val = struct.unpack(e + "H", raw[:2])[0]
+            elif typ in (2, 7) and cnt <= 4:
+                val = raw[:cnt].rstrip(b"\0").decode("latin1", "replace")
+            else:
+                val = struct.unpack(e + "I", raw)[0]
+            out.setdefault(tag, val)
+            if tag in (0x8769, 0xA005) and typ in (4, 13):
+                ifd(val, depth + 1)
+            elif tag == 0x14A and typ in (4, 13):            # DNG SubIFDs
+                if cnt == 1:
+                    ifd(val, depth + 1)
+                else:
+                    for j in range(cnt):
+                        if val + 4 * j + 4 <= len(buf):
+                            ifd(struct.unpack(e + "I", buf[val + 4 * j:val + 4 * j + 4])[0], depth + 1)
+        nx = off + 2 + 12 * n
+        if nx + 4 <= len(buf):
+            ifd(struct.unpack(e + "I", buf[nx:nx + 4])[0], depth + 1)
+
+    ifd(struct.unpack(e + "I", buf[4:8])[0])
+    return out
+
+
+def preview_colorspace(path, head_bytes=DNG_HEAD_BYTES):
+    """'sRGB' | 'AdobeRGB' | 'ProPhoto' | 'unknown' -- header-only."""
+    try:
+        with open(path, "rb") as fh:
+            t = _tiff_tags(fh.read(head_bytes))
+    except OSError:
+        return "unknown"
+    if path.lower().endswith(".dng"):
+        return {2: "sRGB", 3: "AdobeRGB", 4: "ProPhoto"}.get(t.get(0xC71A), "unknown")
+    cs, inter = t.get(0xA001), t.get(1)
+    if cs == 1:
+        return "sRGB"
+    if cs == 0xFFFF and isinstance(inter, str) and inter.startswith("R03"):
+        return "AdobeRGB"
+    return "unknown"
+
+
+# Adobe RGB (1998) -> sRGB, both D65: decode (gamma 563/256) -> linear -> XYZ -> linear sRGB
+_ADOBE_TO_SRGB = None
+
+
+def adobergb_to_srgb(bgr):
+    """uint8 BGR Adobe RGB -> uint8 BGR sRGB (out-of-gamut colours clipped)."""
+    import numpy as np
+    global _ADOBE_TO_SRGB
+    if _ADOBE_TO_SRGB is None:
+        a2x = np.array([[0.5767309, 0.1855540, 0.1881852],
+                        [0.2973769, 0.6273491, 0.0752741],
+                        [0.0270343, 0.0706872, 0.9911085]])
+        x2s = np.array([[3.2404542, -1.5371385, -0.4985314],
+                        [-0.9692660, 1.8760108, 0.0415560],
+                        [0.0556434, -0.2040259, 1.0572252]])
+        lut = (np.arange(256) / 255.0) ** (563.0 / 256.0)
+        _ADOBE_TO_SRGB = (lut.astype(np.float32), (x2s @ a2x).astype(np.float32))
+    lut, m = _ADOBE_TO_SRGB
+    rgb = lut[bgr[..., ::-1]]                         # linear Adobe RGB, RGB order
+    lin = np.clip(rgb @ m.T, 0.0, 1.0)
+    enc = np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
+    return (enc * 255.0 + 0.5).astype(np.uint8)[..., ::-1].copy()
+
+
+def _write_srgb_copy(src_jpg, dst_jpg):
+    import cv2
+    img = cv2.imread(src_jpg, cv2.IMREAD_COLOR)
+    out = adobergb_to_srgb(img)
+    tmp = dst_jpg + ".part.jpg"
+    cv2.imwrite(tmp, out, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    os.replace(tmp, dst_jpg)
+
+
+# ===========================================================================
 # S2/S1 -- preview extraction + cache
 # ===========================================================================
 
@@ -376,7 +483,13 @@ def _preview_worker(args):
             with open(tmp, "wb") as fh:
                 fh.write(seg)
             os.replace(tmp, cpath)
-        return {"id": pid, "prev_cache": cpath, "prev_w": dims[0], "prev_h": dims[1],
+        cs = preview_colorspace(src)
+        if cs == "AdobeRGB":                # cache an sRGB copy; every reader then sees sRGB
+            spath = os.path.join(cache_dir, f"{sha}_srgb.jpg")
+            if not os.path.exists(spath):
+                _write_srgb_copy(cpath, spath)
+            cpath = spath
+        return {"id": pid, "prev_cache": cpath, "prev_cs": cs, "prev_w": dims[0], "prev_h": dims[1],
                 "prev_bytes": len(seg), "head_read": nb, "orient": flip,
                 "orient_src": "libraw", "t_preview": time.time() - t0,
                 "cache_dir": cache_dir}
@@ -403,6 +516,7 @@ def cmd_preview(con, cache_dir, limit, workers):
                 err += 1
                 print(f"  FAIL {r['id']}: {r['err']}")
                 continue
+            con.execute("UPDATE photos SET prev_cs=? WHERE id=?", (r.get("prev_cs"), r["id"]))
             con.execute("""UPDATE photos SET prev_cache=?,prev_w=?,prev_h=?,prev_bytes=?,
                              head_read=?,orient=?,orient_src=?,t_preview=? WHERE id=?""",
                         (r["prev_cache"], r["prev_w"], r["prev_h"], r["prev_bytes"],
@@ -423,6 +537,37 @@ def cmd_preview(con, cache_dir, limit, workers):
           f"(vs 81.7 MB full file = {81.7e6/max(1,sorted(heads)[len(heads)//2]):.0f}x less I/O)")
     print(f"    preview dims  {dims}")
     return done
+
+
+def cmd_colorspace(con, cache_dir):
+    """Backfill: record each preview's colour space; for Adobe RGB previews cache an sRGB copy,
+    point prev_cache at it, and clear everything computed from the old pixels (preview CV,
+    embeddings, preview IQA here; features.topiq_nr/musiq/clipiqa so features.py --stage iqa
+    recomputes). Half-size features come from rawpy's sRGB decode and are unaffected."""
+    rows = list(con.execute("SELECT id, src_path, prev_cache FROM photos WHERE prev_cache IS NOT NULL AND prev_cs IS NULL"))
+    print(f"colorspace: {len(rows)} previews to classify")
+    has_feat = con.execute("SELECT name FROM sqlite_master WHERE name='features'").fetchone() is not None
+    t0, n_conv, counts = time.time(), 0, {}
+    for k, (pid, src, cpath) in enumerate(rows, 1):
+        cs = preview_colorspace(src)
+        counts[cs] = counts.get(cs, 0) + 1
+        if cs == "AdobeRGB" and not cpath.endswith("_srgb.jpg"):
+            spath = cpath[:-4] + "_srgb.jpg"
+            if not os.path.exists(spath):
+                _write_srgb_copy(cpath, spath)
+            con.execute("""UPDATE photos SET prev_cache=?, lapvar_prev=NULL, clip_hi_prev=NULL, clip_lo_prev=NULL,
+                           mean_prev=NULL, cv_reject=0, emb=NULL, iqa_prev=NULL, aes_prev=NULL WHERE id=?""", (spath, pid))
+            if has_feat:
+                con.execute("UPDATE features SET topiq_nr=NULL, musiq=NULL, clipiqa=NULL WHERE id=?", (pid,))
+            n_conv += 1
+        con.execute("UPDATE photos SET prev_cs=? WHERE id=?", (cs, pid))
+        if k % 200 == 0:
+            con.commit()
+            print(f"  {k}/{len(rows)}  {time.time()-t0:.0f}s")
+    con.commit()
+    print(f"colorspace: {counts}; converted {n_conv} Adobe RGB previews to sRGB in {time.time()-t0:.0f}s")
+    if n_conv:
+        print("colorspace: now re-run: rawscreener cv / embed / score wide, features.py --stage iqa, cull.py run")
 
 
 def load_preview(con, pid, rotate=True):
@@ -966,6 +1111,7 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=None)
 
     sub.add_parser("cv", help="S3: Laplacian variance + clipping")
+    sub.add_parser("colorspace", help="record preview colour spaces; convert Adobe RGB previews to sRGB")
 
     p = sub.add_parser("embed", help="S4: DINOv2-S embeddings")
     p.add_argument("--limit", type=int, default=None)
@@ -1008,6 +1154,8 @@ def main(argv=None):
         index_from_catalog(con, a.catalog, a.cache, a.src, a.shoot, a.limit)
     elif a.cmd == "preview":
         cmd_preview(con, a.cache, a.limit, a.workers)
+    elif a.cmd == "colorspace":
+        cmd_colorspace(con, a.cache)
     elif a.cmd == "cv":
         cmd_cv(con, a.cache, a.workers)
     elif a.cmd == "embed":
