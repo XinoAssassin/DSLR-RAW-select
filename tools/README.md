@@ -198,6 +198,16 @@ Exports: your picks, or the delete list (your rejects + suggestions you did not 
 plain file paths; the delete list names **both** files of an ARW/DNG twin, the others name the
 catalog identity (the DNG). Your marks live only in the index (table `marks`).
 
+**Second-camera shoots.** When you are not the main photographer, the subjects look at someone
+else, so downcast, averted or posed-closed eyes are normal. Per shoot:
+
+```bash
+$PY tools/cull.py --cache C opt --shoot 2026-10-18 --ignore-eyes on   # then: cull.py run --shoot ...
+```
+
+turns off the closed-eyes reject, the "eyes?" check and the eye-patch focus gate for that shoot,
+and the viewer drops "eyes open" / "gaze to camera" from its breakdown. Other shoots are unaffected.
+
 **Focus / exposure QC** (`tools/qc.py`, per shoot, after `features.py` incl. `content` and
 `cull.py`). Flags portrait frames whose subject is out of focus or badly exposed, into table
 `qc`; it never suggests deletes.
