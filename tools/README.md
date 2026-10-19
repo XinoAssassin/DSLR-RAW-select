@@ -198,6 +198,26 @@ Exports: your picks, or the delete list (your rejects + suggestions you did not 
 plain file paths; the delete list names **both** files of an ARW/DNG twin, the others name the
 catalog identity (the DNG). Your marks live only in the index (table `marks`).
 
+**Focus / exposure QC** (`tools/qc.py`, per shoot, after `features.py` incl. `content` and
+`cull.py`). Flags portrait frames whose subject is out of focus or badly exposed, into table
+`qc`; it never suggests deletes.
+
+```bash
+$PY tools/qc.py --cache C run --shoot 2026-10-18 [--list C/qc_2026-10-18.txt]
+```
+
+| Flag | Rule |
+|---|---|
+| 🔍 focus | largest face ≤ 0.30× as sharp as the **same face** in a same-shot sibling (same place ±0.08, size 0.8–1.25×, detection ≥ 0.85, look-alike thumbnail) |
+| 🔍? focus? | 0.30–0.45×, or no sibling with that face and the face is far softer than faces of its size in the shoot (z ≤ −2) |
+| ☀ exposure | frame **and** face both ≥ 0.7 stop off their same-shot siblings, same direction |
+| ☀? exposure? | either ≥ 1 stop off, or ≥ 10% of the inner face clipped white |
+
+Exposure is read from the camera preview, not the half decode (rawpy auto-brightens it).
+In the viewer: the icon on the thumbnail (hover for the reason), the reason under the rating, a
+*focus / exposure flags only* filter, and *export focus/exposure list* (tab-separated: kind,
+name, path, reason). Calibrated by eye on one shoot — provisional.
+
 **Breakdown panel.** Under each frame's rating: technical (topiq_nr + musiq), aesthetic
 (NIMA + LAION), sharpness and face sharpness (shoot percentiles), exposure (penalised for blown
 highlights and for being off the shoot's brightness), and for faces >= 250 px eyes open and gaze
