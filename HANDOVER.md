@@ -624,3 +624,30 @@ Before → after the re-run (same rules): scenes 549 → 542, groups 258 → 261
 category heuristic cannot be re-scored (the `persons` rows of the 455 twins were cleared and the
 shelved stage was not re-run).
 
+### 8.11 Focus / exposure QC on a new portrait shoot (2026-10-19)
+
+Shoot `2026-10-18` (1,317 ARW, a couple/wedding portrait session; in `D:awscreen_al`). Ran the
+whole pipeline. CLIP called 866 frames documentary — posed couple portraits match its "group /
+event" prompts and there is no couple prompt — so the shoot was set to portrait by hand
+(`category.manual`), as the user shot it. Portrait cull: 12 rejects, 210 groups, 178 suggested
+deletes (14%).
+
+The user asked for frames with bad focus or exposure. The existing rules were too weak for that:
+the sharpest-tile focus rule misses a soft face over a sharp dress or background, and the exposure
+rule reads the auto-brightened half decode (§8.10). `tools/qc.py` was calibrated by eye at 1:1 on
+this shoot (**provisional, one shoot**):
+
+- **Face sharpness vs siblings** only works against the *same face*. Matching by position and size
+  alone compared bride with groom in close couple shots and sky with "faces"; adding a confident
+  detection and a look-alike thumbnail (corr ≥ 0.6) fixed both. At ≤ 0.30× nearly all flagged faces
+  were visibly softer; 0.30–0.45× about half.
+- **Absolute face softness** (residual of face Laplacian on log face size, robust z) catches bursts
+  that are soft throughout, but also intentional foreground blur and false face boxes: only a look.
+- **Exposure:** frame brightness vs siblings alone was mostly reframing (more sky, a dark sofa),
+  face brightness alone mostly the face turning out of the light; requiring both (≥ 0.7 stop, same
+  sign) left 5 frames, all visibly off. Face-box clipping fired on the window behind the head in a
+  high-key set until restricted to the inner 60% of the box.
+
+Result: 144 of 1,317 flagged (11%): focus 44, exposure 5, focus? 87, exposure? 8. The user has
+not reviewed them yet; the flags are not deletes.
+
