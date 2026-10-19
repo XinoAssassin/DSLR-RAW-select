@@ -626,7 +626,8 @@ shelved stage was not re-run).
 
 ### 8.11 Focus / exposure QC on a new portrait shoot (2026-10-19)
 
-Shoot `2026-10-18` (1,317 ARW, a couple/wedding portrait session; in `D:awscreen_al`). Ran the
+Shoot `2026-10-18` (1,317 ARW, a couple/wedding portrait session; in `D:
+awscreen_al`). Ran the
 whole pipeline. CLIP called 866 frames documentary — posed couple portraits match its "group /
 event" prompts and there is no couple prompt — so the shoot was set to portrait by hand
 (`category.manual`), as the user shot it. Portrait cull: 12 rejects, 210 groups, 178 suggested
@@ -650,4 +651,10 @@ this shoot (**provisional, one shoot**):
 
 Result: 144 of 1,317 flagged (11%): focus 44, exposure 5, focus? 87, exposure? 8. The user has
 not reviewed them yet; the flags are not deletes.
+
+The user was the **second camera** on this shoot, so subjects rarely look into the lens. All 7
+"eyes" rejects were checked at 1:1: downcast or averted eyes and posed lowered lids (blink
+0.61–0.67), not accidental blinks. `cull.py opt --ignore-eyes on` now switches the eye rules off per
+shoot; for 2026-10-18: rejects 12 → 5 (focus only), suggested deletes 178 → 173. The QC flags do
+not use eyes or gaze and are unchanged (144).
 
