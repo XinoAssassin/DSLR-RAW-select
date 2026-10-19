@@ -45,6 +45,7 @@ import rawscreener as rs  # noqa: E402
 import iccprofiles  # noqa: E402
 import personal  # noqa: E402
 import qc  # noqa: E402
+import cull  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS marks (
@@ -99,7 +100,7 @@ class Store:
                               FROM photos p JOIN cull k ON k.id=p.id LEFT JOIN marks m ON m.id=p.id
                               LEFT JOIN personal ps ON ps.id=p.id LEFT JOIN qc ON qc.id=p.id
                              WHERE p.shoot=? ORDER BY p.capture_time, p.base""", (shoot,)).fetchall()
-        sub = breakdown(c, shoot)
+        sub = breakdown(c, shoot, eyes=cull.shoot_opt(c, shoot, "ignore_eyes") != "1")
         c.close()
         out, idx = [], {}
         for r in rows:
@@ -342,7 +343,7 @@ def _pct(vals):
     return {i: round(100 * k / n) for k, (i, _) in enumerate(items)}
 
 
-def breakdown(c, shoot):
+def breakdown(c, shoot, eyes=True):
     """Display-only sub-scores (0-100) per frame; they do NOT change the stars. Measured against
     the user's random test pairs, none of them beats the main score on its own (aesthetic and
     portrait measures were at chance) -- they explain a rating, they do not improve it."""
@@ -370,7 +371,7 @@ def breakdown(c, shoot):
         if r["clip_hi_half"] is not None and r["mean_half"] and med:
             stops = abs(math.log2(r["mean_half"] / med))
             d["exposure"] = round(100 * (1 - min(1.0, 3 * r["clip_hi_half"])) * (1 - min(1.0, stops / 2)))
-        if (r["face_max_px"] or 0) >= 250 and r["lm_fit"] == 1:
+        if eyes and (r["face_max_px"] or 0) >= 250 and r["lm_fit"] == 1:    # off for ignore_eyes shoots
             if r["blink"] is not None:
                 d["eyes open"] = round(100 * (1 - min(1.0, r["blink"])))
             if r["gaze_offcenter"] is not None:
