@@ -44,6 +44,7 @@ sys.path.insert(0, HERE)
 import rawscreener as rs  # noqa: E402
 import iccprofiles  # noqa: E402
 import personal  # noqa: E402
+import qc  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS marks (
@@ -64,6 +65,7 @@ class Store:
         c = self.con()
         c.executescript(SCHEMA)
         c.executescript(personal.SCHEMA)
+        c.executescript(qc.SCHEMA)            # focus / exposure flags (tools/qc.py); empty until it runs
         personal.ensure_marks_source(c)
         if not c.execute("SELECT name FROM sqlite_master WHERE name='cull'").fetchone():
             sys.exit("no cull results in this index; run tools/cull.py --cache ... run first")
@@ -93,9 +95,9 @@ class Store:
                                    k.verdict, k.reasons, k.grp, k.focus, k.stars, k.suggest,
                                    k.quality, COALESCE(k.deletable,0) deletable, COALESCE(k.category,'uncategorised') category,
                                    COALESCE(m.pick,0) pick, m.stars mystars, m.id IS NOT NULL marked,
-                                   ps.score personal
+                                   ps.score personal, qc.kind qc, qc.reasons qc_why
                               FROM photos p JOIN cull k ON k.id=p.id LEFT JOIN marks m ON m.id=p.id
-                              LEFT JOIN personal ps ON ps.id=p.id
+                              LEFT JOIN personal ps ON ps.id=p.id LEFT JOIN qc ON qc.id=p.id
                              WHERE p.shoot=? ORDER BY p.capture_time, p.base""", (shoot,)).fetchall()
         sub = breakdown(c, shoot)
         c.close()
@@ -192,13 +194,21 @@ class Store:
         return st
 
     def export(self, shoot, kind="picks"):
-        """File paths for kind = picks | rejects | stars4 (your rating >= 4) | delete.
+        """File paths for kind = picks | rejects | stars4 (your rating >= 4) | delete | qc.
+        qc = frames tools/qc.py flagged for focus or exposure, with the kind and the reason.
         picks/rejects/stars4 list the catalog identity (the DNG when an ARW/DNG twin exists);
         the delete list names BOTH files of a twin -- deleting only the DNG would leave the ARW."""
         cond = {"picks": "m.pick = 1", "rejects": "m.pick = -1", "stars4": "m.stars >= 4",
                 # your rejects + model suggestions you did not override (no mark at all)
                 "delete": "(m.pick = -1 OR (m.id IS NULL AND k.deletable = 1))"}.get(kind, "m.pick = 1")
         c = self.con()
+        if kind == "qc":
+            rows = [f"{k}\t{b}\t{pth}\t{why}" for k, b, pth, why in c.execute(
+                """SELECT q.kind, p.base, COALESCE(p.target_path, p.src_path), q.reasons FROM qc q JOIN photos p ON p.id=q.id
+                    WHERE p.shoot=? ORDER BY CASE q.kind WHEN 'focus' THEN 0 WHEN 'exposure' THEN 1
+                    WHEN 'focus?' THEN 2 ELSE 3 END, p.capture_time""", (shoot,))]
+            c.close()
+            return rows
         rows = []
         for ident, dng, arw in c.execute(
             f"""SELECT COALESCE(p.target_path, p.src_path), p.dng_path, p.arw_path
@@ -408,7 +418,8 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>rawscreener v
 <option value="documentary">documentary / street (focus only)</option><option value="landscape">landscape (focus only)</option></select>
 <label><input type="checkbox" id="hiderej"> hide deletable</label>
 <label><input type="checkbox" id="onlygrp"> groups only</label>
-<button id="exp">export picks</button><button id="expd">export delete list</button><button id="pfit">train personal score</button><span id="pstat" style="color:#999"></span><span id="stat"></span>
+<label><input type="checkbox" id="onlyqc"> focus / exposure flags only</label>
+<button id="exp">export picks</button><button id="expd">export delete list</button><button id="expq">export focus/exposure list</button><button id="pfit">train personal score</button><span id="pstat" style="color:#999"></span><span id="stat"></span>
 <a href="/colortest" target="_blank" style="color:#8ab">colour test</a> <span id="help">&larr;&rarr; frame &uarr;&darr; scene &middot; P pick X reject U clear 0-5 stars &middot; A accept model deletes &middot; Z/click zoom C compare G next group F filter K category</span></div>
 <div id="main"><div id="side"></div><div id="view">
 <div id="stage"><img id="big"><div id="badge"></div><div id="zoom"><div><img id="z1"><div id="z1t"></div></div><div><img id="z2"><div id="z2t"></div></div></div></div>
@@ -425,7 +436,8 @@ function score(f){return f.quality==null?'':Math.round(f.quality*100)}
 function breakdownHtml(f){const s=f.sub||{};const k=Object.keys(s);if(!k.length)return '';
  return '<div class=bd title="explanation only - does not change the stars">'+k.map(n=>`<span>${n}</span><span class=bar><i style="width:${s[n]}%"></i></span><span>${s[n]}</span>`).join('')+'</div>'}
 async function j(u,o){return (await fetch(u,o)).json()}
-function visible(b){return b.frames.filter(f=>!($('hiderej').checked&&f.deletable&&f.pick!==1))}
+const QCICON={'focus':'🔍','focus?':'🔍?','exposure':'☀','exposure?':'☀?'};
+function visible(b){return b.frames.filter(f=>!($('hiderej').checked&&f.deletable&&f.pick!==1)&&(!$('onlyqc').checked||f.qc))}
 const CATICON={portrait:'👤',documentary:'📰',landscape:'🏞',uncategorised:'❔'};
 function sceneCat(b){const c={};b.frames.forEach(f=>c[f.category]=(c[f.category]||0)+1);return Object.keys(c).sort((x,y)=>c[y]-c[x])[0]}
 function vbursts(){const want=$('cat').value;return bursts.filter(b=>visible(b).length&&(!want||sceneCat(b)===want)&&(!$('onlygrp').checked||b.frames.some(f=>f.verdict==='choose')))}
@@ -435,12 +447,12 @@ async function loadBursts(){localStorage.setItem('shoot',$('shoot').value);burst
 function cur(){const vb=vbursts();if(!vb.length)return null;bi=Math.max(0,Math.min(bi,vb.length-1));const fr=visible(vb[bi]);fi=Math.max(0,Math.min(fi,fr.length-1));return {vb,b:vb[bi],fr,f:fr[fi]}}
 function render(){const c=cur();if(!c){$('side').innerHTML='';$('strip').innerHTML='';$('big').src='';$('badge').innerHTML='nothing to show';return}
  $('side').innerHTML=c.vb.map((b,i)=>{const n=b.frames.length,r=b.frames.filter(f=>f.deletable).length,g=new Set(b.frames.filter(f=>f.grp).map(f=>f.grp)).size,p=b.frames.filter(f=>f.pick===1).length;
-  return `<div class="b ${i===bi?'cur':''}" onclick="bi=${i};fi=0;render()">${CATICON[sceneCat(b)]||''} ${b.burst.split('#')[1]||b.burst}<br><small>${n} frame${n>1?'s':''}${g?' · '+g+' group'+(g>1?'s':''):''}${r?' · 🗑'+r:''}${p?' · <span class=mine>'+p+' picked</span>':''}</small></div>`}).join('');
+  return `<div class="b ${i===bi?'cur':''}" onclick="bi=${i};fi=0;render()">${CATICON[sceneCat(b)]||''} ${b.burst.split('#')[1]||b.burst}<br><small>${n} frame${n>1?'s':''}${g?' · '+g+' group'+(g>1?'s':''):''}${r?' · 🗑'+r:''}${b.frames.some(f=>f.qc)?' · 🔍☀'+b.frames.filter(f=>f.qc).length:''}${p?' · <span class=mine>'+p+' picked</span>':''}</small></div>`}).join('');
  const gid={};c.b.frames.forEach(f=>{if(f.grp&&!(f.grp in gid))gid[f.grp]=Object.keys(gid).length%4});
- $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=${TW}"><span class="s"><span class="star">${stars(f.stars)}</span> ${score(f)}</span><span class="m">${f.pick===1?'✅':f.pick===-1?'❌':f.deletable?'🗑':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
+ $('strip').innerHTML=c.fr.map((f,i)=>`<div class="t ${i===fi?'cur':''} ${f.verdict==='reject'?'rej':''} ${f.grp?'g'+gid[f.grp]:''}" onclick="fi=${i};render()"><img loading="lazy" src="/img/${f.id}?w=${TW}"><span class="s"><span class="star">${stars(f.stars)}</span> ${score(f)}</span><span class="m">${f.qc?'<span title="'+f.qc_why+'">'+QCICON[f.qc]+'</span>':''}${f.pick===1?'✅':f.pick===-1?'❌':f.deletable?'🗑':''}${f.mystars!=null?'<span class=mine>'+f.mystars+'</span>':''}</span></div>`).join('');
  const t=$('strip').children[fi];if(t)t.scrollIntoView({block:'nearest',inline:'center'});
  const f=c.f;$('big').src='/img/'+f.id;
- $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length} &nbsp; ${CATICON[f.category]||''} ${f.category}${f.category!=='portrait'?' <small>(only out-of-focus frames are marked)</small>':''}<br><span class=star>model: ${stars(f.stars)}</span> <b>${score(f)}</b>/100${f.personal!=null?' &nbsp; <span class=mine>personal <b>'+f.personal+'</b>/100</span>':''} &nbsp; ${modelLbl(f)}${f.quality!=null?'<br><small>score = own quality vs the rest of this shoot (top '+Math.max(1,Math.round((1-f.quality)*100))+'%)':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>`+breakdownHtml(f);
+ $('badge').innerHTML=`<b>${f.base}</b> &nbsp; ${fi+1}/${c.fr.length} &nbsp; ${CATICON[f.category]||''} ${f.category}${f.category!=='portrait'?' <small>(only out-of-focus frames are marked)</small>':''}<br><span class=star>model: ${stars(f.stars)}</span> <b>${score(f)}</b>/100${f.personal!=null?' &nbsp; <span class=mine>personal <b>'+f.personal+'</b>/100</span>':''} &nbsp; ${modelLbl(f)}${f.quality!=null?'<br><small>score = own quality vs the rest of this shoot (top '+Math.max(1,Math.round((1-f.quality)*100))+'%)':''}${f.focus!=null&&f.focus<0.999?' · focus vs same-shot best '+f.focus.toFixed(2):''}</small><br><span class=mine>you: ${f.pick===1?'PICK':f.pick===-1?'REJECT':'—'}${f.mystars!=null?' · '+f.mystars+'★':''}</span>${f.qc?'<br><b style="color:'+(f.qc.endsWith('?')?'#ffb74d':'#ff5252')+'">'+QCICON[f.qc]+' '+f.qc_why+'</b>':''}`+breakdownHtml(f);
  $('stat').textContent=`${shoots.find(s=>s.shoot===$('shoot').value)?.n||''} frames · burst ${bi+1}/${c.vb.length}`;
  if(zoomOn)showZoom()}
 function suggestionOf(c){if(!c.f.grp)return null;return c.b.frames.filter(x=>x.grp===c.f.grp).sort((a,b)=>((b.suggest??-9)-(a.suggest??-9)))[0]}
@@ -468,6 +480,8 @@ document.addEventListener('keydown',e=>{if(e.target.tagName==='SELECT'||e.ctrlKe
  e.preventDefault();render()});
 $('shoot').onchange=loadBursts;$('cat').onchange=()=>{bi=0;fi=0;render()};$('hiderej').onchange=()=>{fi=0;render()};$('onlygrp').onchange=()=>{bi=0;fi=0;render()};
 $('exp').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=picks');
+$('expq').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=qc');
+$('onlyqc').onchange=()=>{bi=0;fi=0;render()};
 $('expd').onclick=()=>window.open('/api/export?shoot='+encodeURIComponent($('shoot').value)+'&kind=delete');
 async function pstatus(){const s=await j('/api/personal');
  $('pstat').textContent=s.active?`personal score ON (test ${Math.round(s.test_acc*100)}% vs model ${Math.round(s.baseline_acc*100)}%)`:
