@@ -23,6 +23,7 @@ log, the environment gotchas, and the next steps.
 | `tools/cull.py` | **The screening step**: scenes, near-duplicate groups, focus/eyes checks, model stars, suggested deletes. |
 | `tools/category.py` | Portrait / documentary / landscape per scene (CLIP zero-shot); routes how `cull.py` treats a frame. |
 | `tools/viewer.py` | Browser viewer for review: model stars + your own marks (kept in the index only), 1:1 zoom, colour-managed. |
+| `tools/qc.py` | Focus / exposure flags for portrait shoots (same face vs siblings; exposure on the camera preview), shown in the viewer. |
 | `tools/personal.py` | Personal score learned from viewer marks; shown only once it beats the model score on the test set. |
 | `tools/iccprofiles.py` | Handmade Adobe RGB / sRGB ICC profiles for the viewer (Windows ships none that works). |
 | `tools/weak_labels.py` | Free "the user chose this" labels from the Lightroom catalog and exports, any year. |
