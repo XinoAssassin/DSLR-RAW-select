@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS cull (
   deletable INTEGER DEFAULT 0,   -- model suggests deleting: confirmed flaw, or a worse near-duplicate
   category TEXT                  -- portrait | documentary | landscape (tools/category.py) | uncategorised
 );
+CREATE TABLE IF NOT EXISTS shoot_opts (
+  shoot TEXT, k TEXT, v TEXT,    -- per-shoot switches, e.g. ignore_eyes=1 (set with `cull.py opt`)
+  PRIMARY KEY (shoot, k)
+);
 """
 
 
@@ -89,6 +93,14 @@ def ensure_schema(con):
         if col not in have:
             con.execute(f"ALTER TABLE cull ADD COLUMN {col} {typ}")
     con.commit()
+
+
+def shoot_opt(con, shoot, k):
+    """A per-shoot switch from table shoot_opts (None when unset or the table does not exist)."""
+    if not con.execute("SELECT name FROM sqlite_master WHERE name='shoot_opts'").fetchone():
+        return None
+    r = con.execute("SELECT v FROM shoot_opts WHERE shoot=? AND k=?", (shoot, k)).fetchone()
+    return r[0] if r else None
 
 
 STAR_CUTS = ((0.90, 5), (0.65, 4), (0.30, 3))   # quality percentile -> stars; below -> 2
@@ -186,10 +198,18 @@ def load(con, shoot=None):
     cats = {}
     if con.execute("SELECT name FROM sqlite_master WHERE name='category'").fetchone():
         cats = dict(con.execute("SELECT id, cat FROM category"))
+    # ignore_eyes (user, 2026-10-19): on a second-camera shoot the subjects look at the main
+    # photographer, so downcast / averted / posed-closed eyes are normal, not a flaw. Dropping
+    # the blink value switches off the eyes reject, the "eyes?" check and the eye-patch focus gate.
+    no_eyes = set()
+    if con.execute("SELECT name FROM sqlite_master WHERE name='shoot_opts'").fetchone():
+        no_eyes = {s for s, in con.execute("SELECT shoot FROM shoot_opts WHERE k='ignore_eyes' AND v='1'")}
     rows = []
     for r in con.execute(q, args):
         d = dict(zip(cols, r))
         d["cat"] = cats.get(d["id"]) or UNCAT
+        if d["shoot"] in no_eyes:
+            d["blink"] = None
         e = np.frombuffer(d["emb"], np.float32) if d["emb"] else None
         d["emb"] = e / np.linalg.norm(e) if e is not None and np.linalg.norm(e) > 0 else None
         rows.append(d)
@@ -610,6 +630,14 @@ def last_args(con):
             "--sim", str(a.get("sim", SIM_T)), "--measure", a.get("measure", FOCUS_MEASURE)]
 
 
+def cmd_opt(con, args):
+    ensure_schema(con)
+    con.execute("INSERT OR REPLACE INTO shoot_opts(shoot, k, v) VALUES(?, 'ignore_eyes', ?)",
+                (args.shoot, "1" if args.ignore_eyes == "on" else "0"))
+    con.commit()
+    print(f"cull: {args.shoot}: ignore_eyes {args.ignore_eyes}; re-run `cull.py run --shoot {args.shoot}`")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="first-pass culling: reject obvious flaws, group near-duplicates")
     ap.add_argument("--cache", required=True)
@@ -626,12 +654,16 @@ def main(argv=None):
     p.add_argument("--weak", default=None)
     p.add_argument("--portrait", action="store_true", help="only frames with a face >= 250 px")
     p.add_argument("--min-pairs", type=int, default=10)
+    p = sub.add_parser("opt", help="per-shoot switches (then re-run `run --shoot`)")
+    p.add_argument("--shoot", required=True)
+    p.add_argument("--ignore-eyes", choices=["on", "off"], required=True,
+                   help="second-camera shoot: no closed-eyes rejects or eye checks")
     p = sub.add_parser("sheet")
     p.add_argument("--shoot", required=True)
     p.add_argument("--limit", type=int, default=12)
     a = ap.parse_args(argv)
     con = sqlite3.connect(os.path.join(a.cache, "index.sqlite"), timeout=60)
-    {"run": cmd_run, "report": cmd_report, "sheet": cmd_sheet, "tune": cmd_tune}[a.cmd](con, a)
+    {"run": cmd_run, "report": cmd_report, "sheet": cmd_sheet, "tune": cmd_tune, "opt": cmd_opt}[a.cmd](con, a)
 
 
 if __name__ == "__main__":
