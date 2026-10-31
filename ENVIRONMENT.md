@@ -37,6 +37,12 @@ transformers 5.19.0 (CLIP for category.py)   accelerate 1.15.0
 opencv 5.0.0     # FaceDetectorYN (YuNet) present; CascadeClassifier gone -- nothing here uses Haar
 ```
 
+**nvJPEG** (GPU JPEG decoding, used by `rawscreener.py embed` and `category.py`) comes with the
+cu128 torchvision wheel: `torchvision.io.decode_jpeg(..., device="cuda")` works here with no extra
+package (verified 2026-10-31: 0.66 ms per 1616×1080 preview batched, vs 4.6 ms with cv2). A CPU-only
+torch silently falls back to the cv2 path — and embeddings from the two paths must not be mixed in
+one index (see tools/README.md, "GPU decoding").
+
 ### Model files the tools need (not in git)
 
 | File | Used by | Where it comes from |
