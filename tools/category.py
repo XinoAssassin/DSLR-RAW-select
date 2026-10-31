@@ -9,6 +9,10 @@ The category decides how tools/cull.py treats a frame (user, 2026-10-14):
 
 Method: CLIP ViT-B/16 zero-shot on the (sRGB) preview, best-matching prompt per category, then
 the majority category of each cull scene (one odd frame does not split a sequence).
+On CUDA the previews are decoded with nvJPEG (rawscreener.gpu_previews) and CLIP's image
+processor -- torchvision-based in transformers 5 -- runs on the GPU tensors: 5.4 -> 0.2 ms of
+preprocessing per image, same operations as on PIL input; only the JPEG decoder differs (nvJPEG vs
+libjpeg-turbo, 0.19 levels on average).
 Measured on 60 hand-labelled 2025 frames: CLIP 56/60 (93%); a person-box rule (dominant person =
 portrait) 51/60 (85%) -- it called stage talks and group photos "portrait". Stored in table
 `category`; it is a routing label, not a ranking feature.
@@ -55,14 +59,14 @@ CREATE TABLE IF NOT EXISTS category (
 """
 
 
-def run(con, batch=32):
+def run(con, batch=32, redo=False):
     import numpy as np
     import torch
     from PIL import Image
     from transformers import CLIPModel, CLIPProcessor
     con.executescript(SCHEMA)
-    todo = [r[0] for r in con.execute("""SELECT p.id FROM photos p LEFT JOIN category c ON c.id=p.id
-                                         WHERE p.prev_cache IS NOT NULL AND c.id IS NULL""")]
+    todo = list(con.execute(f"""SELECT p.id, p.prev_cache, p.orient FROM photos p LEFT JOIN category c ON c.id=p.id
+                                   WHERE p.prev_cache IS NOT NULL {"" if redo else "AND c.id IS NULL"}"""))
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     if dev == "cuda":
         torch.cuda.set_per_process_memory_fraction(0.80, 0)
@@ -78,8 +82,19 @@ def run(con, batch=32):
             tf = tf / tf.norm(dim=-1, keepdim=True)
         t0 = time.time()
         for k in range(0, len(todo), batch):
-            ids = todo[k:k + batch]
-            ims = [Image.fromarray(rs.load_preview(con, i)[..., ::-1]) for i in ids]
+            chunk = todo[k:k + batch]
+            if dev == "cuda":
+                got = rs.gpu_previews(chunk, dev)
+                ids, ims = [g[0] for g in got], [g[1] for g in got]
+            else:
+                ids, ims = [], []
+                for i, _, _ in chunk:
+                    im = rs.load_preview(con, i)
+                    if im is not None:
+                        ids.append(i)
+                        ims.append(Image.fromarray(im[..., ::-1]))
+            if not ims:
+                continue
             with torch.no_grad():
                 f = feat(model.get_image_features(**proc(images=ims, return_tensors="pt").to(dev)))
                 f = f / f.norm(dim=-1, keepdim=True)
@@ -88,11 +103,16 @@ def run(con, batch=32):
             for i, srow in zip(ids, sim):
                 best = [float(srow[owner == j].max()) for j in range(len(CATS))]
                 rows.append((i, CATS[int(np.argmax(best))], *best))
+            # a re-run (--redo) refreshes CLIP's frame label and scores; the final cat and a
+            # manual label are left to smooth()
             con.executemany("""INSERT INTO category(id, frame_cat, s_portrait, s_documentary, s_landscape)
-                               VALUES(?,?,?,?,?)""", rows)
+                               VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET frame_cat=excluded.frame_cat,
+                               s_portrait=excluded.s_portrait, s_documentary=excluded.s_documentary,
+                               s_landscape=excluded.s_landscape""", rows)
             con.commit()
             if (k // batch) % 20 == 0:
-                print(f"  {k + len(ids)}/{len(todo)}  {time.time()-t0:.0f}s", flush=True)
+                print(f"  {k + len(chunk)}/{len(todo)}  {time.time()-t0:.0f}s", flush=True)
+        print(f"category: {len(todo)} frames in {time.time()-t0:.0f}s")
     smooth(con)
 
 
@@ -116,12 +136,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="portrait / documentary / landscape categories (CLIP zero-shot)")
     ap.add_argument("--cache", required=True)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("run", help="classify new frames, then re-smooth by scene")
+    p = sub.add_parser("run", help="classify new frames, then re-smooth by scene")
+    p.add_argument("--redo", action="store_true", help="re-classify every frame (manual labels are kept)")
     sub.add_parser("smooth", help="only re-apply the scene majority (after cull.py run)")
     a = ap.parse_args(argv)
     con = sqlite3.connect(os.path.join(a.cache, "index.sqlite"), timeout=60)
     con.executescript(SCHEMA)
-    run(con) if a.cmd == "run" else smooth(con)
+    run(con, redo=a.redo) if a.cmd == "run" else smooth(con)
 
 
 if __name__ == "__main__":
