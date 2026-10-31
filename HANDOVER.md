@@ -658,3 +658,30 @@ The user was the **second camera** on this shoot, so subjects rarely look into t
 shoot; for 2026-10-18: rejects 12 → 5 (focus only), suggested deletes 178 → 173. The QC flags do
 not use eyes or gaze and are unchanged (144).
 
+### 8.12 Speed: shared RAW decode, parallel S6, nvJPEG (2026-10-31)
+
+Profiled on the 2026-10-18 shoot (1,317 frames; the whole pipeline took ~12 min). 54% of the time
+was rawpy half decodes (S6 111 s, `features half` 142 s, `content` 123 s) — the same RAW decoded up
+to three times; 28% model-bound IQA (S5 68 s, `features iqa` 125 s); embeddings and categories
+~55 s, where the CPU JPEG decode (4.1 ms) plus resize (7–11 ms) dwarfed the model (1.8 ms).
+
+- **S6** decodes finalists in a process pool while the GPU scores: 345 finalists 140 s -> 34 s,
+  all values identical.
+- **`features.py --stage all`** now runs half + content off one decode (decode = 241 ms of a
+  439 ms half / 356 ms content worker): 246 s -> 176 s, all 59 stored columns identical.
+- **nvJPEG** (torchvision, bundled): 4.6 -> 0.66 ms per preview. Used where decode dominates:
+  S4 embed 84 s -> 36 s for 4,968 previews (resize = cv2's Lanczos4 reproduced as two GPU matmuls,
+  within 1 grey level; an antialiased GPU resize moved 9% of frames between groups and was
+  rejected), category 86 s -> 19 s (CLIP's torchvision-based processor runs on GPU tensors).
+  Not used for S5 / `features iqa`: model-bound, decode < 10%.
+- **The nvJPEG caveat.** Its pixels differ from libjpeg-turbo by 0.19 levels on average (max 41 at
+  chroma edges). The CPU path is bit-reproducible (re-run: 0 changes); the GPU path gives
+  embeddings at cosine >= 0.998 to the CPU ones. Migrating `D:awscreen_al` (4,968 frames,
+  `embed --redo`, backup `index.before-nvjpeg-2026-10-31.sqlite`): scenes 739 -> 741, near-duplicate
+  groups 471 -> 463 (2% of frames in a changed group), 20 verdicts (0.4%) choose <-> keep, 4
+  deletable flags, 1 category, 1 QC flag (exposure? -> exposure). User marks and decisions
+  untouched. `meta('embed_path')` now records the path; mixing paths in one index is warned.
+
+Saving per 1,317-frame shoot: roughly S6 ~80 s + half/content ~70 s + embed/category ~40 s,
+about 3 of ~12 minutes. The remaining time is model-bound IQA and the half-size RAW decode itself.
+
