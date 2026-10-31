@@ -676,12 +676,16 @@ to three times; 28% model-bound IQA (S5 68 s, `features iqa` 125 s); embeddings 
   Not used for S5 / `features iqa`: model-bound, decode < 10%.
 - **The nvJPEG caveat.** Its pixels differ from libjpeg-turbo by 0.19 levels on average (max 41 at
   chroma edges). The CPU path is bit-reproducible (re-run: 0 changes); the GPU path gives
-  embeddings at cosine >= 0.998 to the CPU ones. Migrating `D:awscreen_al` (4,968 frames,
+  embeddings at cosine >= 0.998 to the CPU ones. Migrating `D:
+awscreen_al` (4,968 frames,
   `embed --redo`, backup `index.before-nvjpeg-2026-10-31.sqlite`): scenes 739 -> 741, near-duplicate
   groups 471 -> 463 (2% of frames in a changed group), 20 verdicts (0.4%) choose <-> keep, 4
   deletable flags, 1 category, 1 QC flag (exposure? -> exposure). User marks and decisions
   untouched. `meta('embed_path')` now records the path; mixing paths in one index is warned.
 
-Saving per 1,317-frame shoot: roughly S6 ~80 s + half/content ~70 s + embed/category ~40 s,
-about 3 of ~12 minutes. The remaining time is model-bound IQA and the half-size RAW decode itself.
+**End to end, measured** (2026-10-18, 1,317 ARW, empty cache, same machine, run one after the
+other): code before these changes (`b7efdf7`) 559 s (`rawscreener run` 267, `features` 247, cull +
+category + cull + qc 45) -> now 353 s (151, 180, 21): **37% faster, 3.4 min saved**. Same cull
+results; one QC flag differs (exposure? -> exposure). What remains is model-bound IQA and the
+half-size RAW decode itself.
 
