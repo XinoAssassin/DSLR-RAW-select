@@ -717,7 +717,92 @@ def cmd_cv(con, cache_dir, workers, limit=None):
 # S4 -- embeddings + burst grouping
 # ===========================================================================
 
-def cmd_embed(con, cache_dir, workers, limit=None, batch=16):
+# ===========================================================================
+# nvJPEG: GPU decode of cached previews (S4 embed, tools/category.py)
+# ===========================================================================
+# Measured 2026-10-31 on 1616x1080 previews: cv2 decode 4.6 ms, nvJPEG 0.66 ms batched; in S4 the
+# CPU decode + Lanczos resize was 11 of 13 ms per image (model 1.8 ms). nvJPEG's pixels differ
+# from libjpeg-turbo by 0.19 levels on average (max 41, at chroma edges), so embeddings are close
+# (cosine >= 0.998 vs the CPU path), not equal: ~0.4% of choose/keep verdicts sat close enough to
+# the 0.97 near-duplicate threshold to flip. Never mix the two paths in one index --
+# meta('embed_path') records which one made the stored embeddings.
+_TORCH_ROT = {1: -1, -1: 1, 2: 2}       # ORIENT_ROT k (cv2 sense) -> torch.rot90 k over (H, W)
+_LANCZOS = {}
+
+
+def gpu_previews(items, device="cuda"):
+    """Cached previews decoded on the GPU (nvJPEG via torchvision.io.decode_jpeg) and oriented.
+    items: [(pid, path, orient)] -> [(pid, uint8 RGB CHW tensor on device)]; unreadable files are
+    dropped. A batch nvJPEG rejects is retried file by file, a file it rejects is decoded by cv2."""
+    import torch
+    from torchvision.io import ImageReadMode, decode_jpeg
+    datas, keep = [], []
+    for pid, path, orient in items:
+        try:
+            with open(path, "rb") as fh:
+                datas.append(torch.frombuffer(bytearray(fh.read()), dtype=torch.uint8))
+            keep.append((pid, path, orient))
+        except OSError:
+            continue
+    if not datas:
+        return []
+    try:
+        imgs = decode_jpeg(datas, device=device, mode=ImageReadMode.RGB)
+    except Exception:
+        imgs = []
+        for d, (_, path, _) in zip(datas, keep):
+            try:
+                imgs.append(decode_jpeg(d, device=device, mode=ImageReadMode.RGB))
+            except Exception:
+                import cv2
+                im = cv2.imread(path, cv2.IMREAD_COLOR)
+                imgs.append(None if im is None else
+                            torch.from_numpy(im[..., ::-1].copy()).permute(2, 0, 1).to(device))
+    out = []
+    for (pid, _, orient), im in zip(keep, imgs):
+        if im is None:
+            continue
+        k = _TORCH_ROT.get(ORIENT_ROT.get(int(orient or 0)))
+        out.append((pid, torch.rot90(im, k, dims=(1, 2)) if k else im))
+    return out
+
+
+def _lanczos4_matrix(n_in, n_out, device):
+    """(n_out, n_in) weights of OpenCV's INTER_LANCZOS4: 8 taps around floor(src), the a=4 kernel
+    NOT stretched on downscale (cv2 does not antialias), weights normalised, edge index clamped.
+    Matches cv2.resize to within 1 grey level (96-98% of pixels exact; fixed-point rounding)."""
+    import math
+    import torch
+    key = (n_in, n_out, str(device))
+    if key not in _LANCZOS:
+        M = torch.zeros((n_out, n_in), dtype=torch.float64)
+        scale = n_in / n_out
+        for d in range(n_out):
+            fx = (d + 0.5) * scale - 0.5
+            sx = math.floor(fx)
+            fx -= sx
+            w = []
+            for k in range(8):
+                x = (k - 3) - fx
+                w.append(1.0 if abs(x) < 1e-12 else
+                         4 * math.sin(math.pi * x) * math.sin(math.pi * x / 4) / (math.pi * math.pi * x * x))
+            tot = sum(w)
+            for k in range(8):
+                M[d, min(max(sx - 3 + k, 0), n_in - 1)] += w[k] / tot
+        _LANCZOS[key] = M.to(device=device, dtype=torch.float32)
+    return _LANCZOS[key]
+
+
+def lanczos4_resize_gpu(img, w, h):
+    """uint8 CHW GPU tensor -> float CHW in [0, 1], as cv2.resize(INTER_LANCZOS4) to uint8 / 255."""
+    import torch
+    Ry = _lanczos4_matrix(img.shape[1], h, img.device)
+    Rx = _lanczos4_matrix(img.shape[2], w, img.device)
+    x = torch.matmul(torch.matmul(Ry, img.float()), Rx.T)
+    return x.round_().clamp_(0, 255).div_(255.0)
+
+
+def cmd_embed(con, cache_dir, workers, limit=None, batch=16, redo=False):
     """S4: DINOv2-S ViT/14 at 518 px, matching EXP 3 exactly.
 
     Measured (n=426): prev 0.877, half 0.880, full 0.879 AUC for same-shoot -- the
@@ -731,15 +816,24 @@ def cmd_embed(con, cache_dir, workers, limit=None, batch=16):
     if DEV == "cuda":
         torch.cuda.set_per_process_memory_fraction(0.80, 0)
         torch.cuda.empty_cache()
-    q = """SELECT id, prev_cache, orient FROM photos
-            WHERE prev_cache IS NOT NULL AND emb IS NULL"""
+    q = f"""SELECT id, prev_cache, orient FROM photos
+            WHERE prev_cache IS NOT NULL {"" if redo else "AND emb IS NULL"}"""
     if limit:
         q += f" LIMIT {int(limit)}"
     work = list(con.execute(q))
     if not work:
         print("S4: nothing to do")
         return 0
-    print(f"S4: {len(work)} previews on {DEV}")
+    path = "nvjpeg+lanczos4-gpu" if DEV == "cuda" else "cv2+lanczos4-cpu"
+    old = con.execute("SELECT v FROM meta WHERE k='embed_path'").fetchone()
+    others = con.execute("SELECT COUNT(*) FROM photos WHERE emb IS NOT NULL").fetchone()[0] - (len(work) if redo else 0)
+    if old and old[0] != path and others > 0:
+        print(f"S4: WARNING the stored embeddings were made with {old[0]}, this run uses {path}; "
+              f"mixing them shifts near-threshold groups -- run `embed --redo` to make them consistent")
+    elif not old and others > 0:
+        print(f"S4: WARNING {others} stored embeddings have no recorded decode path (made before "
+              f"2026-10-31 with cv2+lanczos4-cpu); run `embed --redo` to make the index consistent")
+    print(f"S4: {len(work)} previews on {DEV} ({path})")
     model = timm.create_model("vit_small_patch14_dinov2.lvd142m", pretrained=True,
                               num_classes=0).to(DEV).eval()
     mean = torch.tensor([0.485, 0.456, 0.406], device=DEV).view(1, 3, 1, 1)
@@ -751,7 +845,11 @@ def cmd_embed(con, cache_dir, workers, limit=None, batch=16):
         chunk = work[k:k + batch]
         tb = time.time()
         tens, ids = [], []
-        for pid, cpath, orient in chunk:
+        if DEV == "cuda":
+            for pid, im in gpu_previews(chunk, DEV):
+                tens.append(lanczos4_resize_gpu(im, 518, 518))
+                ids.append(pid)
+        for pid, cpath, orient in ([] if DEV == "cuda" else chunk):
             img = cv2.imread(cpath, cv2.IMREAD_COLOR)
             if img is None:
                 continue
@@ -780,7 +878,10 @@ def cmd_embed(con, cache_dir, workers, limit=None, batch=16):
         con.commit()
         if (k // batch) % 10 == 0:
             print(f"  {n}/{len(work)}  {time.time()-t0:.0f}s")
-    print(f"S4: {n} embeddings in {time.time()-t0:.0f}s")
+    if n and others <= 0:           # only when this run made every stored embedding
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('embed_path', ?)", (path,))
+        con.commit()
+    print(f"S4: {n} embeddings in {time.time()-t0:.0f}s ({path})")
     return n
 
 
@@ -1239,6 +1340,8 @@ def main(argv=None):
     p = sub.add_parser("embed", help="S4: DINOv2-S embeddings")
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--batch", type=int, default=16)
+    p.add_argument("--redo", action="store_true",
+                   help="re-embed every preview (after a change of decode path; then re-run bursts, cull, qc)")
 
     p = sub.add_parser("bursts", help="S4b: burst grouping (captureTime + cosine)")
     p.add_argument("--gap", type=float, default=BURST_GAP_S)
@@ -1281,7 +1384,7 @@ def main(argv=None):
     elif a.cmd == "cv":
         cmd_cv(con, a.cache, a.workers)
     elif a.cmd == "embed":
-        cmd_embed(con, a.cache, a.workers, a.limit, a.batch)
+        cmd_embed(con, a.cache, a.workers, a.limit, a.batch, a.redo)
     elif a.cmd == "bursts":
         cmd_bursts(con, a.gap, a.cos)
     elif a.cmd == "score":
