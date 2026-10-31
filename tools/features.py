@@ -283,16 +283,24 @@ def detect_faces(rgb):
     return sorted(faces, key=lambda r: -float(r[2] * r[3])), ds, dw, dh
 
 
-def _half_worker(args):
+def _decode_half(src):
+    """The rawpy half_size decode both RAW stages work on (~240 ms for an A7R3 ARW). Identical
+    params to rawscreener S6, so lapvar_half_log ~ log1p(photos.lapvar_half)."""
+    import rawpy
+    with rawpy.imread(src) as raw:
+        return raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
+
+
+def _half_worker(args, rgb=None):
+    """half stage for one frame; `rgb` = an already decoded half image (shared decode), else
+    the RAW is decoded here. Only reads rgb."""
     pid, src = args
     t0 = time.time()
     try:
         import cv2
         import numpy as np
-        import rawpy
-        with rawpy.imread(src) as raw:
-            # identical params to rawscreener S6, so lapvar_half_log ~ log1p(photos.lapvar_half)
-            rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
+        if rgb is None:
+            rgb = _decode_half(src)
         h, w = rgb.shape[:2]
         g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         out = dict.fromkeys(HALF_COLS)
@@ -546,7 +554,7 @@ def people_analysis(faces, g, ds, w, h):
     return main, dict(zip(keep, per)), agg
 
 
-def _content_worker(args):
+def _content_worker(args, rgb=None):
     """Content features of the MAIN face on the rawpy half decode. MAIN = the largest YuNet face
     by box area (detect_faces) -- the same face the half stage takes the eye patches from, so the
     eye-focus gate (lm_fit, blink, head_yaw) and lapvar_eye_* describe one face. Only the shelved
@@ -557,9 +565,8 @@ def _content_worker(args):
     try:
         import cv2
         import numpy as np
-        import rawpy
-        with rawpy.imread(src) as raw:
-            rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
+        if rgb is None:
+            rgb = _decode_half(src)
         h, w = rgb.shape[:2]
         out = dict.fromkeys(CONTENT_COLS)          # full column set: no stale values survive
         out["content_v"] = 1.0
@@ -648,6 +655,34 @@ def _content_worker(args):
     except Exception as e:
         return (pid, {**dict.fromkeys(CONTENT_COLS), "content_v": 0.0, "t_content_f": time.time() - t0},
                 f"{type(e).__name__}: {e}")
+
+
+def _half_content_worker(args):
+    """half and/or content for one frame from ONE half decode. Decoding is ~55% of the half
+    worker and ~68% of the content worker (measured 2026-10-31: 241 ms decode, 439 ms half,
+    356 ms content), so running both off one decode saves ~30% of their CPU time.
+    Returns (pid, (half_vals, err) | None, (content_vals, err) | None)."""
+    pid, src, do_half, do_content = args
+    t0 = time.time()
+    try:
+        rgb = _decode_half(src)
+    except Exception as e:
+        err, dt = f"{type(e).__name__}: {e}", time.time() - t0
+        return (pid,
+                ({**dict.fromkeys(HALF_COLS), "half_ok": 0.0, "t_half_f": dt}, err) if do_half else None,
+                ({**dict.fromkeys(CONTENT_COLS), "content_v": 0.0, "t_content_f": dt}, err) if do_content else None)
+    t_dec = time.time() - t0
+    h = c = None
+    if do_half:
+        _, vals, err = _half_worker((pid, src), rgb)
+        vals["t_half_f"] = (vals.get("t_half_f") or 0.0) + t_dec      # the decode is charged to half
+        h = (vals, err)
+    if do_content:
+        _, vals, err = _content_worker((pid, src), rgb)
+        if not do_half:
+            vals["t_content_f"] = (vals.get("t_content_f") or 0.0) + t_dec
+        c = (vals, err)
+    return pid, h, c
 
 
 # ===========================================================================
@@ -1121,17 +1156,23 @@ def run_person(con, where, params, lim, workers, retry=False):
 # driver
 # ===========================================================================
 
-def run_content(con, where, params, lim, workers, retry=False):
-    """content stage: own process pool (mediapipe per worker), resumable on content_v
-    (content_v=0 = failed decode, skipped unless retry)."""
-    from concurrent.futures import as_completed
+def content_todo(con, where, params, lim, retry=False):
+    """(id, src_path) of frames the content stage still has to do (content_v=0 = failed before,
+    only with retry; an older people_v is redone)."""
     if not retry:
         report_skipped(con, "content", where, params, "f.content_v = 0")
-    work = list(con.execute(
+    return list(con.execute(
         f"""SELECT p.id, p.src_path FROM photos p LEFT JOIN features f ON f.id=p.id
             WHERE {where} AND (f.content_v IS NULL OR (f.content_v = 1 AND (f.people_v IS NULL OR f.people_v < ?))
                               {"OR f.content_v = 0" if retry else ""})
             ORDER BY p.id{lim}""", (*params, PEOPLE_V)))
+
+
+def run_content(con, where, params, lim, workers, retry=False):
+    """content stage: own process pool (mediapipe per worker), resumable on content_v
+    (content_v=0 = failed decode, skipped unless retry)."""
+    from concurrent.futures import as_completed
+    work = content_todo(con, where, params, lim, retry)
     print(f"features: content {len(work)} to do ({workers} workers)")
     if not work:
         return 0
@@ -1175,7 +1216,8 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=None, help="max rows per stage")
     ap.add_argument("--workers", type=int, default=6, help="half-decode processes")
     ap.add_argument("--stage", choices=["all", "iqa", "half", "content", "person"], default="all",
-                    help="all = iqa + half; content / person run only when asked for explicitly")
+                    help="all = iqa + half + content (half and content share one RAW decode); "
+                         "person runs only when asked for explicitly")
     ap.add_argument("--retry-failed", action="store_true",
                     help="also retry frames a stage failed on before (unreadable preview / RAW)")
     a = ap.parse_args(argv)
@@ -1220,39 +1262,59 @@ def main(argv=None):
                 WHERE {where} AND (f.half_ok IS NULL OR (f.half_ok = 1 AND f.eyes_v IS NULL)
                                    {"OR f.half_ok = 0" if retry else ""})
                 ORDER BY p.id{lim}""", params))
-    print(f"features: iqa {len(iqa_work)} to do, half {len(half_work)} to do "
-          f"({a.workers} decode workers)")
-    if not iqa_work and not half_work:
+    content_work = []
+    task = None
+    if a.stage == "all":
+        try:
+            task = find_landmarker()
+            content_work = content_todo(con, where, params, lim, retry)
+        except FileNotFoundError as e:
+            print(f"features: content SKIPPED -- no face_landmarker.task ({e}); see ENVIRONMENT.md")
+    jobs = {pid: [src, True, False] for pid, src in half_work}
+    for pid, src in content_work:
+        jobs.setdefault(pid, [src, False, False])[2] = True
+    n_both = sum(1 for j in jobs.values() if j[1] and j[2])
+    print(f"features: iqa {len(iqa_work)} to do, half {len(half_work)}, content {len(content_work)} to do "
+          f"({n_both} share one RAW decode; {a.workers} decode workers)")
+    if not iqa_work and not jobs:
         return 0
 
     t_start = time.time()
-    stats = {"half": [0, 0, None, 0.0], "iqa": [0, 0, None, 0.0]}   # ok, err, t_end, sum t
+    stats = {"half": [0, 0, None, 0.0], "content": [0, 0, None, 0.0], "iqa": [0, 0, None, 0.0]}   # ok, err, t_end, sum t
     pending = 0
     since_commit = 0
 
     def take_half(fut):
         nonlocal pending, since_commit
-        pid, vals, err = fut.result()
-        upsert(con, pid, vals)
+        pid, hres, cres = fut.result()
         pending -= 1
         since_commit += 1
-        st = stats["half"]
-        if err:
-            st[1] += 1
-            print(f"  half FAIL {pid}: {err}")
-        else:
-            st[0] += 1
-            st[3] += vals.get("t_half_f", 0.0)
-            if st[0] % 200 == 0:
-                print(f"  half {st[0]}/{len(half_work)}  {time.time()-t_start:.0f}s")
+        for name, res, total, tcol in (("half", hres, len(half_work), "t_half_f"),
+                                       ("content", cres, len(content_work), "t_content_f")):
+            if res is None:
+                continue
+            vals, err = res
+            upsert(con, pid, vals)
+            st = stats[name]
+            if err:
+                st[1] += 1
+                print(f"  {name} FAIL {pid}: {err}")
+            else:
+                st[0] += 1
+                st[3] += vals.get(tcol) or 0.0
+                if st[0] % 200 == 0:
+                    print(f"  {name} {st[0]}/{total}  {time.time()-t_start:.0f}s")
         if not pending:
-            st[2] = time.time()
+            stats["half"][2] = stats["content"][2] = time.time()
 
     ex = None
     futs = []
-    if half_work:
-        ex = ProcessPoolExecutor(a.workers, initializer=_init_worker, initargs=(find_yunet(),))
-        futs = [ex.submit(_half_worker, w) for w in half_work]
+    if jobs:
+        if content_work:     # mediapipe per worker, as run_content
+            ex = ProcessPoolExecutor(a.workers, initializer=_init_content_worker, initargs=(find_yunet(), task))
+        else:
+            ex = ProcessPoolExecutor(a.workers, initializer=_init_worker, initargs=(find_yunet(),))
+        futs = [ex.submit(_half_content_worker, (pid, src, dh, dc)) for pid, (src, dh, dc) in sorted(jobs.items())]
         pending = len(futs)
 
     def drain(block=False):
@@ -1321,7 +1383,7 @@ def main(argv=None):
 
     wall = time.time() - t_start
     print("-" * 70)
-    for name in ("iqa", "half"):
+    for name in ("iqa", "half", "content"):
         ok, err, t_end, tsum = stats[name]
         if not ok and not err:
             continue
@@ -1329,8 +1391,10 @@ def main(argv=None):
         el = (t_end or time.time()) - t0
         print(f"{name:5s}: {ok} ok, {err} failed, stage wall {el:.0f}s -> {ok/max(el,1e-9):.2f} img/s"
               f"  (mean {1000*tsum/max(ok,1):.0f} ms/img per {'GPU proc' if name=='iqa' else 'worker'})")
-    if iqa_work and half_work:
-        print("       (stages overlap: half decodes in the pool while the GPU scores previews)")
+    if iqa_work and jobs:
+        print("       (stages overlap: the pool decodes RAWs while the GPU scores previews)")
+    if n_both:
+        print(f"       ({n_both} frames: half and content from one RAW decode; the decode is charged to half)")
     print(f"total wall {wall:.0f}s")
     con.close()
     return 0
