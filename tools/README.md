@@ -34,7 +34,7 @@ Lightroom is running, and nothing is ever written back to it.
 | S0 | `index [--shoot D] [--limit N]` | worklist + captureTime from the catalog (no NAS walk); keyed by (shoot, basename); for an ARW/DNG twin the DNG is the catalog identity, the pixels come from the ARW |
 | S1/S2 | `preview [--limit N]` | header-only read of the embedded JPEG into the cache; also redoes rows whose extractor version is older, whose source file changed or whose preview is a 512×448 tile, and clears everything computed from the old pixels when they change |
 | S3 | `cv` | Laplacian variance, highlight/shadow clipping |
-| S4 | `embed [--limit N] [--batch 16]` | DINOv2-S embeddings of previews |
+| S4 | `embed [--limit N] [--batch 16] [--redo]` | DINOv2-S embeddings of previews; on CUDA decoded with nvJPEG and resized with cv2's Lanczos4 reproduced on the GPU (`--redo` re-embeds all, see "GPU decoding" below) |
 | S4b | `bursts [--gap 2.0] [--cos 0.55]` | burst grouping by captureTime gap + cosine |
 | S5 | `score wide` | nima / aesthetics on previews — ranks **within a burst** only |
 | — | `finalize [--frac 0.15]` | finalists for S6: a budget of ceil(frac × in-burst frames), each burst keeping its best frame first — on this library the floor dominates (973 of 3,651 = 26.7% at 0.15) |
@@ -58,6 +58,28 @@ Lightroom does not watch sidecars; it only reads them on import or on that comma
 
 Note: the module docstring shows `xmp --dry-run`; that flag does not exist — dry run is the
 default and `--write` turns it off.
+
+## GPU decoding (nvJPEG) and its one caveat
+
+On CUDA, the stages that read cached previews and are not model-bound decode them with nvJPEG
+(`torchvision.io.decode_jpeg`, shipped with the cu128 torchvision; nothing extra to install) and
+keep the preprocessing on the GPU: S4 `embed` (4,968 previews 84 s -> 36 s) and `category.py`
+(3,651 frames 86 s -> 19 s wall). Model-bound stages (S5, `features.py iqa`) still use cv2 —
+there the decode is under 10% of the time.
+
+nvJPEG decodes slightly differently from libjpeg-turbo (0.19 grey levels on average), so GPU
+embeddings agree with CPU ones to cosine >= 0.998, not exactly, and a frame sitting on the 0.97
+near-duplicate threshold can flip between "choose" and "keep" (0.4% of verdicts when the 2025-26
+cache was migrated). **Do not mix the two paths in one index**: `meta('embed_path')` records which
+one made the stored embeddings and `embed` warns before mixing. After a change of path:
+
+```bash
+$PY tools/rawscreener.py --cache C embed --redo && $PY tools/rawscreener.py --cache C bursts
+$PY tools/cull.py --cache C run && $PY tools/category.py --cache C run --redo && $PY tools/cull.py --cache C run
+$PY tools/qc.py --cache C run --shoot <each qc'd shoot>
+```
+
+Without CUDA both stages fall back to the CPU path (cv2 + Lanczos4 / PIL).
 
 ## S6 is on by default — do not skip it
 
@@ -83,7 +105,7 @@ on DNG, 1.05× on ARW), so never threshold on them — rank within bursts only.
 | Full ARW on disk | ~82 MB |
 | S1 header read | 1.5 MB ARW / 2.5 MB DNG (0.6% of ARWs need a 4 MB / 16 MB escalation) |
 | Cached preview | ~400 KB JPEG, 1616×1080 (ARW); LR DNG previews only 1024×683 (~70 KB) |
-| S6 half_size decode | ~0.3 s ARW / ~1.2 s DNG (full decode 1.2 / 2.1 s — no ranking gain) |
+| S6 half_size decode | ~0.24 s ARW / ~1.2 s DNG (full decode 1.2 / 2.1 s — no ranking gain); decoded in `--workers` processes while the GPU scores (345 finalists: 140 s -> 34 s) |
 | NAS | header reads 69 files/s with 16 threads (55 at 8, 13 serial); 13,075 previews in 297 s |
 
 The preview is taken from the ARW when a DNG twin exists, for resolution; S0 finds the ARW on
@@ -137,7 +159,7 @@ auto-marked as deletable. Nothing is written to image files, sidecars or Lightro
 
 ```bash
 PY=./Scripts/python.exe
-# per shoot: rawscreener run (index/previews/embeddings), features.py (iqa + half; content for eyes)
+# per shoot: rawscreener run (index/previews/embeddings), features.py (iqa + half + content)
 $PY tools/cull.py   --cache C run                              # scenes, verdicts, stars, deletable
 $PY tools/category.py --cache C run                            # portrait / documentary / landscape
 $PY tools/cull.py   --cache C run                              # again, so verdicts follow the categories
@@ -268,8 +290,7 @@ in 32% of bursts against 20% for a random pick (n=25). So the score is learned f
 ```bash
 PY=./Scripts/python.exe
 $PY tools/rawscreener.py --cache C run --shoot 2025-07-12          # S0..S6 for the shoot
-$PY tools/features.py    --cache C --workers 12                    # iqa + half (focus, eye patches, faces)
-$PY tools/features.py    --cache C --workers 12 --stage content    # gaze, head pose, blink, people
+$PY tools/features.py    --cache C --workers 12                    # iqa + half + content (focus, faces, eyes, gaze)
 $PY tools/weak_labels.py --years all --out C/weak_labels.json      # individual edits + exports, all years
 $PY tools/activelearn.py --cache C --weak C/weak_labels.json prior          # baseline vs your picks
 $PY tools/activelearn.py --cache C --weak C/weak_labels.json label --rounds 6 --host 0.0.0.0
@@ -288,7 +309,9 @@ $PY tools/activelearn.py --cache C --weak C/weak_labels.json fit            # wr
 | `content` | `content_v`, `people_v` (3) | for the **largest** face ≥ 250 px — the same face the `half` stage's eye patches use: gaze, head yaw/pitch, blink, EAR (mediapipe FaceLandmarker); occluder proxy. Only the shelved companion / bystander columns use the focus-chosen subject |
 | `person` | `pdet_v`, `person_v` | Keypoint R-CNN people on the preview (table `persons`), head sharpness on the half decode, main subject = person in focus, companions vs unrelated bystanders (`p_*`) |
 
-`--stage all` runs `iqa` + `half`; `content` and `person` run only when asked. Every stage is
+`--stage all` (the default) runs `iqa` + `half` + `content`, and `half` and `content` share one
+rawpy decode per frame (2026-10-18: 246 s -> 176 s, identical values); without
+`tmp/face_landmarker.task` it skips `content` with a warning. `person` runs only when asked. Every stage is
 resumable and writes its full column set on every run (NULL for what it did not compute).
 Failures are recorded (`half_ok` / `content_v` / `pdet_v` / `person_v` = 0; iqa in
 `meta['features_iqa_failed']`), skipped with a printed count, and retried only with
