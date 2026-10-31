@@ -853,6 +853,37 @@ def _make_metric(name, dev):
     return pyiqa.create_metric(name, device=dev)
 
 
+IQA_CAP_PX = 1024     # cap: MUSIQ-class models OOM'd at 39 GB uncapped
+
+
+def _cap_rgb(rgb):
+    import cv2
+    h, w = rgb.shape[:2]
+    s = min(1.0, IQA_CAP_PX / max(h, w))
+    if s < 1.0:
+        rgb = cv2.resize(rgb, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+    return rgb
+
+
+def _s6_decode(args):
+    """S6 worker: the mandatory half_size decode plus everything that needs the full half image
+    (focus, brightness); returns only the capped RGB the GPU models see, so a result is ~3 MB,
+    not the 32 MB half image. Same operations as the old serial loop -> identical values."""
+    pid, path = args
+    t0 = time.time()
+    try:
+        import cv2
+        import rawpy
+        cv2.setNumThreads(1)
+        with rawpy.imread(path) as raw:
+            rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
+        g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        lap = float(cv2.Laplacian(g, cv2.CV_32F).var())
+        return pid, _cap_rgb(rgb), lap, float(g.mean()), time.time() - t0, None
+    except Exception as e:
+        return pid, None, None, None, time.time() - t0, f"{type(e).__name__}: {e}"
+
+
 def cmd_score(con, stage, frac, workers, limit=None):
     """S5 = wide pass on previews. S6 = half_size re-read for finalists only.
 
@@ -886,13 +917,8 @@ def cmd_score(con, stage, frac, workers, limit=None):
     nima = _make_metric("nima", DEV)
     aes = _make_metric("laion_aes", DEV)
 
-    def run_one(img_bgr):
-        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        h, w = rgb.shape[:2]
-        s = min(1.0, 1024 / max(h, w))     # cap: MUSIQ-class models OOM'd at 39 GB uncapped
-        if s < 1.0:
-            rgb = cv2.resize(rgb, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
-        t = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float().to(DEV) / 255.0
+    def run_rgb(rgb):
+        t = torch.from_numpy(_cap_rgb(rgb)).permute(2, 0, 1).unsqueeze(0).float().to(DEV) / 255.0
         with torch.no_grad():
             a = float(nima(t).item())
             b = float(aes(t).item())
@@ -902,10 +928,16 @@ def cmd_score(con, stage, frac, workers, limit=None):
     print(f"{stage}: {len(work)} images on {DEV}")
     t0 = time.time()
     n = err = 0
-    for pid, path, orient in work:
-        ti = time.time()
-        try:
-            if stage == "wide":
+
+    def done():
+        if n % 50 == 0:
+            con.commit()
+            print(f"  {n}/{len(work)}  {time.time()-t0:.0f}s")
+
+    if stage == "wide":
+        for pid, path, orient in work:
+            ti = time.time()
+            try:
                 img = cv2.imread(path, cv2.IMREAD_COLOR)
                 if img is None:
                     err += 1
@@ -916,31 +948,42 @@ def cmd_score(con, stage, frac, workers, limit=None):
                         img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE if k == 1 else cv2.ROTATE_90_COUNTERCLOCKWISE)
                     elif k == 2:
                         img = cv2.rotate(img, cv2.ROTATE_180)
-            else:
-                # S6: mandatory half_size decode. The preview cannot see slight misfocus:
-                # focus sensitivity at sigma=1 full-res px is 0.350 (half) vs 1.000 (prev).
-                with rawpy.imread(path) as raw:
-                    rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
-                img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                del rgb
-            a, b = run_one(img)
-            if stage == "wide":
+                a, b = run_rgb(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
                 con.execute("UPDATE photos SET iqa_prev=?,aes_prev=?,t_iqa=? WHERE id=?",
                             (a, b, time.time() - ti, pid))
-            else:
-                g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                lap = float(cv2.Laplacian(g, cv2.CV_32F).var())
+                n += 1
+            except Exception as e:
+                err += 1
+                print(f"  FAIL {pid}: {type(e).__name__}: {e}")
+                continue
+            done()
+    else:
+        # S6: mandatory half_size decode. The preview cannot see slight misfocus: focus
+        # sensitivity at sigma=1 full-res px is 0.350 (half) vs 1.000 (prev). The decode
+        # (~240 ms) runs in `workers` processes while this process scores on the GPU; serial,
+        # it was ~75% of S6's wall time.
+        ex = ProcessPoolExecutor(max(1, workers))
+        try:
+            futs = [ex.submit(_s6_decode, (pid, path)) for pid, path, _ in work]
+            for fu in as_completed(futs):
+                pid, rgb, lap, mean, t_dec, e = fu.result()
+                if e:
+                    err += 1
+                    print(f"  FAIL {pid}: {e}")
+                    continue
+                ti = time.time()
+                try:
+                    a, b = run_rgb(rgb)
+                except Exception as e2:
+                    err += 1
+                    print(f"  FAIL {pid}: {type(e2).__name__}: {e2}")
+                    continue
                 con.execute("UPDATE photos SET iqa_half=?,aes_half=?,lapvar_half=?,mean_half=?,t_half=? WHERE id=?",
-                            (a, b, lap, float(g.mean()), time.time() - ti, pid))
-            del img
-            n += 1
-        except Exception as e:
-            err += 1
-            print(f"  FAIL {pid}: {type(e).__name__}: {e}")
-            continue
-        if n % 50 == 0:
-            con.commit()
-            print(f"  {n}/{len(work)}  {time.time()-t0:.0f}s")
+                            (a, b, lap, mean, t_dec + time.time() - ti, pid))
+                n += 1
+                done()
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)
     con.commit()
     print(f"{stage}: {n} scored, {err} failed in {time.time()-t0:.0f}s")
     return n
