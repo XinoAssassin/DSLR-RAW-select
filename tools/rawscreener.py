@@ -825,14 +825,12 @@ def cmd_embed(con, cache_dir, workers, limit=None, batch=16, redo=False):
         print("S4: nothing to do")
         return 0
     path = "nvjpeg+lanczos4-gpu" if DEV == "cuda" else "cv2+lanczos4-cpu"
-    old = con.execute("SELECT v FROM meta WHERE k='embed_path'").fetchone()
+    row = con.execute("SELECT v FROM meta WHERE k='embed_path'").fetchone()
+    old = row[0] if row else "cv2+lanczos4-cpu"     # no marker = made before 2026-10-31, on the CPU path
     others = con.execute("SELECT COUNT(*) FROM photos WHERE emb IS NOT NULL").fetchone()[0] - (len(work) if redo else 0)
-    if old and old[0] != path and others > 0:
-        print(f"S4: WARNING the stored embeddings were made with {old[0]}, this run uses {path}; "
+    if old != path and others > 0:
+        print(f"S4: WARNING {others} stored embeddings were made with {old}, this run uses {path}; "
               f"mixing them shifts near-threshold groups -- run `embed --redo` to make them consistent")
-    elif not old and others > 0:
-        print(f"S4: WARNING {others} stored embeddings have no recorded decode path (made before "
-              f"2026-10-31 with cv2+lanczos4-cpu); run `embed --redo` to make the index consistent")
     print(f"S4: {len(work)} previews on {DEV} ({path})")
     model = timm.create_model("vit_small_patch14_dinov2.lvd142m", pretrained=True,
                               num_classes=0).to(DEV).eval()
@@ -878,7 +876,7 @@ def cmd_embed(con, cache_dir, workers, limit=None, batch=16, redo=False):
         con.commit()
         if (k // batch) % 10 == 0:
             print(f"  {n}/{len(work)}  {time.time()-t0:.0f}s")
-    if n and others <= 0:           # only when this run made every stored embedding
+    if n and (others <= 0 or (row and row[0] == path)):     # every stored embedding is on this path
         con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('embed_path', ?)", (path,))
         con.commit()
     print(f"S4: {n} embeddings in {time.time()-t0:.0f}s ({path})")
