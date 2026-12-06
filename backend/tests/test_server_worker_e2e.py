@@ -1,0 +1,369 @@
+"""End-to-end M0 (docs/architecture.md §8): rawselect-server <-> broker <-> rawselect-worker.
+
+The FastAPI app runs under TestClient on InMemoryM0Store + InMemoryJobBroker; the worker is the
+real IngestAndCacheJobRunner, fed the jobs the server enqueued. Only ExifTool is faked, to pin
+the colour space to Adobe RGB."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from rawselect.common import PreviewColorSpace, PreviewSourceKind, Settings, adobe_rgb_icc
+from rawselect.ingest import ExtractedExif
+from rawselect.queue import InMemoryJobBroker, JobEvent, JobStatus
+from rawselect.server.app import create_server_app
+from rawselect.worker import IngestAndCacheJobRunner, InMemoryM0Store
+
+SHOOT = "2025-05-17"
+REL_DIR = f"2025/{SHOOT}"
+ARW_REL = f"{REL_DIR}/_NJS0001.ARW"
+DNG_REL = f"{REL_DIR}/_NJS0001.DNG"
+JPG_REL = f"{REL_DIR}/_NJS0001.JPG"
+
+# the EXIF header fallback reads the synthetic files' fake TIFF header
+pytestmark = pytest.mark.filterwarnings("ignore:Truncated File Read:UserWarning")
+
+
+# ---------------------------------------------------------------------------
+# synthetic files, fake ExifTool, a broker that says when someone subscribed
+# ---------------------------------------------------------------------------
+
+def _jpeg(w: int, h: int, seed: int = 0) -> bytes:
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = np.stack([xx / w * 255, yy / h * 255, (xx + yy) / (w + h) * 255], axis=-1)
+    img = np.clip(img + rng.normal(0, 6, img.shape), 0, 255).astype(np.uint8)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    assert ok
+    return buf.tobytes()
+
+
+def _write_raw(path: Path, preview_w: int, preview_h: int, seed: int = 0) -> Path:
+    """A TIFF-ish header with one embedded JPEG preview: enough for the preview extractor."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"II*\x00" + b"\x00" * 4092 + _jpeg(preview_w, preview_h, seed)
+                     + b"\x00" * 4096)
+    return path
+
+
+class _AdobeRgbExif:
+    """Stands in for ExifToolPool: upright Sony previews in Adobe RGB, no subprocess."""
+
+    def extract_many(self, paths):
+        return [ExtractedExif(capture_epoch=1_747_450_000.0 + i, orient_flip=0,
+                              colorspace=PreviewColorSpace.ADOBE_RGB, camera_model="ILCE-7RM3",
+                              iso=100, raw_tags={"File:FileName": Path(p).name})
+                for i, p in enumerate(paths)]
+
+    def close(self) -> None:
+        pass
+
+
+class _SignalingBroker(InMemoryJobBroker):
+    """Sets `subscribed` once a subscription exists, so a test can publish only after the
+    SSE stream is listening (pub/sub has no replay)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.subscribed = threading.Event()
+
+    async def subscribe(self):
+        sub = await super().subscribe()
+        self.subscribed.set()
+        return sub
+
+
+class _SseReader:
+    """GET an SSE URL on a thread. TestClient returns once the stream has ended, so the
+    request has to run beside the code that produces the events."""
+
+    def __init__(self, client: TestClient, broker: _SignalingBroker, url: str) -> None:
+        self._client, self._url = client, url
+        self.response = None
+        broker.subscribed.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        assert broker.subscribed.wait(10), "SSE endpoint never subscribed"
+
+    def _run(self) -> None:
+        self.response = self._client.get(self._url)
+
+    def events(self, timeout: float = 30) -> list[dict]:
+        self._thread.join(timeout)
+        assert not self._thread.is_alive(), "SSE stream did not end"
+        assert self.response.status_code == 200
+        assert self.response.headers["content-type"].startswith("text/event-stream")
+        out = []
+        for block in self.response.text.split("\n\n"):
+            lines = block.splitlines()
+            if "event: progress" in lines:
+                (data,) = [ln.removeprefix("data: ") for ln in lines if ln.startswith("data: ")]
+                out.append(json.loads(data))
+        return out
+
+
+def _work_one(runner: IngestAndCacheJobRunner, broker: InMemoryJobBroker) -> dict:
+    """What run_worker_loop does for one job, with the runner's fake ExifTool."""
+    job = runner.run_async(broker.dequeue(timeout=5))
+    assert job is not None, "the server enqueued nothing"
+    return runner.run_job(job)
+
+
+def _image(data: bytes) -> Image.Image:
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    return img
+
+
+# ---------------------------------------------------------------------------
+# fixtures
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    media = tmp_path / "dslr"
+    media.mkdir()
+    return Settings(media_root=media, thumbs_dir=tmp_path / "cache" / "thumbs",
+                    previews_dir=tmp_path / "cache" / "previews", exiftool_pool_size=1)
+
+
+@pytest.fixture
+def store() -> InMemoryM0Store:
+    return InMemoryM0Store()
+
+
+@pytest.fixture
+def broker() -> _SignalingBroker:
+    return _SignalingBroker()
+
+
+@pytest.fixture
+def client(settings, store, broker):
+    with TestClient(create_server_app(settings, store=store, broker=broker)) as c:
+        yield c
+
+
+@pytest.fixture
+def runner(settings, store, broker):
+    with IngestAndCacheJobRunner(settings, store, broker, exif_pool=_AdobeRgbExif()) as r:
+        yield r
+
+
+# ---------------------------------------------------------------------------
+# tests
+# ---------------------------------------------------------------------------
+
+def test_server_import_does_not_load_torch():
+    code = ("import sys, rawselect.server, rawselect.server.app; "
+            "sys.exit(1 if 'torch' in sys.modules else 0)")
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         encoding="utf-8", timeout=120)
+    assert res.returncode == 0, res.stderr or "rawselect.server.app imported torch"
+
+
+def test_health_and_control_page(client):
+    r = client.get("/api/v1/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok", "service": "rawselect-server"}
+    page = client.get("/")
+    assert page.status_code == 200
+    assert page.headers["content-type"] == "text/html; charset=utf-8"
+    assert "扫描并开始处理" in page.text
+    assert "/api/v1/jobs/scan" in page.text and "/api/v1/jobs/events" in page.text
+
+
+def test_m0_end_to_end(settings, store, broker, client, runner):
+    day = settings.media_root / "2025" / SHOOT
+    arw = _write_raw(day / "_NJS0001.ARW", 1616, 1080)
+    (day / "_NJS0001.JPG").write_bytes(_jpeg(400, 300, seed=1))
+    (day / "clip.MOV").write_bytes(b"\x00" * 64)
+
+    # -- 1. the manual trigger: job recorded and queued, the worker runs it ---------------
+    r = client.post("/api/v1/jobs/scan", json={})
+    assert r.status_code == 202, r.text
+    started = r.json()
+    job_id = started["job_id"]
+    assert started["status"] == "queued" and started["target_dir"] is None
+    assert client.get(f"/api/v1/jobs/{job_id}").json()["status"] == "queued"
+
+    sse = _SseReader(client, broker, f"/api/v1/jobs/events?job_id={job_id}&max_events=100")
+    summary = _work_one(runner, broker)
+    assert summary["status"] == "done", summary
+    assert (summary["groups"], summary["photos_created"], summary["errors"]) == (1, 1, [])
+
+    events = sse.events()
+    assert {e["job_id"] for e in events} == {job_id}
+    assert events[0]["status"] == "running" and events[0]["stage"] == "scan"
+    assert {e["stage"] for e in events} >= {"scan", "ingest"}
+    assert (events[-1]["status"], events[-1]["job_status"]) == ("succeeded", "done")
+    assert set(events[-1]) >= {"job_id", "status", "stage", "done", "total", "message"}
+
+    job = client.get(f"/api/v1/jobs/{job_id}").json()
+    assert (job["status"], job["done_count"], job["total_count"]) == ("done", 1, 1)
+    assert [j["id"] for j in client.get("/api/v1/jobs").json()] == [job_id]
+
+    # -- 2. one photo; the MOV ignored, the JPG flagged as a companion ---------------------
+    page = client.get("/api/v1/photos").json()
+    assert (page["limit"], page["offset"], page["next_offset"]) == (200, 0, None)
+    (photo,) = page["items"]
+    pid = photo["id"]
+    assert (photo["shoot"], photo["rel_dir"], photo["stem"]) == (SHOOT, REL_DIR, "_NJS0001")
+    assert {f["rel_path"] for f in photo["files"]} == {ARW_REL, JPG_REL}
+    assert photo["companion_non_raw"] == [JPG_REL] and photo["has_companion_non_raw"]
+    assert photo["preview_source_kind"] == PreviewSourceKind.RAW_NATIVE
+    assert photo["preview_cs"] == PreviewColorSpace.ADOBE_RGB
+    assert client.get(f"/api/v1/photos/{pid}").json() == photo
+    assert [p["id"] for p in client.get(
+        "/api/v1/photos", params={"has_companion_non_raw": True}).json()["items"]] == [pid]
+    assert client.get("/api/v1/photos", params={"has_companion_non_raw": False}
+                      ).json()["items"] == []
+    assert client.get("/api/v1/photos", params={"shoot": "nope"}).json()["items"] == []
+    (shoot,) = client.get("/api/v1/shoots").json()
+    assert (shoot["shoot"], shoot["photo_count"], shoot["preview_count"]) == (SHOOT, 1, 1)
+
+    # -- 3. image streams: ETag, immutable caching, 304; the preview is Adobe RGB tagged ----
+    thumb = client.get(f"/api/v1/photos/{pid}/thumb")
+    assert thumb.status_code == 200 and thumb.headers["content-type"] == "image/webp"
+    assert thumb.headers["cache-control"] == "public, max-age=31536000, immutable"
+    thumb_etag = thumb.headers["etag"]
+    assert thumb_etag.startswith('"') and max(_image(thumb.content).size) == 360
+    assert client.get(f"/api/v1/photos/{pid}/thumb",
+                      headers={"If-None-Match": thumb_etag}).status_code == 304
+
+    preview = client.get(f"/api/v1/photos/{pid}/preview")
+    assert preview.status_code == 200 and preview.headers["content-type"] == "image/jpeg"
+    assert preview.headers["cache-control"] == "public, max-age=31536000, immutable"
+    preview_etag = preview.headers["etag"]
+    img = _image(preview.content)
+    assert img.size == (1616, 1080)
+    assert img.info.get("icc_profile") == adobe_rgb_icc()
+    not_modified = client.get(f"/api/v1/photos/{pid}/preview",
+                              headers={"If-None-Match": f'W/{preview_etag}, "x"'})
+    assert not_modified.status_code == 304 and not_modified.content == b""
+    assert not_modified.headers["etag"] == preview_etag
+    assert client.get(f"/api/v1/photos/{pid}/preview",
+                      headers={"If-None-Match": '"stale"'}).status_code == 200
+    assert client.get(f"/api/v1/photos/{pid}/focus-crop").status_code == 404   # M2 makes it
+    assert client.get("/api/v1/photos/9999/preview").status_code == 404
+
+    # -- 4. the user's mark --------------------------------------------------------------
+    r = client.post(f"/api/v1/photos/{pid}/mark", json={"user_pick": 1, "user_stars": 5})
+    assert r.status_code == 200, r.text
+    assert (r.json()["user_pick"], r.json()["user_stars"]) == (1, 5)
+    assert client.post("/api/v1/photos/9999/mark", json={"user_stars": 3}).status_code == 404
+    assert client.post(f"/api/v1/photos/{pid}/mark", json={"user_stars": 6}).status_code == 422
+    assert client.post(f"/api/v1/photos/{pid}/mark", json={"user_pick": 2}).status_code == 422
+    assert client.post(f"/api/v1/photos/{pid}/mark", json={}).status_code == 400
+
+    # -- 5. Lightroom converts to a lossless DNG, the ARW goes; rescan from the server ------
+    arw.unlink()
+    _write_raw(day / "_NJS0001.DNG", 1024, 683, seed=2)
+    r = client.post("/api/v1/jobs/scan", json={"target_dir": "2025\\2025-05-17\\"})
+    assert r.status_code == 202 and r.json()["target_dir"] == REL_DIR
+    summary = _work_one(runner, broker)
+    assert summary["status"] == "done" and summary["errors"] == [], summary
+    assert (summary["photos_created"], summary["photos_changed"]) == (0, 1)
+    assert client.get(f"/api/v1/jobs/{r.json()['job_id']}").json()["status"] == "done"
+
+    after = client.get(f"/api/v1/photos/{pid}").json()
+    assert [p["id"] for p in client.get("/api/v1/photos").json()["items"]] == [pid]
+    assert (after["user_pick"], after["user_stars"]) == (1, 5)
+    assert after["preview_source_kind"] == PreviewSourceKind.RAW_NATIVE
+    assert (after["preview_orig_key"], after["thumb_key"]) == (
+        photo["preview_orig_key"], photo["thumb_key"])
+    assert {f["rel_path"]: f["is_present"] for f in after["files"]} == {
+        ARW_REL: False, DNG_REL: True, JPG_REL: True}
+    assert after["lr_sync_rel_path"] == DNG_REL
+    again = client.get(f"/api/v1/photos/{pid}/preview")
+    assert again.headers["etag"] == preview_etag and _image(again.content).size == (1616, 1080)
+
+    # -- 6. the Lightroom reject queue, as RawSelectBridge.lrplugin drives it --------------
+    r = client.post("/api/v1/lightroom/enqueue-rejects", json={"photo_ids": [pid, 9999]})
+    assert r.status_code == 200, r.text
+    assert [q["photo_id"] for q in r.json()["queued"]] == [pid]
+    assert r.json()["skipped"] == [9999]
+    pending = client.get("/api/v1/lightroom/pending-rejects")
+    assert pending.status_code == 200
+    (item,) = pending.json()                    # a bare JSON array, as SyncRejects.lua expects
+    assert item["photo_id"] == pid and item["target_rel_path"] == DNG_REL
+    assert isinstance(item["id"], int) and item["target_rel_path"].endswith(".DNG")
+    r = client.post("/api/v1/lightroom/ack-rejects", json={"ids": [item["id"]]})
+    assert r.status_code == 200 and r.json() == {"acked": 1}
+    assert client.post("/api/v1/lightroom/ack-rejects",
+                       json={"ids": [item["id"]]}).json() == {"acked": 0}
+    assert client.get("/api/v1/lightroom/pending-rejects").json() == []
+
+    # -- 7. soft delete of the companion JPG, then undo -------------------------------------
+    jpg_path = settings.media_root / JPG_REL
+    trash_path = settings.media_root / "_trash" / JPG_REL
+    jpg_bytes = jpg_path.read_bytes()
+    assert client.post("/api/v1/trash/move", json={
+        "photo_id": pid, "rel_paths": [f"{REL_DIR}/other.JPG"]}).status_code == 400
+    assert client.post("/api/v1/trash/move", json={
+        "photo_id": None, "rel_paths": ["../outside.JPG"]}).status_code == 400
+    assert client.post("/api/v1/trash/move", json={
+        "photo_id": None, "rel_paths": [f"{REL_DIR}/gone.JPG"]}).status_code == 404
+
+    r = client.post("/api/v1/trash/move", json={"photo_id": pid, "rel_paths": [JPG_REL]})
+    assert r.status_code == 200, r.text
+    assert r.json()["moved"] == [{"rel_path": JPG_REL, "trash_rel_path": f"_trash/{JPG_REL}"}]
+    assert not jpg_path.exists() and trash_path.read_bytes() == jpg_bytes
+    trashed = client.get(f"/api/v1/photos/{pid}").json()
+    assert trashed["companion_non_raw"] == [] and not trashed["in_trash"]
+    assert {f["rel_path"]: f["trash_orig_rel_path"] for f in trashed["files"]}[
+        f"_trash/{JPG_REL}"] == JPG_REL
+
+    r = client.post("/api/v1/trash/restore", json={"photo_id": pid, "rel_paths": [JPG_REL]})
+    assert r.status_code == 200, r.text
+    assert r.json()["restored"] == [JPG_REL]
+    assert jpg_path.read_bytes() == jpg_bytes and not trash_path.exists()
+    restored = client.get(f"/api/v1/photos/{pid}").json()
+    assert restored["companion_non_raw"] == [JPG_REL] and restored["has_companion_non_raw"]
+    assert client.post("/api/v1/trash/restore", json={
+        "photo_id": pid, "rel_paths": [JPG_REL]}).status_code == 400   # not in the trash now
+
+
+def test_sse_bounded_stream_and_job_filter(client, broker):
+    sse = _SseReader(client, broker, "/api/v1/jobs/events?max_events=2")
+    for i in range(3):
+        asyncio.run(broker.publish(JobEvent(f"j{i}", JobStatus.RUNNING, "scan", i, 3)))
+    assert [e["job_id"] for e in sse.events()] == ["j0", "j1"]
+
+    sse = _SseReader(client, broker, "/api/v1/jobs/events?job_id=mine")
+    for ev in (JobEvent("other", JobStatus.RUNNING, "scan"),
+               JobEvent("mine", JobStatus.RUNNING, "ingest", 1, 2),
+               JobEvent("mine", JobStatus.FAILED, message="boom")):
+        asyncio.run(broker.publish(ev))
+    events = sse.events()
+    assert [(e["job_id"], e["job_status"]) for e in events] == [
+        ("mine", "running"), ("mine", "failed")]
+
+
+def test_request_validation_and_missing_rows(client, broker):
+    assert client.post("/api/v1/jobs/scan", json={"target_dir": "../etc"}).status_code == 400
+    assert client.post("/api/v1/jobs/scan", json={"target_dir": "_trash/2025"}).status_code == 400
+    assert client.get("/api/v1/jobs/not-a-uuid").status_code == 404
+    assert client.get("/api/v1/photos/1").status_code == 404
+    assert client.get("/api/v1/photos/1/thumb").status_code == 404
+    assert client.get("/api/v1/photos", params={"limit": 0}).status_code == 422
+    assert client.post("/api/v1/lightroom/enqueue-rejects",
+                       json={"photo_ids": []}).status_code == 422
+    assert asyncio.run(broker.queue_length()) == 0
+
+
+def test_without_store_or_broker_the_app_waits_for_its_lifespan(settings):
+    app = create_server_app(settings)          # nothing connects until startup
+    client = TestClient(app)                   # no `with`: the lifespan never runs
+    assert client.get("/api/v1/health").status_code == 200
+    assert client.get("/api/v1/shoots").status_code == 503
