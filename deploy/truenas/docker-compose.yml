@@ -1,0 +1,151 @@
+# rawselect on TrueNAS SCALE: five Immich-style services (docs/architecture.md §3, §4).
+#
+#   cp .env.example .env   # then edit
+#   docker compose build
+#   docker compose up -d
+#
+# Variables come from .env (interpolation only; no env_file, so each container gets just the
+# RAWSELECT_* settings it needs). Datasets under ${HIGHSPEED_ROOT} must exist: see README.md.
+
+name: rawselect
+
+x-db-env: &db-env
+  RAWSELECT_DB_URL: postgresql://${POSTGRES_USER:-rawselect}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@rawselect-postgres:5432/${POSTGRES_DB:-rawselect}
+  RAWSELECT_VALKEY_URL: redis://rawselect-valkey:6379/0
+
+services:
+  rawselect-postgres:
+    container_name: rawselect-postgres
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    mem_limit: 2g
+    shm_size: 256m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rawselect}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-rawselect}
+    # Small buffers on purpose: the host ZFS ARC already caches the pgdata dataset.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1536MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - max_connections=32
+    volumes:
+      - ${HIGHSPEED_ROOT}/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  rawselect-valkey:
+    container_name: rawselect-valkey
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--appendonly", "yes"]
+    mem_limit: 256m
+    volumes:
+      - ${HIGHSPEED_ROOT}/valkey:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # FastAPI + web UI. No GPU. Reads the caches; the only writer to the photo library, and only
+  # for os.replace into /media/dslr/_trash/ (never unlink / rmtree).
+  rawselect-server:
+    container_name: rawselect-server
+    image: rawselect-cpu:local
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile.cpu
+    restart: unless-stopped
+    environment:
+      <<: *db-env
+      RAWSELECT_ML_SERVICE_URL: ${ML_SERVICE_URL:-http://rawselect-ml:8001}
+    volumes:
+      - ${DSLR_HOST_PATH}:/media/dslr
+      - ${HIGHSPEED_ROOT}/thumbs:/cache/thumbs:ro
+      - ${HIGHSPEED_ROOT}/previews:/cache/previews:ro
+    ports:
+      - ${SERVER_PORT:-8780}:8780
+    depends_on:
+      rawselect-postgres:
+        condition: service_healthy
+      rawselect-valkey:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8780/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Scan / ExifTool / preview extraction / LibRaw half_size / focus crops. No GPU.
+  # The photo library is mounted strictly read-only here.
+  rawselect-worker:
+    container_name: rawselect-worker
+    image: rawselect-cpu:local
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile.cpu
+    restart: unless-stopped
+    command: ["uv", "run", "--no-sync", "rawselect", "worker"]
+    environment:
+      <<: *db-env
+      RAWSELECT_ML_SERVICE_URL: ${ML_SERVICE_URL:-http://rawselect-ml:8001}
+      RAWSELECT_RAW_DECODE_WORKERS: ${RAW_DECODE_WORKERS:-6}
+      RAWSELECT_EXIFTOOL_POOL_SIZE: ${EXIFTOOL_POOL_SIZE:-4}
+    volumes:
+      - ${DSLR_HOST_PATH}:/media/dslr:ro
+      - ${HIGHSPEED_ROOT}/thumbs:/cache/thumbs
+      - ${HIGHSPEED_ROOT}/previews:/cache/previews
+    depends_on:
+      rawselect-postgres:
+        condition: service_healthy
+      rawselect-valkey:
+        condition: service_healthy
+      rawselect-ml:
+        condition: service_healthy
+
+  # Stateless CUDA inference. No photo library mount, no database access: it reads sRGB
+  # previews from the shared cache and writes only model weights.
+  rawselect-ml:
+    container_name: rawselect-ml
+    image: rawselect-ml:local
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile.ml
+    restart: unless-stopped
+    runtime: nvidia
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      RAWSELECT_GPU_MEMORY_FRACTION: ${GPU_MEMORY_FRACTION:-0.80}
+    volumes:
+      - ${HIGHSPEED_ROOT}/models:/cache/models
+      - ${HIGHSPEED_ROOT}/previews:/cache/previews:ro
+    ports:
+      - ${ML_PORT:-8001}:8001
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
