@@ -2,6 +2,10 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
 .ipynb_checkpoints/
 
 # Virtual environment created in the repo root (python -m venv .)
