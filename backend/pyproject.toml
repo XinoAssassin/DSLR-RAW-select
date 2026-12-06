@@ -26,6 +26,17 @@ dependencies = [
     "pydantic-settings>=2.7",
 ]
 
+[project.optional-dependencies]
+ml = [
+    "pyiqa>=0.1.16",
+    "timm>=1.0.30",
+    "transformers>=5.0",
+    "accelerate>=1.10",
+    "mediapipe>=1.1.0",
+    "sentencepiece>=0.2.0",
+    "scikit-learn>=1.6",
+]
+
 [project.scripts]
 rawselect = "rawselect.cli:main"
 
@@ -58,6 +69,9 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["rawselect"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
