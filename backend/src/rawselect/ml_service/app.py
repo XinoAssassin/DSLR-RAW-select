@@ -1,0 +1,241 @@
+"""rawselect-ml: the stateless GPU inference service (docs/architecture.md §4).
+
+No database, no /media/dslr: inputs are preview keys relative to the shared, read-only
+/cache/previews (settings.previews_dir), or inline base64 JPEGs when the app is created with
+allow_inline_jpeg=True (tests). Model handlers plug in through register_inference_handler and
+are served at POST /v1/infer/{model_key}, one resident model at a time via GpuModelManager.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from rawselect.common import Settings, get_settings, normalize_rel_dir
+
+from .gpu_manager import (
+    GpuModelManager,
+    JpegDecodeError,
+    cap_long_side_for_iqa,
+    decode_jpegs_gpu,
+    lanczos4_resize_gpu,
+    probe_compute_environment,
+)
+
+MAX_BATCH = 256
+
+
+class ImageBatch(BaseModel):
+    keys: list[str] = Field(default_factory=list, description="paths relative to previews_dir")
+    jpeg_b64: list[str] = Field(default_factory=list, description="inline JPEGs (test mode)")
+    flips: list[int] | None = Field(default=None, description="LibRaw sizes.flip per image")
+
+
+class DecodeCheckRequest(ImageBatch):
+    resize_long_side: int = Field(default=518, ge=1, le=4096)
+
+
+class InferRequest(ImageBatch):
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+@dataclass
+class InferContext:
+    """Handed to a handler's infer(): where to run and how to get the request's pixels."""
+    device: str
+    settings: Settings
+    request: InferRequest
+    _decode: Callable[[ImageBatch], tuple[list[Any], str]]
+
+    def decode(self) -> tuple[list[Any], str]:
+        """The request's images as oriented uint8 RGB CHW tensors on the device, plus the
+        decode backend tag ("cuda_nvjpeg" | "cpu_cv2") to store alongside the results."""
+        return self._decode(self.request)
+
+    def cap_for_iqa(self, img: Any) -> Any:
+        return cap_long_side_for_iqa(img, self.settings.iqa_max_long_side)
+
+
+@dataclass(frozen=True)
+class InferenceHandler:
+    """load(device) -> model, run by GpuModelManager when model_key becomes resident.
+    infer(model, ctx) -> JSON-able dict, run while the model is held."""
+    load: Callable[[str], Any]
+    infer: Callable[[Any, InferContext], dict[str, Any]]
+
+
+_GLOBAL_HANDLERS: dict[str, InferenceHandler] = {}
+_GLOBAL_LOCK = threading.Lock()
+
+
+def register_inference_handler(model_key: str, handler: InferenceHandler) -> None:
+    """Process-wide registration, for stage modules that plug in at import time. Apps see
+    handlers registered before or after they were created; app-local ones take precedence."""
+    with _GLOBAL_LOCK:
+        _GLOBAL_HANDLERS[model_key] = handler
+
+
+def unregister_inference_handler(model_key: str) -> None:
+    with _GLOBAL_LOCK:
+        _GLOBAL_HANDLERS.pop(model_key, None)
+
+
+@dataclass
+class MlRuntime:
+    settings: Settings
+    manager: GpuModelManager
+    allow_inline_jpeg: bool = False
+    handlers: dict[str, InferenceHandler] = field(default_factory=dict)
+
+    def register_inference_handler(self, model_key: str, handler: InferenceHandler) -> None:
+        self.handlers[model_key] = handler
+
+    def handler_for(self, model_key: str) -> InferenceHandler | None:
+        if model_key in self.handlers:
+            return self.handlers[model_key]
+        with _GLOBAL_LOCK:
+            return _GLOBAL_HANDLERS.get(model_key)
+
+    def model_keys(self) -> list[str]:
+        with _GLOBAL_LOCK:
+            return sorted(set(self.handlers) | set(_GLOBAL_HANDLERS))
+
+    # -- inputs --------------------------------------------------------------
+
+    def _resolve_key(self, key: str) -> Path:
+        try:
+            rel = normalize_rel_dir(key)
+        except ValueError as e:
+            raise HTTPException(400, f"bad preview key {key!r}: {e}") from None
+        if not rel or key.startswith(("/", "\\")):
+            raise HTTPException(400, f"bad preview key {key!r}")
+        root = Path(self.settings.previews_dir).resolve()
+        path = (root / rel).resolve()
+        if not path.is_relative_to(root):
+            raise HTTPException(400, f"preview key escapes previews_dir: {key!r}")
+        return path
+
+    def read_blobs(self, batch: ImageBatch) -> list[bytes]:
+        if batch.jpeg_b64 and not self.allow_inline_jpeg:
+            raise HTTPException(400, "inline jpeg_b64 is disabled on this server")
+        if batch.keys and batch.jpeg_b64:
+            raise HTTPException(400, "send keys or jpeg_b64, not both")
+        n = len(batch.keys) + len(batch.jpeg_b64)
+        if n > MAX_BATCH:
+            raise HTTPException(413, f"{n} images > batch limit {MAX_BATCH}")
+        if batch.flips is not None and len(batch.flips) != n:
+            raise HTTPException(400, f"{len(batch.flips)} flips for {n} images")
+        blobs = []
+        for key in batch.keys:
+            path = self._resolve_key(key)
+            try:
+                blobs.append(path.read_bytes())
+            except FileNotFoundError:
+                raise HTTPException(404, f"preview not found: {key}") from None
+            except OSError as e:
+                raise HTTPException(500, f"cannot read {key}: {e}") from None
+        for i, s in enumerate(batch.jpeg_b64):
+            try:
+                blobs.append(base64.b64decode(s, validate=True))
+            except (binascii.Error, ValueError):
+                raise HTTPException(400, f"jpeg_b64[{i}] is not valid base64") from None
+        return blobs
+
+    def decode(self, batch: ImageBatch) -> tuple[list[Any], str]:
+        blobs = self.read_blobs(batch)
+        try:
+            return decode_jpegs_gpu(blobs, batch.flips, device=self.manager.device,
+                                    prefer_nvjpeg=self.settings.prefer_nvjpeg)
+        except JpegDecodeError as e:
+            raise HTTPException(422, str(e)) from None
+
+
+def _fit_long_side(h: int, w: int, long_side: int) -> tuple[int, int]:
+    s = long_side / max(h, w)
+    return max(1, round(h * s)), max(1, round(w * s))
+
+
+def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager | None = None,
+                  allow_inline_jpeg: bool = False,
+                  handlers: dict[str, InferenceHandler] | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    manager = manager or GpuModelManager(memory_fraction=settings.gpu_memory_fraction)
+    rt = MlRuntime(settings=settings, manager=manager, allow_inline_jpeg=allow_inline_jpeg,
+                   handlers=dict(handlers or {}))
+    app = FastAPI(title="rawselect-ml", version="0.1.0")
+    app.state.runtime = rt
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "active_model": manager.active_model, "device": manager.device}
+
+    @app.get("/probe")
+    def probe() -> dict[str, Any]:
+        return {**probe_compute_environment(), "manager": manager.status(),
+                "models": rt.model_keys()}
+
+    @app.get("/status")
+    def status() -> dict[str, Any]:
+        return {**manager.status(), "models": rt.model_keys()}
+
+    @app.post("/unload")
+    def unload() -> dict[str, Any]:
+        return {"unloaded": manager.unload_all(), **manager.status()}
+
+    @app.post("/v1/decode-check")
+    def decode_check(req: DecodeCheckRequest) -> dict[str, Any]:
+        import torch
+        t0 = time.perf_counter()
+        imgs, backend = rt.decode(req)
+        if imgs and imgs[0].is_cuda:
+            torch.cuda.synchronize(imgs[0].device)
+        t1 = time.perf_counter()
+        luma = torch.tensor([0.299, 0.587, 0.114])
+        items = []
+        names = req.keys or [f"inline[{i}]" for i in range(len(req.jpeg_b64))]
+        for name, im in zip(names, imgs, strict=True):
+            h, w = int(im.shape[1]), int(im.shape[2])
+            oh, ow = _fit_long_side(h, w, req.resize_long_side)
+            small = lanczos4_resize_gpu(im, ow, oh)
+            mean_rgb = small.mean(dim=(1, 2)).cpu()
+            items.append({
+                "key": name,
+                "decoded_shape": [int(x) for x in im.shape],
+                "resized_shape": [int(x) for x in small.shape],
+                "mean_luminance": round(float((mean_rgb * luma).sum()) * 255.0, 3),
+            })
+        t2 = time.perf_counter()
+        return {"backend": backend, "device": manager.device, "count": len(items),
+                "decode_ms": round((t1 - t0) * 1000, 2), "resize_ms": round((t2 - t1) * 1000, 2),
+                "items": items}
+
+    @app.post("/v1/infer/{model_key}")
+    def infer(model_key: str, req: InferRequest) -> dict[str, Any]:
+        handler = rt.handler_for(model_key)
+        if handler is None:
+            raise HTTPException(404, f"no inference handler for {model_key!r}")
+        t0 = time.perf_counter()
+        try:
+            with manager.use(model_key, handler.load) as model:
+                ctx = InferContext(device=manager.device, settings=settings, request=req,
+                                   _decode=rt.decode)
+                result = handler.infer(model, ctx)
+        except HTTPException:
+            raise
+        except Exception as e:
+            if type(e).__name__ == "OutOfMemoryError":       # torch.cuda.OutOfMemoryError
+                manager.unload_all()
+                raise HTTPException(503, f"out of GPU memory in {model_key}: {e}") from None
+            raise HTTPException(500, f"{model_key} failed: {type(e).__name__}: {e}") from None
+        return {"model_key": model_key, "device": manager.device,
+                "duration_ms": round((time.perf_counter() - t0) * 1000, 2), "result": result}
+
+    return app
