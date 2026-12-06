@@ -1,0 +1,1809 @@
+{
+ "meta": {
+  "date": "2026-12-06T22:15:18",
+  "index": "file:D:/rawscreen_al/index.sqlite?mode=ro&immutable=1",
+  "frames": 4968,
+  "shoots": {
+   "2025-05-17": 1110,
+   "2025-05-03": 855,
+   "2025-05-04": 286,
+   "2025-07-11": 224,
+   "2025-07-12": 755,
+   "2025-07-13": 268,
+   "2025-09-20": 153,
+   "2026-10-18": 1317
+  },
+  "gpu": "NVIDIA GeForce RTX 5080",
+  "memory_fraction": 0.35,
+  "torch": "2.11.0+cu128",
+  "transformers": "5.26.0",
+  "dtype": "torch.float16",
+  "models": {
+   "clip-b16": "openai/clip-vit-base-patch16",
+   "siglip2-b16-384": "google/siglip2-base-patch16-384",
+   "siglip2-so400m-384": "google/siglip2-so400m-patch14-384"
+  },
+  "dino": "vit_small_patch14_dinov2.lvd142m",
+  "seed": 20261206,
+  "prompts": {
+   "legacy": {
+    "portrait": [
+     "a portrait photo of a person posing",
+     "a cosplayer posing for a photo",
+     "a portrait photo of a woman",
+     "a close-up portrait of a person"
+    ],
+    "documentary": [
+     "people on a stage at an event",
+     "a street photograph of people",
+     "a candid documentary photo of an event",
+     "a group photo of many people",
+     "a photo of a crowd",
+     "a still life photo of an object"
+    ],
+    "landscape": [
+     "a landscape photograph",
+     "a photo of the sea",
+     "a photo of mountains",
+     "a photo of the night sky with stars",
+     "a photo of a sunset"
+    ]
+   },
+   "portrait_aware": {
+    "portrait": [
+     "a portrait photo of a person posing",
+     "a portrait photo of a woman",
+     "a portrait photo of a man",
+     "a close-up portrait of a person",
+     "a couple posing together for a photo",
+     "a wedding photo of a bride and groom",
+     "an engagement photo of a couple",
+     "a cosplayer posing for a photo",
+     "an environmental portrait of a person outdoors",
+     "a fashion photo shoot of a model"
+    ],
+    "documentary": [
+     "people on a stage at an event",
+     "a speaker giving a talk on stage",
+     "a street photograph of people",
+     "a candid documentary photo of an event",
+     "a large group photo of many people",
+     "a photo of a crowd",
+     "an audience at a conference",
+     "a still life photo of an object",
+     "a photo of food on a table"
+    ],
+    "landscape": [
+     "a landscape photograph",
+     "a photo of the sea",
+     "a seascape with waves",
+     "a photo of mountains",
+     "a photo of a forest",
+     "a photo of the night sky with stars",
+     "a photo of a sunset",
+     "a cityscape photo",
+     "a city at night with lights"
+    ]
+   }
+  },
+  "queries": [
+   [
+    "婚礼情侣合照",
+    "a wedding photo of a couple",
+    "portrait_2p"
+   ],
+   [
+    "舞台演讲活动",
+    "a speech on stage at an event",
+    "documentary"
+   ],
+   [
+    "日落海景",
+    "a sunset over the sea",
+    "landscape"
+   ],
+   [
+    "女生半身特写人像",
+    "a half-length close-up portrait of a girl",
+    "portrait"
+   ],
+   [
+    "山川自然风光",
+    "mountains and natural scenery",
+    "landscape"
+   ],
+   [
+    "夜晚城市灯光",
+    "city lights at night",
+    "dark"
+   ],
+   [
+    "多人合影",
+    "a group photo of many people",
+    "group"
+   ],
+   [
+    "室内静物美食",
+    "indoor still life of food",
+    null
+   ]
+  ],
+  "caveats": [
+   "Eval A labels are the agent's (tmp/category_eval.py), not user-checked, and the legacy prompts were tuned on them: legacy rows are in-sample.",
+   "portrait_aware prompts were written knowing the 2026-10-18 failure (couples, weddings): Eval B is not a blind test of them.",
+   "Eval B drift sets use the stored 2025 routing (legacy CLIP + scene vote, agent-checked at scene level) as reference, not per-frame ground truth.",
+   "Eval C bursts are capture-time chains (<= 1 s, 1 s timestamp resolution); next-shot negatives include genuine re-takes of the same composition.",
+   "Eval D proxy relevance is metadata (category, person count, brightness), unknown where the metadata is missing; the contact sheets are the check."
+  ],
+  "preview_prefetch_s": 0.7,
+  "clip_legacy_reproduces_stored_frame_cat": 1.0
+ },
+ "routing": {
+  "clip-b16": {
+   "legacy/max": {
+    "eval_a": {
+     "frame_correct": 57,
+     "frame_acc": 0.95,
+     "vote_correct": 57,
+     "vote_acc": 0.95,
+     "frame_errors": {
+      "documentary->portrait": 2,
+      "portrait->landscape": 1
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.3478,
+      "vote_portrait": 0.3417,
+      "frame_dist": {
+       "portrait": 458,
+       "documentary": 854,
+       "landscape": 5
+      },
+      "scenes": 197,
+      "scenes_portrait": 84,
+      "scene_portrait_frac": 0.4264
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.0069,
+      "vote_portrait": 0.0,
+      "frame_dist": {
+       "portrait": 4,
+       "documentary": 573,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.0151,
+      "vote_portrait": 0.0,
+      "frame_dist": {
+       "portrait": 10,
+       "documentary": 652,
+       "landscape": 0
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.005,
+      "vote_portrait": 0.0,
+      "frame_dist": {
+       "portrait": 6,
+       "documentary": 4,
+       "landscape": 1191
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9916,
+      "vote_portrait": 1.0,
+      "frame_dist": {
+       "portrait": 1773,
+       "documentary": 7,
+       "landscape": 8
+      }
+     }
+    }
+   },
+   "legacy/mean": {
+    "eval_a": {
+     "frame_correct": 57,
+     "frame_acc": 0.95,
+     "vote_correct": 57,
+     "vote_acc": 0.95,
+     "frame_errors": {
+      "documentary->landscape": 1,
+      "landscape->portrait": 1,
+      "documentary->portrait": 1
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.833,
+      "vote_portrait": 0.8299,
+      "frame_dist": {
+       "portrait": 1097,
+       "documentary": 217,
+       "landscape": 3
+      },
+      "scenes": 197,
+      "scenes_portrait": 171,
+      "scene_portrait_frac": 0.868
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.0555,
+      "vote_portrait": 0.0364,
+      "frame_dist": {
+       "portrait": 32,
+       "documentary": 545,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.0725,
+      "vote_portrait": 0.0468,
+      "frame_dist": {
+       "portrait": 48,
+       "documentary": 612,
+       "landscape": 2
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.06,
+      "vote_portrait": 0.0433,
+      "frame_dist": {
+       "portrait": 72,
+       "documentary": 85,
+       "landscape": 1044
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.8266,
+      "vote_portrait": 0.8445,
+      "frame_dist": {
+       "portrait": 1478,
+       "documentary": 310,
+       "landscape": 0
+      }
+     }
+    }
+   },
+   "portrait_aware/max": {
+    "eval_a": {
+     "frame_correct": 56,
+     "frame_acc": 0.9333,
+     "vote_correct": 56,
+     "vote_acc": 0.9333,
+     "frame_errors": {
+      "documentary->portrait": 3,
+      "portrait->landscape": 1
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.9757,
+      "vote_portrait": 0.9787,
+      "frame_dist": {
+       "portrait": 1285,
+       "documentary": 28,
+       "landscape": 4
+      },
+      "scenes": 197,
+      "scenes_portrait": 176,
+      "scene_portrait_frac": 0.8934
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.0,
+      "vote_portrait": 0.0,
+      "frame_dist": {
+       "portrait": 0,
+       "documentary": 577,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.0181,
+      "vote_portrait": 0.0106,
+      "frame_dist": {
+       "portrait": 12,
+       "documentary": 650,
+       "landscape": 0
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.0175,
+      "vote_portrait": 0.01,
+      "frame_dist": {
+       "portrait": 21,
+       "documentary": 1,
+       "landscape": 1179
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9916,
+      "vote_portrait": 0.9994,
+      "frame_dist": {
+       "portrait": 1773,
+       "documentary": 9,
+       "landscape": 6
+      }
+     }
+    }
+   },
+   "portrait_aware/mean": {
+    "eval_a": {
+     "frame_correct": 50,
+     "frame_acc": 0.8333,
+     "vote_correct": 52,
+     "vote_acc": 0.8667,
+     "frame_errors": {
+      "documentary->landscape": 1,
+      "landscape->portrait": 3,
+      "portrait->documentary": 5,
+      "documentary->portrait": 1
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.9651,
+      "vote_portrait": 0.9643,
+      "frame_dist": {
+       "portrait": 1271,
+       "documentary": 46,
+       "landscape": 0
+      },
+      "scenes": 197,
+      "scenes_portrait": 190,
+      "scene_portrait_frac": 0.9645
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.0,
+      "vote_portrait": 0.0,
+      "frame_dist": {
+       "portrait": 0,
+       "documentary": 577,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.0287,
+      "vote_portrait": 0.0181,
+      "frame_dist": {
+       "portrait": 19,
+       "documentary": 641,
+       "landscape": 2
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.1099,
+      "vote_portrait": 0.0999,
+      "frame_dist": {
+       "portrait": 132,
+       "documentary": 20,
+       "landscape": 1049
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.8149,
+      "vote_portrait": 0.8205,
+      "frame_dist": {
+       "portrait": 1457,
+       "documentary": 331,
+       "landscape": 0
+      }
+     }
+    }
+   }
+  },
+  "siglip2-b16-384": {
+   "legacy/max": {
+    "eval_a": {
+     "frame_correct": 58,
+     "frame_acc": 0.9667,
+     "vote_correct": 57,
+     "vote_acc": 0.95,
+     "frame_errors": {
+      "documentary->portrait": 2
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.6819,
+      "vote_portrait": 0.7077,
+      "frame_dist": {
+       "portrait": 898,
+       "documentary": 416,
+       "landscape": 3
+      },
+      "scenes": 197,
+      "scenes_portrait": 144,
+      "scene_portrait_frac": 0.731
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.1179,
+      "vote_portrait": 0.0849,
+      "frame_dist": {
+       "portrait": 68,
+       "documentary": 509,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.1465,
+      "vote_portrait": 0.1193,
+      "frame_dist": {
+       "portrait": 97,
+       "documentary": 563,
+       "landscape": 2
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.0441,
+      "vote_portrait": 0.045,
+      "frame_dist": {
+       "portrait": 53,
+       "documentary": 5,
+       "landscape": 1143
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9978,
+      "vote_portrait": 0.9978,
+      "frame_dist": {
+       "portrait": 1784,
+       "documentary": 4,
+       "landscape": 0
+      }
+     }
+    }
+   },
+   "legacy/mean": {
+    "eval_a": {
+     "frame_correct": 55,
+     "frame_acc": 0.9167,
+     "vote_correct": 55,
+     "vote_acc": 0.9167,
+     "frame_errors": {
+      "documentary->landscape": 1,
+      "documentary->portrait": 4
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.9476,
+      "vote_portrait": 0.9438,
+      "frame_dist": {
+       "portrait": 1248,
+       "documentary": 68,
+       "landscape": 1
+      },
+      "scenes": 197,
+      "scenes_portrait": 191,
+      "scene_portrait_frac": 0.9695
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.3172,
+      "vote_portrait": 0.2877,
+      "frame_dist": {
+       "portrait": 183,
+       "documentary": 394,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.3263,
+      "vote_portrait": 0.3021,
+      "frame_dist": {
+       "portrait": 216,
+       "documentary": 441,
+       "landscape": 5
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.0475,
+      "vote_portrait": 0.0475,
+      "frame_dist": {
+       "portrait": 57,
+       "documentary": 5,
+       "landscape": 1139
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9748,
+      "vote_portrait": 0.9743,
+      "frame_dist": {
+       "portrait": 1743,
+       "documentary": 45,
+       "landscape": 0
+      }
+     }
+    }
+   },
+   "portrait_aware/max": {
+    "eval_a": {
+     "frame_correct": 58,
+     "frame_acc": 0.9667,
+     "vote_correct": 57,
+     "vote_acc": 0.95,
+     "frame_errors": {
+      "documentary->portrait": 2
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.978,
+      "vote_portrait": 0.978,
+      "frame_dist": {
+       "portrait": 1288,
+       "documentary": 28,
+       "landscape": 1
+      },
+      "scenes": 197,
+      "scenes_portrait": 185,
+      "scene_portrait_frac": 0.9391
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.0884,
+      "vote_portrait": 0.0659,
+      "frame_dist": {
+       "portrait": 51,
+       "documentary": 526,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.1254,
+      "vote_portrait": 0.1027,
+      "frame_dist": {
+       "portrait": 83,
+       "documentary": 577,
+       "landscape": 2
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.0475,
+      "vote_portrait": 0.0475,
+      "frame_dist": {
+       "portrait": 57,
+       "documentary": 3,
+       "landscape": 1141
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9983,
+      "vote_portrait": 0.9978,
+      "frame_dist": {
+       "portrait": 1785,
+       "documentary": 3,
+       "landscape": 0
+      }
+     }
+    }
+   },
+   "portrait_aware/mean": {
+    "eval_a": {
+     "frame_correct": 57,
+     "frame_acc": 0.95,
+     "vote_correct": 56,
+     "vote_acc": 0.9333,
+     "frame_errors": {
+      "documentary->landscape": 1,
+      "documentary->portrait": 2
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.9962,
+      "vote_portrait": 0.9954,
+      "frame_dist": {
+       "portrait": 1312,
+       "documentary": 3,
+       "landscape": 2
+      },
+      "scenes": 197,
+      "scenes_portrait": 194,
+      "scene_portrait_frac": 0.9848
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.0225,
+      "vote_portrait": 0.0,
+      "frame_dist": {
+       "portrait": 13,
+       "documentary": 564,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.0725,
+      "vote_portrait": 0.0544,
+      "frame_dist": {
+       "portrait": 48,
+       "documentary": 609,
+       "landscape": 5
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.0525,
+      "vote_portrait": 0.0491,
+      "frame_dist": {
+       "portrait": 63,
+       "documentary": 1,
+       "landscape": 1137
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9519,
+      "vote_portrait": 0.9519,
+      "frame_dist": {
+       "portrait": 1702,
+       "documentary": 86,
+       "landscape": 0
+      }
+     }
+    }
+   }
+  },
+  "siglip2-so400m-384": {
+   "legacy/max": {
+    "eval_a": {
+     "frame_correct": 56,
+     "frame_acc": 0.9333,
+     "vote_correct": 56,
+     "vote_acc": 0.9333,
+     "frame_errors": {
+      "documentary->landscape": 1,
+      "documentary->portrait": 3
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.8269,
+      "vote_portrait": 0.8162,
+      "frame_dist": {
+       "portrait": 1089,
+       "documentary": 219,
+       "landscape": 9
+      },
+      "scenes": 197,
+      "scenes_portrait": 159,
+      "scene_portrait_frac": 0.8071
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.2426,
+      "vote_portrait": 0.2114,
+      "frame_dist": {
+       "portrait": 140,
+       "documentary": 437,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.2644,
+      "vote_portrait": 0.2402,
+      "frame_dist": {
+       "portrait": 175,
+       "documentary": 483,
+       "landscape": 4
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.04,
+      "vote_portrait": 0.0425,
+      "frame_dist": {
+       "portrait": 48,
+       "documentary": 6,
+       "landscape": 1147
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9955,
+      "vote_portrait": 0.9972,
+      "frame_dist": {
+       "portrait": 1780,
+       "documentary": 1,
+       "landscape": 7
+      }
+     }
+    }
+   },
+   "legacy/mean": {
+    "eval_a": {
+     "frame_correct": 54,
+     "frame_acc": 0.9,
+     "vote_correct": 54,
+     "vote_acc": 0.9,
+     "frame_errors": {
+      "documentary->landscape": 1,
+      "documentary->portrait": 5
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.9165,
+      "vote_portrait": 0.9286,
+      "frame_dist": {
+       "portrait": 1207,
+       "documentary": 106,
+       "landscape": 4
+      },
+      "scenes": 197,
+      "scenes_portrait": 187,
+      "scene_portrait_frac": 0.9492
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.6014,
+      "vote_portrait": 0.5945,
+      "frame_dist": {
+       "portrait": 347,
+       "documentary": 230,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.5921,
+      "vote_portrait": 0.5921,
+      "frame_dist": {
+       "portrait": 392,
+       "documentary": 265,
+       "landscape": 5
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.0491,
+      "vote_portrait": 0.0483,
+      "frame_dist": {
+       "portrait": 59,
+       "documentary": 5,
+       "landscape": 1137
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9894,
+      "vote_portrait": 0.9905,
+      "frame_dist": {
+       "portrait": 1769,
+       "documentary": 18,
+       "landscape": 1
+      }
+     }
+    }
+   },
+   "portrait_aware/max": {
+    "eval_a": {
+     "frame_correct": 55,
+     "frame_acc": 0.9167,
+     "vote_correct": 56,
+     "vote_acc": 0.9333,
+     "frame_errors": {
+      "documentary->landscape": 1,
+      "documentary->portrait": 4
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.981,
+      "vote_portrait": 0.9787,
+      "frame_dist": {
+       "portrait": 1292,
+       "documentary": 24,
+       "landscape": 1
+      },
+      "scenes": 197,
+      "scenes_portrait": 186,
+      "scene_portrait_frac": 0.9442
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.2322,
+      "vote_portrait": 0.2149,
+      "frame_dist": {
+       "portrait": 134,
+       "documentary": 443,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.2628,
+      "vote_portrait": 0.2492,
+      "frame_dist": {
+       "portrait": 174,
+       "documentary": 484,
+       "landscape": 4
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.0466,
+      "vote_portrait": 0.0491,
+      "frame_dist": {
+       "portrait": 56,
+       "documentary": 5,
+       "landscape": 1140
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9994,
+      "vote_portrait": 1.0,
+      "frame_dist": {
+       "portrait": 1787,
+       "documentary": 1,
+       "landscape": 0
+      }
+     }
+    }
+   },
+   "portrait_aware/mean": {
+    "eval_a": {
+     "frame_correct": 56,
+     "frame_acc": 0.9333,
+     "vote_correct": 55,
+     "vote_acc": 0.9167,
+     "frame_errors": {
+      "documentary->landscape": 1,
+      "documentary->portrait": 3
+     }
+    },
+    "eval_b": {
+     "2026-10-18_all": {
+      "n": 1317,
+      "frame_portrait": 0.9886,
+      "vote_portrait": 0.9962,
+      "frame_dist": {
+       "portrait": 1302,
+       "documentary": 13,
+       "landscape": 2
+      },
+      "scenes": 197,
+      "scenes_portrait": 194,
+      "scene_portrait_frac": 0.9848
+     },
+     "2025-07-12_documentary": {
+      "n": 577,
+      "frame_portrait": 0.0381,
+      "vote_portrait": 0.0225,
+      "frame_dist": {
+       "portrait": 22,
+       "documentary": 555,
+       "landscape": 0
+      }
+     },
+     "2025_documentary": {
+      "n": 662,
+      "frame_portrait": 0.0846,
+      "vote_portrait": 0.0695,
+      "frame_dist": {
+       "portrait": 56,
+       "documentary": 601,
+       "landscape": 5
+      }
+     },
+     "2025_landscape": {
+      "n": 1201,
+      "frame_portrait": 0.0508,
+      "vote_portrait": 0.0491,
+      "frame_dist": {
+       "portrait": 61,
+       "documentary": 3,
+       "landscape": 1137
+      }
+     },
+     "2025_portrait": {
+      "n": 1788,
+      "frame_portrait": 0.9849,
+      "vote_portrait": 0.9866,
+      "frame_dist": {
+       "portrait": 1761,
+       "documentary": 27,
+       "landscape": 0
+      }
+     }
+    }
+   }
+  }
+ },
+ "bursts": {
+  "sample": {
+   "bursts": 150,
+   "frames": 500,
+   "shoots": 8,
+   "pos": 764,
+   "neg_next_shot": 294,
+   "neg_same_shoot": 1500,
+   "neg_cross_shoot": 1500
+  },
+  "dinov2-s (index)": {
+   "cos_pos_mean": 0.9596,
+   "neg_next_shot": {
+    "auc": 0.8722,
+    "n_neg": 294,
+    "cos_neg_mean": 0.7392,
+    "tpr_at_fpr05": 0.3822
+   },
+   "neg_same_shoot": {
+    "auc": 0.9924,
+    "n_neg": 1500,
+    "cos_neg_mean": 0.3428,
+    "tpr_at_fpr05": 0.9895
+   },
+   "neg_cross_shoot": {
+    "auc": 0.9992,
+    "n_neg": 1500,
+    "cos_neg_mean": 0.1354,
+    "tpr_at_fpr05": 0.9935
+   },
+   "all_neg": {
+    "auc": 0.9848,
+    "n_neg": 3294,
+    "cos_neg_mean": 0.2837,
+    "tpr_at_fpr05": 0.9764
+   },
+   "spearman_vs_dino_within_burst": 1.0,
+   "decisions": {
+    "n_pairs": 254,
+    "n_tie": 71,
+    "auc_tie_vs_decided": 0.8324,
+    "cos_tie_mean": 0.9686,
+    "cos_decided_mean": 0.9106,
+    "spearman_vs_dino": 1.0,
+    "flag_agreement_vs_dino097": 1.0,
+    "tie_recall_at_dino097_rate": 0.5915
+   }
+  },
+  "clip-b16": {
+   "cos_pos_mean": 0.9737,
+   "neg_next_shot": {
+    "auc": 0.8631,
+    "n_neg": 294,
+    "cos_neg_mean": 0.8858,
+    "tpr_at_fpr05": 0.3796
+   },
+   "neg_same_shoot": {
+    "auc": 0.9959,
+    "n_neg": 1500,
+    "cos_neg_mean": 0.7071,
+    "tpr_at_fpr05": 0.9908
+   },
+   "neg_cross_shoot": {
+    "auc": 0.9998,
+    "n_neg": 1500,
+    "cos_neg_mean": 0.5308,
+    "tpr_at_fpr05": 1.0
+   },
+   "all_neg": {
+    "auc": 0.9858,
+    "n_neg": 3294,
+    "cos_neg_mean": 0.6428,
+    "tpr_at_fpr05": 0.9463
+   },
+   "spearman_vs_dino_within_burst": 0.6793,
+   "decisions": {
+    "n_pairs": 254,
+    "n_tie": 71,
+    "auc_tie_vs_decided": 0.8225,
+    "cos_tie_mean": 0.9804,
+    "cos_decided_mean": 0.9488,
+    "spearman_vs_dino": 0.7242,
+    "flag_agreement_vs_dino097": 0.7874,
+    "tie_recall_at_dino097_rate": 0.6056
+   }
+  },
+  "siglip2-b16-384": {
+   "cos_pos_mean": 0.9817,
+   "neg_next_shot": {
+    "auc": 0.8749,
+    "n_neg": 294,
+    "cos_neg_mean": 0.9044,
+    "tpr_at_fpr05": 0.4162
+   },
+   "neg_same_shoot": {
+    "auc": 0.9973,
+    "n_neg": 1500,
+    "cos_neg_mean": 0.7372,
+    "tpr_at_fpr05": 0.9908
+   },
+   "neg_cross_shoot": {
+    "auc": 0.9999,
+    "n_neg": 1500,
+    "cos_neg_mean": 0.5733,
+    "tpr_at_fpr05": 1.0
+   },
+   "all_neg": {
+    "auc": 0.9875,
+    "n_neg": 3294,
+    "cos_neg_mean": 0.6775,
+    "tpr_at_fpr05": 0.9712
+   },
+   "spearman_vs_dino_within_burst": 0.7265,
+   "decisions": {
+    "n_pairs": 254,
+    "n_tie": 71,
+    "auc_tie_vs_decided": 0.8249,
+    "cos_tie_mean": 0.9866,
+    "cos_decided_mean": 0.9663,
+    "spearman_vs_dino": 0.8072,
+    "flag_agreement_vs_dino097": 0.8661,
+    "tie_recall_at_dino097_rate": 0.6479
+   }
+  },
+  "siglip2-so400m-384": {
+   "cos_pos_mean": 0.9843,
+   "neg_next_shot": {
+    "auc": 0.8879,
+    "n_neg": 294,
+    "cos_neg_mean": 0.9006,
+    "tpr_at_fpr05": 0.4791
+   },
+   "neg_same_shoot": {
+    "auc": 0.9975,
+    "n_neg": 1500,
+    "cos_neg_mean": 0.7224,
+    "tpr_at_fpr05": 0.9908
+   },
+   "neg_cross_shoot": {
+    "auc": 0.9998,
+    "n_neg": 1500,
+    "cos_neg_mean": 0.5528,
+    "tpr_at_fpr05": 1.0
+   },
+   "all_neg": {
+    "auc": 0.9888,
+    "n_neg": 3294,
+    "cos_neg_mean": 0.6611,
+    "tpr_at_fpr05": 0.9777
+   },
+   "spearman_vs_dino_within_burst": 0.6966,
+   "decisions": {
+    "n_pairs": 254,
+    "n_tie": 71,
+    "auc_tie_vs_decided": 0.7998,
+    "cos_tie_mean": 0.9883,
+    "cos_decided_mean": 0.9708,
+    "spearman_vs_dino": 0.7519,
+    "flag_agreement_vs_dino097": 0.8031,
+    "tie_recall_at_dino097_rate": 0.6056
+   }
+  }
+ },
+ "search": {
+  "clip-b16": {
+   "queries": [
+    {
+     "zh": "婚礼情侣合照",
+     "en": "a wedding photo of a couple",
+     "proxy": "portrait_2p",
+     "top10_overlap": 0.5,
+     "top5_proxy_zh": null,
+     "top5_ids_zh": [
+      4602,
+      4512,
+      4611,
+      4565,
+      4160
+     ],
+     "top5_proxy_en": null,
+     "top5_ids_en": [
+      4201,
+      4445,
+      4465,
+      4466,
+      4512
+     ]
+    },
+    {
+     "zh": "舞台演讲活动",
+     "en": "a speech on stage at an event",
+     "proxy": "documentary",
+     "top10_overlap": 0.0,
+     "top5_proxy_zh": 0.8,
+     "top5_ids_zh": [
+      3007,
+      133,
+      2833,
+      3521,
+      3522
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      2970,
+      2958,
+      2755,
+      2740,
+      2600
+     ]
+    },
+    {
+     "zh": "日落海景",
+     "en": "a sunset over the sea",
+     "proxy": "landscape",
+     "top10_overlap": 0.1,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      3562,
+      3546,
+      3565,
+      3548,
+      1134
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      1820,
+      2230,
+      1814,
+      2216,
+      1818
+     ]
+    },
+    {
+     "zh": "女生半身特写人像",
+     "en": "a half-length close-up portrait of a girl",
+     "proxy": "portrait",
+     "top10_overlap": 0.0,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      4602,
+      237,
+      278,
+      3265,
+      3264
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      3719,
+      3837,
+      3768,
+      3672,
+      3674
+     ]
+    },
+    {
+     "zh": "山川自然风光",
+     "en": "mountains and natural scenery",
+     "proxy": "landscape",
+     "top10_overlap": 0.1,
+     "top5_proxy_zh": 0.0,
+     "top5_ids_zh": [
+      2828,
+      4602,
+      2821,
+      3007,
+      2740
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      3548,
+      3555,
+      3550,
+      3556,
+      3554
+     ]
+    },
+    {
+     "zh": "夜晚城市灯光",
+     "en": "city lights at night",
+     "proxy": "dark",
+     "top10_overlap": 0.5,
+     "top5_proxy_zh": 0.2,
+     "top5_ids_zh": [
+      2132,
+      1949,
+      2107,
+      2185,
+      2134
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      1993,
+      1975,
+      1949,
+      1992,
+      1981
+     ]
+    },
+    {
+     "zh": "多人合影",
+     "en": "a group photo of many people",
+     "proxy": "group",
+     "top10_overlap": 0.1,
+     "top5_proxy_zh": 0.75,
+     "top5_ids_zh": [
+      133,
+      4602,
+      3538,
+      944,
+      3195
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      3511,
+      3146,
+      3532,
+      3528,
+      3530
+     ]
+    },
+    {
+     "zh": "室内静物美食",
+     "en": "indoor still life of food",
+     "proxy": null,
+     "top10_overlap": 0.3,
+     "top5_proxy_zh": null,
+     "top5_ids_zh": [
+      4602,
+      4512,
+      3264,
+      3679,
+      3265
+     ],
+     "top5_proxy_en": null,
+     "top5_ids_en": [
+      4087,
+      2134,
+      2132,
+      2107,
+      3626
+     ]
+    }
+   ],
+   "mean_top10_overlap_zh_en": 0.2,
+   "mean_top5_proxy_zh": 0.625,
+   "mean_top5_proxy_en": 1.0,
+   "contact_sheets": {
+    "zh": "C:\\Users\\phnjs\\AppData\\Local\\Temp\\rawselect_m1c\\search_clip-b16_zh.jpg",
+    "en": "C:\\Users\\phnjs\\AppData\\Local\\Temp\\rawselect_m1c\\search_clip-b16_en.jpg"
+   }
+  },
+  "siglip2-b16-384": {
+   "queries": [
+    {
+     "zh": "婚礼情侣合照",
+     "en": "a wedding photo of a couple",
+     "proxy": "portrait_2p",
+     "top10_overlap": 0.3,
+     "top5_proxy_zh": null,
+     "top5_ids_zh": [
+      4201,
+      4266,
+      4288,
+      4185,
+      4291
+     ],
+     "top5_proxy_en": null,
+     "top5_ids_en": [
+      4867,
+      4899,
+      4896,
+      4160,
+      4426
+     ]
+    },
+    {
+     "zh": "舞台演讲活动",
+     "en": "a speech on stage at an event",
+     "proxy": "documentary",
+     "top10_overlap": 0.4,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      2970,
+      3109,
+      3104,
+      2594,
+      3087
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      2970,
+      2958,
+      2683,
+      3087,
+      2729
+     ]
+    },
+    {
+     "zh": "日落海景",
+     "en": "a sunset over the sea",
+     "proxy": "landscape",
+     "top10_overlap": 0.9,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      1771,
+      1185,
+      1668,
+      1820,
+      1818
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      1814,
+      1818,
+      1820,
+      1671,
+      1668
+     ]
+    },
+    {
+     "zh": "女生半身特写人像",
+     "en": "a half-length close-up portrait of a girl",
+     "proxy": "portrait",
+     "top10_overlap": 0.3,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      3667,
+      3231,
+      3674,
+      4214,
+      3748
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      3231,
+      3674,
+      3239,
+      3632,
+      3635
+     ]
+    },
+    {
+     "zh": "山川自然风光",
+     "en": "mountains and natural scenery",
+     "proxy": "landscape",
+     "top10_overlap": 0.6,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      3548,
+      3555,
+      3546,
+      3547,
+      3554
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      3547,
+      3548,
+      3546,
+      1319,
+      3558
+     ]
+    },
+    {
+     "zh": "夜晚城市灯光",
+     "en": "city lights at night",
+     "proxy": "dark",
+     "top10_overlap": 0.5,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      1863,
+      1839,
+      1865,
+      1873,
+      1880
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      1863,
+      1865,
+      1839,
+      1855,
+      1860
+     ]
+    },
+    {
+     "zh": "多人合影",
+     "en": "a group photo of many people",
+     "proxy": "group",
+     "top10_overlap": 0.9,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      3530,
+      3528,
+      3534,
+      3524,
+      3532
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      3534,
+      3532,
+      3530,
+      3511,
+      3528
+     ]
+    },
+    {
+     "zh": "室内静物美食",
+     "en": "indoor still life of food",
+     "proxy": null,
+     "top10_overlap": 0.6,
+     "top5_proxy_zh": null,
+     "top5_ids_zh": [
+      4602,
+      3679,
+      4451,
+      3852,
+      4512
+     ],
+     "top5_proxy_en": null,
+     "top5_ids_en": [
+      3679,
+      4602,
+      3453,
+      3783,
+      4451
+     ]
+    }
+   ],
+   "mean_top10_overlap_zh_en": 0.562,
+   "mean_top5_proxy_zh": 1.0,
+   "mean_top5_proxy_en": 1.0,
+   "contact_sheets": {
+    "zh": "C:\\Users\\phnjs\\AppData\\Local\\Temp\\rawselect_m1c\\search_siglip2-b16-384_zh.jpg",
+    "en": "C:\\Users\\phnjs\\AppData\\Local\\Temp\\rawselect_m1c\\search_siglip2-b16-384_en.jpg"
+   }
+  },
+  "siglip2-so400m-384": {
+   "queries": [
+    {
+     "zh": "婚礼情侣合照",
+     "en": "a wedding photo of a couple",
+     "proxy": "portrait_2p",
+     "top10_overlap": 0.2,
+     "top5_proxy_zh": null,
+     "top5_ids_zh": [
+      4380,
+      4160,
+      4201,
+      4512,
+      4381
+     ],
+     "top5_proxy_en": null,
+     "top5_ids_en": [
+      4867,
+      4451,
+      4445,
+      4465,
+      4895
+     ]
+    },
+    {
+     "zh": "舞台演讲活动",
+     "en": "a speech on stage at an event",
+     "proxy": "documentary",
+     "top10_overlap": 0.6,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      3087,
+      3104,
+      3100,
+      2970,
+      3109
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      2958,
+      2970,
+      2742,
+      2740,
+      3087
+     ]
+    },
+    {
+     "zh": "日落海景",
+     "en": "a sunset over the sea",
+     "proxy": "landscape",
+     "top10_overlap": 0.2,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      3606,
+      3609,
+      3617,
+      1134,
+      3604
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      1814,
+      1668,
+      1818,
+      1820,
+      1671
+     ]
+    },
+    {
+     "zh": "女生半身特写人像",
+     "en": "a half-length close-up portrait of a girl",
+     "proxy": "portrait",
+     "top10_overlap": 0.2,
+     "top5_proxy_zh": 0.6,
+     "top5_ids_zh": [
+      3632,
+      3638,
+      3837,
+      3628,
+      3609
+     ],
+     "top5_proxy_en": 0.8,
+     "top5_ids_en": [
+      3491,
+      3632,
+      3231,
+      2581,
+      3607
+     ]
+    },
+    {
+     "zh": "山川自然风光",
+     "en": "mountains and natural scenery",
+     "proxy": "landscape",
+     "top10_overlap": 0.9,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      3546,
+      3547,
+      3558,
+      3562,
+      3548
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      3546,
+      3548,
+      3547,
+      3558,
+      3562
+     ]
+    },
+    {
+     "zh": "夜晚城市灯光",
+     "en": "city lights at night",
+     "proxy": "dark",
+     "top10_overlap": 0.5,
+     "top5_proxy_zh": 0.2,
+     "top5_ids_zh": [
+      3100,
+      3087,
+      3104,
+      3109,
+      1863
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      1865,
+      1863,
+      1839,
+      1860,
+      1845
+     ]
+    },
+    {
+     "zh": "多人合影",
+     "en": "a group photo of many people",
+     "proxy": "group",
+     "top10_overlap": 0.7,
+     "top5_proxy_zh": 1.0,
+     "top5_ids_zh": [
+      3526,
+      3528,
+      3524,
+      3501,
+      3530
+     ],
+     "top5_proxy_en": 1.0,
+     "top5_ids_en": [
+      3520,
+      3515,
+      3511,
+      3532,
+      3521
+     ]
+    },
+    {
+     "zh": "室内静物美食",
+     "en": "indoor still life of food",
+     "proxy": null,
+     "top10_overlap": 0.6,
+     "top5_proxy_zh": null,
+     "top5_ids_zh": [
+      3679,
+      3837,
+      4611,
+      3783,
+      4602
+     ],
+     "top5_proxy_en": null,
+     "top5_ids_en": [
+      3679,
+      3783,
+      3837,
+      4611,
+      4602
+     ]
+    }
+   ],
+   "mean_top10_overlap_zh_en": 0.487,
+   "mean_top5_proxy_zh": 0.8,
+   "mean_top5_proxy_en": 0.967,
+   "contact_sheets": {
+    "zh": "C:\\Users\\phnjs\\AppData\\Local\\Temp\\rawselect_m1c\\search_siglip2-so400m-384_zh.jpg",
+    "en": "C:\\Users\\phnjs\\AppData\\Local\\Temp\\rawselect_m1c\\search_siglip2-so400m-384_en.jpg"
+   }
+  }
+ },
+ "nvjpeg_vs_cpu": {
+  "clip-b16": {
+   "n": 600,
+   "cos_mean": 0.99993,
+   "cos_min": 0.99861,
+   "cos_p01": 0.9995,
+   "category_flips_portrait_aware_max": 0
+  },
+  "siglip2-b16-384": {
+   "n": 600,
+   "cos_mean": 0.99997,
+   "cos_min": 0.99971,
+   "cos_p01": 0.99983,
+   "category_flips_portrait_aware_max": 0
+  },
+  "siglip2-so400m-384": {
+   "n": 600,
+   "cos_mean": 0.99991,
+   "cos_min": 0.99528,
+   "cos_p01": 0.99967,
+   "category_flips_portrait_aware_max": 0
+  }
+ },
+ "throughput": {
+  "clip-b16": {
+   "frames": 4968,
+   "batch": 32,
+   "wall_s": 8.8,
+   "img_per_s_end_to_end": 562.4,
+   "ms_per_img": {
+    "decode": 0.98,
+    "preprocess": 0.17,
+    "model": 0.54
+   },
+   "peak_alloc_mib": 1449,
+   "load_s": 3.0,
+   "weights_mib": 293,
+   "dtype": "torch.float16",
+   "params_m": 149.6,
+   "vision_params_m": 85.8
+  },
+  "siglip2-b16-384": {
+   "frames": 4968,
+   "batch": 32,
+   "wall_s": 14.6,
+   "img_per_s_end_to_end": 340.1,
+   "ms_per_img": {
+    "decode": 0.99,
+    "preprocess": 0.14,
+    "model": 1.79
+   },
+   "peak_alloc_mib": 1915,
+   "load_s": 5.6,
+   "weights_mib": 732,
+   "dtype": "torch.float16",
+   "params_m": 375.5,
+   "vision_params_m": 93.2
+  },
+  "siglip2-so400m-384": {
+   "frames": 4968,
+   "batch": 32,
+   "wall_s": 59.2,
+   "img_per_s_end_to_end": 83.9,
+   "ms_per_img": {
+    "decode": 0.89,
+    "preprocess": 0.13,
+    "model": 10.39
+   },
+   "peak_alloc_mib": 3372,
+   "load_s": 8.9,
+   "weights_mib": 2189,
+   "dtype": "torch.float16",
+   "params_m": 1136.0,
+   "vision_params_m": 428.2
+  },
+  "dinov2-s": {
+   "frames": 600,
+   "batch": 32,
+   "wall_s": 4.7,
+   "img_per_s_end_to_end": 127.2,
+   "ms_per_img": {
+    "decode": 0.92,
+    "preprocess": 0.53,
+    "model": 4.93
+   },
+   "peak_alloc_mib": 1132,
+   "load_s": 0.8,
+   "weights_mib": 85,
+   "dtype": "float32",
+   "params_m": 22.1,
+   "cos_vs_stored_index_emb": {
+    "mean": 1.0,
+    "min": 1.0
+   }
+  }
+ },
+ "search_visual_check_zh_top5": {
+  "note": "Manual: agent viewed the zh top-5 contact sheets (2026-12-06), relevant/5 per query in QUERIES order; n/a = sample of 600 likely has no such frame. Not written by the script; a re-run drops it.",
+  "siglip2-b16-384": {
+   "wedding_couple": 5,
+   "stage_speech": 5,
+   "sunset_sea": 5,
+   "half_length_girl": 4,
+   "mountains": 5,
+   "night_city_lights": "0 (5 near-black frames; n/a)",
+   "group_photo": 5,
+   "still_life_food": "0 (n/a)"
+  },
+  "siglip2-so400m-384": {
+   "wedding_couple": 5,
+   "stage_speech": 5,
+   "sunset_sea": "1 sea+sunset, 4 beach portraits by the sea",
+   "half_length_girl": 5,
+   "mountains": 5,
+   "night_city_lights": "0 (stage LED arcs; n/a)",
+   "group_photo": 4,
+   "still_life_food": "0 (n/a)"
+  },
+  "clip-b16": {
+   "wedding_couple": 5,
+   "stage_speech": 2,
+   "sunset_sea": 1,
+   "half_length_girl": 2,
+   "mountains": 0,
+   "night_city_lights": "0 (n/a)",
+   "group_photo": 0,
+   "still_life_food": "0 (n/a)"
+  }
+ }
+}
