@@ -1,38 +1,76 @@
 """The worker: takes a manual scan job (docs/architecture.md §5.2) and runs it shoot by shoot.
 
-scan -> mark what vanished -> reconcile each (rel_dir, stem) -> EXIF -> previews -> stages,
+scan -> mark what vanished -> reconcile each (rel_dir, stem) -> EXIF -> previews -> ML wide pass
+-> (cull mode) sequential-read half decode, diagnostics and crop IQA -> cull -> registered stages,
 with progress written to the job row and published on the broker for the server's SSE stream.
+
+Two job modes (§5.2): `ingest_only` indexes an already culled library (display / model previews,
+DINOv2 + SigLIP 2 vectors) and never half-decodes a RAW that has an embedded preview; `cull`
+adds the LibRaw half_size diagnostic track. Pixel tracks are kept apart (§5.2b):
+
+* display: the embedded preview when its long side is >= 1400 px (capped at 2048); a smaller or
+  missing one is replaced by a render of the half decode in cull mode;
+* model + exposure: an sRGB copy of the embedded preview whenever it is >= 640 px, never a half
+  render; exposure is measured on it and compared only inside one tone family;
+* diagnostic: the half decode, read by one sequential prefetch thread (a spinning-disk pool
+  streams in file order instead of seeking between workers) and decoded by a thread pool
+  (LibRaw and OpenCV release the GIL). Each decode is used once for everything cut from it.
 
 The store is synchronous and the broker asynchronous. The runner drives the broker from its own
 event loop on a private thread, so run_scan_job can be called from plain code, a thread pool or
 a test, and a Valkey client stays on the one loop it was created on.
 
-CPU only: nothing here imports torch. GPU work goes through stages that call rawselect-ml.
+CPU only: nothing here imports torch. GPU work goes to rawselect-ml through MlServiceClient;
+without one the ML stages are skipped and everything else still runs.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import queue
 import threading
 import time
-from collections.abc import Coroutine, Sequence
+from collections import Counter
+from collections.abc import Callable, Coroutine, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
+import cv2
+import numpy as np
+from PIL import Image
+
+from ..common.colorspace import adobergb_to_srgb_bgr
 from ..common.config import Settings
+from ..common.orientation import rotate_ndarray
 from ..common.paths import normalize_rel_dir
 from ..common.types import PreviewColorSpace, PreviewSourceKind
-from ..db import LogicalPhotoReconcilePlan
+from ..db.repos import (
+    JOB_MODE_CULL,
+    JOB_MODE_INGEST_ONLY,
+    LogicalPhotoReconcilePlan,
+    check_job_mode,
+)
 from ..imaging import (
+    DISPLAY_MIN_EMBEDDED_LONG_SIDE,
+    HALF_RENDER_LONG_SIDE,
     BuiltPreviewArtifacts,
+    RawCorruptError,
+    RawDecodeError,
+    RawUnsupportedError,
+    build_model_preview_from_embedded,
     build_three_tier_previews,
     decode_raw_half,
     render_preview_from_half,
+    store_focus_crop,
 )
 from ..ingest import (
     ExifToolPool,
     ExtractedExif,
+    ExtractedPreview,
     LogicalPhotoGroup,
+    classify_tone_family,
     extract_embedded_preview,
     extract_exif_fallback,
     scan_directory,
@@ -40,20 +78,50 @@ from ..ingest import (
 from ..pipeline import StageContext, StageRegistry
 from ..queue import Job, JobBroker, JobEvent
 from ..queue import JobStatus as EventStatus
-from .store import M0Store
+from ..stages import (
+    CullFrameDecision,
+    CullFrameInput,
+    analyze_half_diagnostic,
+    analyze_preview_exposure,
+    cull_shoot,
+    find_model_file,
+)
+from ..stages.face_and_classical import LANDMARKER_NAMES, YUNET_NAMES
+from .store import M0Store, ignore_eyes_opt
+
+if TYPE_CHECKING:
+    from ..ml_service.client import MlServiceClient
 
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
 SCAN_JOB_TYPES = frozenset({"scan", "scan_and_process", "scan_process"})
-# A Lightroom DNG preview is 1024x683; below this long side the half decode renders a better one.
-HALF_RENDER_BELOW_PX = 1280
+JOB_MODES = (JOB_MODE_CULL, JOB_MODE_INGEST_ONLY)
+# Below this long side the embedded preview is not the display preview: a cull job renders one
+# from the half decode (a Lightroom DNG preview is 1024x683).
+HALF_RENDER_BELOW_PX = DISPLAY_MIN_EMBEDDED_LONG_SIDE
+# Long side of a half-rendered display preview when the runner has no ML client, i.e. the M0
+# single-process setup; with rawselect-ml it is the display-track HALF_RENDER_LONG_SIDE.
+M0_HALF_RENDER_LONG_SIDE = 1616
 INGEST_CHUNK = 64               # groups reconciled, then EXIF'd in one ExifTool batch
 PROGRESS_INTERVAL_S = 0.5       # at most this often to the job row and the event stream
+PREFETCH_QUEUE = 6              # RAW files read ahead of the decode pool (~80 MB each)
+ML_BATCH = 32                   # previews per rawselect-ml request
+IQA_BATCH = 16                  # 768 px crops per crop_blur_iqa request
+
+# rawselect-ml model keys (ml_service.models; not imported, it pulls in the service app)
+DINOV2_S = "dinov2_s"
+SIGLIP2_B16 = "siglip2_b16"
 
 PHOTO_STATUS_INGESTED = "ingested"
 PHOTO_STATUS_INGEST_FAILED = "ingest_failed"
+
+RAW_HEALTH_OK = "ok"
+RAW_HEALTH_CORRUPT = "corrupt_raw"
+RAW_HEALTH_UNSUPPORTED = "unsupported_raw"
+DIAG_SKIPPED_UNSUPPORTED = "skipped_unsupported"
+DIAG_CORRUPT = "corrupt_raw"
 
 
 class PreviewUnavailableError(RuntimeError):
@@ -115,27 +183,233 @@ class _Progress:
                                       message))
 
 
-def _new_summary(job_id: str, target: str) -> dict[str, Any]:
-    return {"job_id": job_id, "status": "running", "target_dir": target or None,
+# ---------------------------------------------------------------------------
+# sequential RAW prefetch
+# ---------------------------------------------------------------------------
+
+_END = object()
+
+
+class SequentialRawPrefetcher[T]:
+    """One background thread reads the files of `items` in sorted order into a bounded queue of
+    (item, bytes | Exception); any number of consumer threads take from it. A spinning-disk pool
+    then streams one file after the other at full sequential bandwidth instead of seeking
+    between decode workers, and at most `maxsize` files wait in memory.
+
+    A file that cannot be read is handed on as its exception, so every item comes out exactly
+    once. get() returns None after the last item (to every consumer) or after close()."""
+
+    def __init__(self, items: Sequence[T], path_of: Callable[[T], Path], *,
+                 sort_key: Callable[[T], Any] | None = None,
+                 maxsize: int = PREFETCH_QUEUE) -> None:
+        self._items = sorted(items, key=sort_key) if sort_key is not None else list(items)
+        self._path_of = path_of
+        self._q: queue.Queue[Any] = queue.Queue(maxsize=max(1, maxsize))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.bytes_read = 0
+        self.order: list[T] = []            # the order the files were read in
+
+    def __enter__(self) -> SequentialRawPrefetcher[T]:
+        self.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="rawselect-raw-prefetch",
+                                            daemon=True)
+            self._thread.start()
+
+    def _put(self, entry: Any) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._q.put(entry, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self) -> None:
+        try:
+            for item in self._items:
+                if self._stop.is_set():
+                    return
+                data: bytes | Exception
+                try:
+                    with open(self._path_of(item), "rb") as fh:
+                        data = fh.read()
+                    self.bytes_read += len(data)
+                except Exception as e:      # vanished, unreadable: the consumer records it
+                    data = e
+                self.order.append(item)
+                if not self._put((item, data)):
+                    return
+        finally:
+            self._put(_END)
+
+    def get(self) -> tuple[T, bytes | Exception] | None:
+        while True:
+            try:
+                entry = self._q.get(timeout=0.1)
+            except queue.Empty:
+                if self._stop.is_set():
+                    return None
+                continue
+            if entry is _END:
+                self._q.put(_END)           # the next consumer sees the end as well
+                return None
+            return entry
+
+    def __iter__(self) -> Iterator[tuple[T, bytes | Exception]]:
+        while (entry := self.get()) is not None:
+            yield entry
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+
+
+# ---------------------------------------------------------------------------
+# per-job bookkeeping
+# ---------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class _JobPhoto:
+    """One logical photo of the scan, as the later passes need it."""
+    photo_id: int
+    abs_path: Path | None                   # the pixel file (RAW before DNG)
+    rel_path: str | None
+    pixel_changed: bool = False             # new photo, or its pixel file is new / rewritten
+    preview_rebuilt: bool = False           # display and model previews written by this job
+    ingest_failed: bool = False
+    embedded_long_side: int | None = None   # known when the preview was built by this job
+
+
+@dataclass(slots=True)
+class _Tracks:
+    """What one embedded preview (or its absence) yields at ingest."""
+    artifacts: BuiltPreviewArtifacts
+    model_preview_key: str | None = None
+    model_source_kind: str | None = None
+    tone_family: str | None = None
+    exposure: dict[str, float] | None = None
+    embedded_long_side: int | None = None
+
+
+@dataclass(slots=True)
+class _DiagItem:
+    photo_id: int
+    shoot: str
+    abs_path: Path
+    rel_path: str
+    shutter_s: float | None = None
+    focal_35mm: float | None = None
+    focal_mm: float | None = None
+    model_preview_key: str | None = None
+    needs_half_display: bool = False
+    saliency_centroid: tuple[float, float] | None = None
+    saliency_grid: list[float] | None = None
+
+
+@dataclass(slots=True)
+class _DiagOutcome:
+    item: _DiagItem
+    status: str                             # ok | corrupt_raw | unsupported_raw | failed
+    diagnostic_source: str | None = None
+    metrics: dict[str, Any] = field(default_factory=dict)
+    faces: list[Any] = field(default_factory=list)
+    crop_key: str | None = None
+    crop_box: dict | None = None
+    half_artifacts: BuiltPreviewArtifacts | None = None
+    error: str | None = None
+
+
+def _new_summary(job_id: str, target: str, mode: str = JOB_MODE_CULL) -> dict[str, Any]:
+    return {"job_id": job_id, "status": "running", "target_dir": target or None, "mode": mode,
             "groups": 0, "photos_created": 0, "photos_changed": 0, "missing_marked": 0,
             "exif_saved": 0, "previews_built": 0, "previews_refused": 0,
-            "previews_half_rendered": 0, "errors": [], "stages": {}, "duration_s": 0.0}
+            "previews_half_rendered": 0, "errors": [], "stages": {},
+            "ml": {"embedded": 0, "batches": 0, "skipped": None, "errors": []},
+            "diagnostic": {"ran": 0, "ok": 0, "corrupt_raw": 0, "unsupported_raw": 0,
+                           "failed": 0, "bytes_read": 0, "errors": []},
+            "crop_iqa": {"scored": 0, "skipped": None, "errors": []},
+            "cull": {}, "duration_s": 0.0}
+
+
+def _upright_srgb_rgb(jpeg: bytes, flip: int, colorspace: PreviewColorSpace,
+                      max_long_side: int = 1024) -> np.ndarray | None:
+    """The embedded preview as upright sRGB RGB, at most max_long_side: exposure input."""
+    bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8),
+                       cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+    if bgr is None:
+        return None
+    scale = max_long_side / max(bgr.shape[:2])
+    if scale < 1.0:
+        bgr = cv2.resize(bgr, (max(1, round(bgr.shape[1] * scale)),
+                               max(1, round(bgr.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+    bgr = rotate_ndarray(bgr, flip)
+    if PreviewColorSpace(colorspace) is PreviewColorSpace.ADOBE_RGB:
+        bgr = adobergb_to_srgb_bgr(bgr)
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def _read_rgb(path: Path) -> np.ndarray | None:
+    bgr = cv2.imdecode(np.fromfile(str(path), np.uint8),
+                       cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+    return None if bgr is None else cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def _cached_long_side(root: Path, key: str | None) -> int | None:
+    if not key:
+        return None
+    try:
+        with Image.open(Path(root) / key) as im:
+            return max(im.size)
+    except OSError:
+        return None
+
+
+def _ml_items(result: dict[str, Any], n: int) -> list[dict[str, Any]]:
+    items = list(result.get("items") or [])
+    if len(items) != n:
+        raise RuntimeError(f"rawselect-ml returned {len(items)} items for {n} images")
+    return items
 
 
 class IngestAndCacheJobRunner:
     """Runs scan jobs against a store and a broker. Use as a context manager, or call close():
     it owns an ExifTool pool and an event-loop thread.
 
-    `exif_pool` replaces the ExifToolPool built from settings (tests pass a fake)."""
+    `exif_pool` replaces the ExifToolPool built from settings (tests pass a fake). `ml_client`
+    reaches rawselect-ml; without it the ML wide pass and the crop IQA are skipped, and a
+    half-rendered display preview keeps the M0 1616 px unless `half_render_long_side` says
+    otherwise."""
 
     def __init__(self, settings: Settings, store: M0Store, broker: JobBroker,
                  stage_registry: StageRegistry | None = None, *,
-                 exif_pool: _ExifSource | None = None) -> None:
+                 exif_pool: _ExifSource | None = None,
+                 ml_client: MlServiceClient | None = None,
+                 half_render_long_side: int | None = None) -> None:
         self.settings = settings
         self.store = store
         self.broker = broker
+        self.ml_client = ml_client
         self.stage_registry = (stage_registry if stage_registry is not None
                                else StageRegistry(store.stage_state_store()))
+        self.half_render_long_side = half_render_long_side or (
+            HALF_RENDER_LONG_SIDE if ml_client is not None else M0_HALF_RENDER_LONG_SIDE)
         self._exif_pool = exif_pool
         self._owns_exif_pool = exif_pool is None
         self._loop = _LoopThread()
@@ -170,6 +444,14 @@ class IngestAndCacheJobRunner:
             self._exif_pool = ExifToolPool(size=max(1, self.settings.exiftool_pool_size))
         return self._exif_pool
 
+    def _model_file(self, names: tuple[str, ...]) -> Path | None:
+        """A face model in settings.models_dir, else wherever find_model_file looks."""
+        for n in names:
+            p = Path(self.settings.models_dir) / n
+            if p.is_file():
+                return p
+        return find_model_file(names)
+
     # -- jobs --------------------------------------------------------------------
 
     def run_job(self, job: Job) -> dict:
@@ -177,35 +459,43 @@ class IngestAndCacheJobRunner:
         by hand) gets a row under the broker's job id first."""
         params = job.params or {}
         target = params.get("target_dir", params.get("target_rel_dir"))
+        mode = str(params.get("mode") or JOB_MODE_CULL)
         existing = self.store.get_job(job.job_id)
         if existing is None:
-            self.store.create_job(job.job_type, target, job_id=job.job_id)
+            self.store.create_job(job.job_type, target, job_id=job.job_id,
+                                  mode=mode if mode in JOB_MODES else JOB_MODE_CULL)
         elif existing["status"] == "cancelled":
             log.info("job %s was cancelled before it started", job.job_id)
             return {"job_id": job.job_id, "status": "cancelled"}
+        err = None
         if job.job_type not in SCAN_JOB_TYPES:
             err = f"unknown job type {job.job_type!r}"
+        elif mode not in JOB_MODES:
+            err = f"unknown job mode {mode!r}"
+        if err is not None:
             self.store.update_job_progress(job.job_id, status="failed", error=err)
             self.publish(JobEvent(job.job_id, EventStatus.FAILED, message=err))
             return {"job_id": job.job_id, "status": "failed", "error": err}
         return self.run_scan_job(job.job_id, target,
-                                 retry_failed=bool(params.get("retry_failed", False)))
+                                 retry_failed=bool(params.get("retry_failed", False)),
+                                 mode=mode)
 
     def run_scan_job(self, job_id: Any, target_rel_dir: str | None = None,
-                     retry_failed: bool = False) -> dict:
-        """Scan media_root (or one directory under it), bring the store up to date and run the
-        registered stages. Per-photo failures are counted and the job still completes; anything
-        else marks the job failed. Returns a summary dict."""
+                     retry_failed: bool = False, *, mode: str = JOB_MODE_CULL) -> dict:
+        """Scan media_root (or one directory under it), bring the store up to date, run the
+        mode's passes and the registered stages. Per-photo failures are counted and the job
+        still completes; anything else marks the job failed. Returns a summary dict."""
         job_id = str(job_id)
         t0 = time.perf_counter()
-        summary = _new_summary(job_id, target_rel_dir or "")
+        summary = _new_summary(job_id, target_rel_dir or "", mode)
         progress = _Progress(self, job_id)
         try:
+            check_job_mode(mode)
             target = normalize_rel_dir(target_rel_dir or "")
             summary["target_dir"] = target or None
             self.store.update_job_progress(job_id, status="running", stage_current="scan",
                                            done_count=0, total_count=0)
-            progress("scan", 0, 0, force=True, message=f"scanning {target or '/'}")
+            progress("scan", 0, 0, force=True, message=f"scanning {target or '/'} ({mode})")
 
             groups = scan_directory(Path(self.settings.media_root), target or None,
                                     self.settings.trash_dirname)
@@ -214,7 +504,16 @@ class IngestAndCacheJobRunner:
             summary["groups"] = len(groups)
             summary["missing_marked"] = self.store.mark_missing_under(target, seen)
 
-            photo_ids = self._ingest(groups, summary, progress)
+            job_photos = self._ingest(groups, summary, progress)
+            photo_ids = [jp.photo_id for jp in job_photos]
+            saliency = self._ml_wide_pass(job_photos, summary, progress)
+            if mode == JOB_MODE_CULL:
+                photos = {jp.photo_id: self.store.get_photo(jp.photo_id) for jp in job_photos}
+                diagnosed = self._diagnostic_pass(job_photos, photos, saliency, summary,
+                                                  progress, retry_failed)
+                self._crop_iqa_pass(job_photos, photos, diagnosed, summary, progress)
+                shoots = sorted({p["shoot"] for p in photos.values() if p is not None})
+                self._cull_pass(shoots, summary, progress)
             self._run_stages(job_id, photo_ids, summary, progress, retry_failed)
 
             summary["status"] = "done"
@@ -238,33 +537,36 @@ class IngestAndCacheJobRunner:
     # -- ingest ------------------------------------------------------------------
 
     def _ingest(self, groups: list[LogicalPhotoGroup], summary: dict,
-                progress: _Progress) -> list[int]:
+                progress: _Progress) -> list[_JobPhoto]:
         total = len(groups)
         progress("ingest", 0, total, force=True)
-        photo_ids: list[int] = []
+        job_photos: list[_JobPhoto] = []
         for start in range(0, total, INGEST_CHUNK):
             chunk = groups[start:start + INGEST_CHUNK]
-            work: list[tuple[int, LogicalPhotoReconcilePlan, Path]] = []
+            work: list[tuple[_JobPhoto, LogicalPhotoReconcilePlan, Path]] = []
             for group in chunk:
                 pid, plan = self.store.reconcile_scanned_group(group)
                 if pid is None:
                     continue
-                photo_ids.append(pid)
                 summary["photos_created"] += plan.creates_photo
                 summary["photos_changed"] += plan.has_file_changes and not plan.creates_photo
                 pixel = plan.preferred_pixel_file
+                jp = _JobPhoto(pid, None, None)
+                job_photos.append(jp)
                 if pixel is None:
                     continue
+                jp.abs_path, jp.rel_path = _abs_path(group, pixel.rel_path), pixel.rel_path
                 pixel_changed = any(f.rel_path == pixel.rel_path
                                     for f in (*plan.new_files, *plan.changed_files))
+                jp.pixel_changed = plan.creates_photo or pixel_changed
                 if plan.creates_photo or plan.should_regenerate_preview or pixel_changed:
-                    work.append((pid, plan, _abs_path(group, pixel.rel_path)))
+                    work.append((jp, plan, jp.abs_path))
             exifs = self._extract_exif([path for _, _, path in work])
-            for (pid, plan, path), exif in zip(work, exifs, strict=True):
-                self._ingest_photo(pid, plan, path, exif, summary)
+            for (jp, plan, path), exif in zip(work, exifs, strict=True):
+                self._ingest_photo(jp, plan, path, exif, summary)
             progress("ingest", min(start + len(chunk), total), total)
         progress("ingest", total, total, force=True)
-        return photo_ids
+        return job_photos
 
     def _extract_exif(self, paths: list[Path]) -> list[ExtractedExif | Exception]:
         """EXIF in one batch; a batch that raises (a file vanished mid-job) is redone file by
@@ -286,56 +588,375 @@ class IngestAndCacheJobRunner:
                     out.append(e)
         return out
 
-    def _ingest_photo(self, pid: int, plan: LogicalPhotoReconcilePlan, path: Path,
+    def _ingest_photo(self, jp: _JobPhoto, plan: LogicalPhotoReconcilePlan, path: Path,
                       exif: ExtractedExif | Exception, summary: dict) -> None:
+        pid = jp.photo_id
         try:
             if isinstance(exif, Exception):
                 raise exif
             self.store.save_exif(pid, exif)
             summary["exif_saved"] += 1
             if plan.should_regenerate_preview:
-                artifacts = self.build_preview(path, exif)
-                if self.store.save_preview_artifacts(pid, artifacts):
+                # no half decode while an embedded preview exists: a cull job renders the
+                # display preview from the half decode it makes anyway (decode once)
+                tracks = self._build_tracks(path, exif, defer_half=True)
+                if self.store.save_preview_artifacts(pid, tracks.artifacts):
                     summary["previews_built"] += 1
                     summary["previews_half_rendered"] += (
-                        artifacts.source_kind is PreviewSourceKind.HALF_RENDERED)
+                        tracks.artifacts.source_kind is PreviewSourceKind.HALF_RENDERED)
+                    self._save_tracks(pid, tracks)
+                    jp.preview_rebuilt = True
+                    jp.embedded_long_side = tracks.embedded_long_side
                 else:
                     summary["previews_refused"] += 1
             if plan.creates_photo or plan.should_regenerate_preview:
                 self.store.set_photo_status(pid, PHOTO_STATUS_INGESTED)
         except Exception as e:
             log.warning("ingest failed for %s: %s", path, e)
+            jp.ingest_failed = True
             summary["errors"].append({"photo_id": pid, "rel_path": plan.preferred_pixel_file
                                       and plan.preferred_pixel_file.rel_path,
                                       "error": f"{type(e).__name__}: {e}"})
             self.store.set_photo_status(pid, PHOTO_STATUS_INGEST_FAILED)
 
+    def _save_tracks(self, pid: int, tracks: _Tracks) -> None:
+        self.store.save_photo_tracks(pid, model_preview_key=tracks.model_preview_key,
+                                     model_source_kind=tracks.model_source_kind,
+                                     tone_family=tracks.tone_family, preview_pipeline_ver=2)
+        if tracks.exposure is not None:
+            self.store.save_quality_metrics(pid, tracks.exposure)
+
     def build_preview(self, path: Path, exif: ExtractedExif) -> BuiltPreviewArtifacts:
-        """The three cache tiers for one RAW/DNG. The embedded preview is used as is, except
-        when there is none or it is a small Lightroom DNG preview: then the LibRaw half decode
-        renders a clean upright 1616 px one (orient_flip 0). A half decode that fails falls
-        back to the embedded preview when there is one."""
-        preview = extract_embedded_preview(path)
-        jpeg: bytes | None = None
+        """The three cache tiers for one RAW/DNG. An embedded preview of at least
+        HALF_RENDER_BELOW_PX is used as is (capped at 2048 px); a smaller or missing one is
+        replaced by an upright render of the LibRaw half decode (orient_flip 0). A half
+        decode that fails falls back to the embedded preview when there is one."""
+        return self._build_tracks(path, exif, defer_half=False).artifacts
+
+    def _build_tracks(self, path: Path, exif: ExtractedExif, *, defer_half: bool) -> _Tracks:
+        """Display artifacts plus the model / exposure track of the embedded preview. With
+        defer_half, a small embedded preview is kept for display (the cull pass replaces it)
+        and the half decode only runs when there is no embedded preview at all."""
+        preview: ExtractedPreview | None = extract_embedded_preview(path)
         flip, cs = exif.orient_flip, exif.colorspace
-        kind: PreviewSourceKind | None = None
+        out_model: str | None = None
+        tone = exposure = long_side = None
         if preview is not None:
-            jpeg, kind = preview.jpeg_bytes, preview.source_kind
-        if preview is None or (preview.source_kind is PreviewSourceKind.DNG_EMBEDDED
-                               and max(preview.width, preview.height) < HALF_RENDER_BELOW_PX):
+            long_side = max(preview.width, preview.height)
+            out_model = build_model_preview_from_embedded(
+                preview.jpeg_bytes, flip, cs, Path(self.settings.previews_dir))
+            tone = classify_tone_family(path.suffix, exif.camera_make)
+            rgb = _upright_srgb_rgb(preview.jpeg_bytes, flip, cs)
+            if rgb is not None:
+                e = analyze_preview_exposure(rgb)
+                exposure = {"mean_prev": e.mean_prev, "clip_hi_prev": e.clip_hi_prev,
+                            "clip_lo_prev": e.clip_lo_prev}
+        artifacts = None
+        if preview is None or (long_side < HALF_RENDER_BELOW_PX and not defer_half):
             try:
                 half = decode_raw_half(path)
-                jpeg, _, _ = render_preview_from_half(half.rgb)
-                flip, cs, kind = 0, PreviewColorSpace.SRGB, PreviewSourceKind.HALF_RENDERED
+                jpeg, _, _ = render_preview_from_half(half.rgb, self.half_render_long_side)
+                artifacts = build_three_tier_previews(
+                    jpeg, 0, PreviewColorSpace.SRGB, PreviewSourceKind.HALF_RENDERED,
+                    Path(self.settings.thumbs_dir), Path(self.settings.previews_dir))
             except Exception as e:
                 if preview is None:
                     raise PreviewUnavailableError(
                         f"no embedded preview and no half decode for {path.name}: {e}") from e
                 log.info("half decode of %s failed (%s); keeping the %dx%d embedded preview",
                          path.name, e, preview.width, preview.height)
-        assert jpeg is not None and kind is not None
-        return build_three_tier_previews(jpeg, flip, cs, kind, Path(self.settings.thumbs_dir),
-                                         Path(self.settings.previews_dir))
+        if artifacts is None:
+            assert preview is not None
+            artifacts = build_three_tier_previews(
+                preview.jpeg_bytes, flip, cs, preview.source_kind,
+                Path(self.settings.thumbs_dir), Path(self.settings.previews_dir))
+        return _Tracks(artifacts=artifacts, model_preview_key=out_model,
+                       model_source_kind=(preview.source_kind.value
+                                          if out_model is not None and preview else None),
+                       tone_family=tone, exposure=exposure, embedded_long_side=long_side)
+
+    # -- ML wide pass ------------------------------------------------------------------
+
+    def _ml_wide_pass(self, job_photos: list[_JobPhoto], summary: dict,
+                      progress: _Progress) -> dict[int, dict[str, Any]]:
+        """DINOv2-S and SigLIP 2 on the model-track preview of every photo of the job that has
+        no vectors yet or got a new preview. Returns photo_id -> saliency for the half
+        diagnostics (also stored in quality_metrics.extra)."""
+        ml = summary["ml"]
+        if self.ml_client is None:
+            ml["skipped"] = "no ml_client"
+            return {}
+        ids = [jp.photo_id for jp in job_photos if not jp.ingest_failed]
+        need = ({jp.photo_id for jp in job_photos if jp.preview_rebuilt}
+                | set(self.store.missing_embeddings(DINOV2_S, ids))
+                | set(self.store.missing_embeddings(SIGLIP2_B16, ids)))
+        todo: list[tuple[int, str]] = []
+        for pid in ids:
+            if pid not in need:
+                continue
+            photo = self.store.get_photo(pid)
+            key = photo and (photo["model_preview_key"] or photo["preview_srgb_key"])
+            if key:
+                todo.append((pid, key))
+        saliency: dict[int, dict[str, Any]] = {}
+        total = len(todo)
+        progress("ml_embed", 0, total, force=True)
+        for start in range(0, total, ML_BATCH):
+            batch = todo[start:start + ML_BATCH]
+            keys = [k for _, k in batch]
+            try:
+                dino = self.ml_client.infer_dinov2(keys)
+                items = _ml_items(dino, len(batch))
+                self.store.save_embeddings(
+                    DINOV2_S, str(dino["version"]), str(dino["backend"]), int(dino["dim"]),
+                    [(pid, it["embedding"]) for (pid, _), it in zip(batch, items, strict=True)])
+                for (pid, _), it in zip(batch, items, strict=True):
+                    sal = {"saliency_centroid": it.get("saliency_centroid"),
+                           "saliency_grid_16x16": it.get("saliency_grid_16x16")}
+                    saliency[pid] = sal
+                    self.store.save_quality_metrics(pid, sal)
+                sig = self.ml_client.infer_siglip2(keys)
+                items = _ml_items(sig, len(batch))
+                self.store.save_embeddings(
+                    SIGLIP2_B16, str(sig["version"]), str(sig["backend"]), int(sig["dim"]),
+                    [(pid, it["embedding"]) for (pid, _), it in zip(batch, items, strict=True)])
+                for (pid, _), it in zip(batch, items, strict=True):
+                    self.store.save_quality_metrics(pid, {
+                        k: v for k, v in it.items() if k == "frame_cat" or k.startswith("s_")})
+                ml["embedded"] += len(batch)
+                ml["batches"] += 1
+            except Exception as e:      # the service down or refusing: the job goes on
+                log.warning("ML wide pass batch at %d failed: %s", start, e)
+                ml["errors"].append(f"{type(e).__name__}: {e}")
+            progress("ml_embed", min(start + len(batch), total), total)
+        progress("ml_embed", total, total, force=True)
+        return saliency
+
+    # -- cull mode: sequential half decode ---------------------------------------------
+
+    def _needs_half_display(self, jp: _JobPhoto, photo: dict) -> bool:
+        """Whether the display track still waits for a render of the half decode: no preview
+        yet, or a Lightroom DNG preview under HALF_RENDER_BELOW_PX. A raw_native preview is
+        never replaced (§5.1 rule 3), nor is a half render."""
+        kind = photo.get("preview_source_kind")
+        if kind is None:
+            return True
+        if kind != PreviewSourceKind.DNG_EMBEDDED:
+            return False
+        long_side = (jp.embedded_long_side if jp.preview_rebuilt
+                     else _cached_long_side(Path(self.settings.previews_dir),
+                                            photo.get("preview_orig_key")))
+        return long_side is None or long_side < HALF_RENDER_BELOW_PX
+
+    def _diag_items(self, job_photos: list[_JobPhoto], photos: dict[int, dict | None],
+                    saliency: dict[int, dict[str, Any]], retry_failed: bool) -> list[_DiagItem]:
+        items = []
+        for jp in job_photos:
+            photo = photos.get(jp.photo_id)
+            if jp.ingest_failed or jp.abs_path is None or jp.rel_path is None or photo is None:
+                continue
+            due = (jp.pixel_changed or photo.get("diagnostic_source_kind") is None
+                   or (retry_failed and photo.get("raw_health") != RAW_HEALTH_OK))
+            if not due:
+                continue
+            exif = photo.get("exif") or {}
+            sal = saliency.get(jp.photo_id)
+            if sal is None:
+                sal = self.store.get_quality_metrics(jp.photo_id) or {}
+            centroid = sal.get("saliency_centroid")
+            items.append(_DiagItem(
+                photo_id=jp.photo_id, shoot=photo["shoot"], abs_path=jp.abs_path,
+                rel_path=jp.rel_path, shutter_s=exif.get("shutter_s"),
+                focal_35mm=exif.get("focal_35mm"), focal_mm=exif.get("focal_length_mm"),
+                model_preview_key=photo.get("model_preview_key"),
+                needs_half_display=self._needs_half_display(jp, photo),
+                saliency_centroid=tuple(centroid) if centroid else None,
+                saliency_grid=sal.get("saliency_grid_16x16")))
+        return items
+
+    def _diagnostic_pass(self, job_photos: list[_JobPhoto], photos: dict[int, dict | None],
+                         saliency: dict[int, dict[str, Any]], summary: dict,
+                         progress: _Progress, retry_failed: bool) -> list[int]:
+        """Half decode + diagnostics of every photo due, files read in rel_path order by one
+        SequentialRawPrefetcher thread and decoded by settings.raw_decode_workers threads.
+        Results are written from this thread. Returns the photo ids diagnosed ok."""
+        items = self._diag_items(job_photos, photos, saliency, retry_failed)
+        diag = summary["diagnostic"]
+        total = len(items)
+        progress("diagnose", 0, total, force=True)
+        if not items:
+            return []
+        yunet, landmarker = self._model_file(YUNET_NAMES), self._model_file(LANDMARKER_NAMES)
+        results: queue.Queue[_DiagOutcome] = queue.Queue()
+        ok_ids: list[int] = []
+        workers = max(1, min(int(self.settings.raw_decode_workers), total))
+
+        def consume(prefetcher: SequentialRawPrefetcher[_DiagItem]) -> None:
+            for item, data in prefetcher:
+                results.put(self._diagnose_one(item, data, yunet, landmarker))
+
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="rawselect-half") as pool:
+            with SequentialRawPrefetcher(items, lambda it: it.abs_path,
+                                         sort_key=lambda it: it.rel_path) as prefetcher:
+                futures = [pool.submit(consume, prefetcher) for _ in range(workers)]
+                done = 0
+                while done < total:
+                    try:
+                        outcome = results.get(timeout=0.5)
+                    except queue.Empty:
+                        if all(f.done() for f in futures) and results.empty():
+                            break
+                        continue
+                    done += 1
+                    if self._persist_diag(outcome, summary):
+                        ok_ids.append(outcome.item.photo_id)
+                    progress("diagnose", done, total)
+                for f in futures:
+                    if f.exception() is not None:
+                        log.error("half-decode consumer died: %s", f.exception())
+                diag["bytes_read"] += prefetcher.bytes_read
+        progress("diagnose", total, total, force=True,
+                 message=f"diagnose: {diag['ok']}/{total} ok")
+        return ok_ids
+
+    def _diagnose_one(self, item: _DiagItem, data: bytes | Exception,
+                      yunet: Path | None, landmarker: Path | None) -> _DiagOutcome:
+        """CPU work for one file, on a pool thread: decode once, then cut the focus crop, the
+        diagnostics and (when the display track needs it) the half-rendered preview from the
+        same pixels. Never raises."""
+        if isinstance(data, Exception):
+            return _DiagOutcome(item, "failed", error=f"read: {type(data).__name__}: {data}")
+        try:
+            decoded = decode_raw_half(data)
+        except RawUnsupportedError as e:
+            return _DiagOutcome(item, RAW_HEALTH_UNSUPPORTED, error=str(e))
+        except (RawCorruptError, RawDecodeError) as e:
+            return _DiagOutcome(item, RAW_HEALTH_CORRUPT, error=str(e))
+        except Exception as e:
+            return _DiagOutcome(item, "failed", error=f"decode: {type(e).__name__}: {e}")
+        del data
+        try:
+            previews_dir = Path(self.settings.previews_dir)
+            res = analyze_half_diagnostic(
+                decoded.rgb, dino_saliency_centroid=item.saliency_centroid,
+                dino_saliency_grid_16x16=item.saliency_grid, shutter_s=item.shutter_s,
+                focal_35mm=item.focal_35mm, focal_mm=item.focal_mm,
+                yunet_path=yunet, landmarker_path=landmarker)
+            crop_key = store_focus_crop(res.crop_jpeg, previews_dir)
+            if item.model_preview_key:
+                prev = _read_rgb(previews_dir / item.model_preview_key)
+                if prev is not None:            # face exposure, on the embedded preview only
+                    analyze_preview_exposure(prev, res.faces)
+            half_artifacts = None
+            if item.needs_half_display:
+                jpeg, _, _ = render_preview_from_half(decoded.rgb, self.half_render_long_side)
+                half_artifacts = build_three_tier_previews(
+                    jpeg, 0, PreviewColorSpace.SRGB, PreviewSourceKind.HALF_RENDERED,
+                    Path(self.settings.thumbs_dir), previews_dir)
+            metrics = {
+                "lapvar_half_global": res.lapvar_half_global,
+                "lapvar_tile_max": res.lapvar_tile_max, "lapvar_tile_med": res.lapvar_tile_med,
+                "tile_max_cx": res.tile_max_cx, "tile_max_cy": res.tile_max_cy,
+                "subject_mask_sharpness": res.subject_mask_sharpness,
+                "subject_bg_sharpness_ratio": res.subject_bg_sharpness_ratio,
+                "directional_anisotropy": res.directional_anisotropy,
+                "spectral_high_freq_ratio": res.spectral_high_freq_ratio,
+                "safe_shutter_ratio": res.safe_shutter_ratio,
+                "dino_roi_lap_p90": res.dino_roi_lap_p90,
+                "crop_center_source": res.crop_center_source,
+                "half_width": decoded.width, "half_height": decoded.height}
+            return _DiagOutcome(item, "ok", diagnostic_source=decoded.diagnostic_source,
+                                metrics=metrics, faces=list(res.faces), crop_key=crop_key,
+                                crop_box={**res.crop_box, "source": res.crop_center_source},
+                                half_artifacts=half_artifacts)
+        except Exception as e:
+            log.exception("diagnostics failed for %s", item.rel_path)
+            return _DiagOutcome(item, "failed", error=f"{type(e).__name__}: {e}")
+
+    def _persist_diag(self, out: _DiagOutcome, summary: dict) -> bool:
+        diag = summary["diagnostic"]
+        diag["ran"] += 1
+        pid = out.item.photo_id
+        try:
+            if out.status == RAW_HEALTH_CORRUPT:
+                diag["corrupt_raw"] += 1
+                self.store.save_photo_tracks(pid, raw_health=RAW_HEALTH_CORRUPT,
+                                             diagnostic_source_kind=DIAG_CORRUPT)
+                log.warning("corrupt RAW %s: %s", out.item.rel_path, out.error)
+                return False
+            if out.status == RAW_HEALTH_UNSUPPORTED:
+                diag["unsupported_raw"] += 1
+                self.store.save_photo_tracks(pid, raw_health=RAW_HEALTH_UNSUPPORTED,
+                                             diagnostic_source_kind=DIAG_SKIPPED_UNSUPPORTED)
+                return False
+            if out.status != "ok":
+                raise RuntimeError(out.error or "diagnostics failed")
+            assert out.crop_key is not None and out.crop_box is not None
+            self.store.save_focus_crop(pid, out.crop_key, out.crop_box)
+            self.store.save_faces(pid, out.faces)
+            self.store.save_quality_metrics(pid, out.metrics)
+            self.store.save_photo_tracks(pid, raw_health=RAW_HEALTH_OK,
+                                         diagnostic_source_kind=out.diagnostic_source)
+            if out.half_artifacts is not None:
+                if self.store.save_preview_artifacts(pid, out.half_artifacts):
+                    summary["previews_built"] += 1
+                    summary["previews_half_rendered"] += 1
+                else:
+                    summary["previews_refused"] += 1
+            diag["ok"] += 1
+            return True
+        except Exception as e:
+            diag["failed"] += 1
+            diag["errors"].append({"photo_id": pid, "rel_path": out.item.rel_path,
+                                   "error": f"{type(e).__name__}: {e}"})
+            log.warning("diagnostics of %s not recorded: %s", out.item.rel_path, e)
+            return False
+
+    def _crop_iqa_pass(self, job_photos: list[_JobPhoto], photos: dict[int, dict | None],
+                       diagnosed: list[int], summary: dict, progress: _Progress) -> None:
+        """TOPIQ-NR / ARNIQA / LIQE-mix on the 768 px crops: those cut by this job, and older
+        ones that never got scores (rawselect-ml was down)."""
+        iqa = summary["crop_iqa"]
+        if self.ml_client is None:
+            iqa["skipped"] = "no ml_client"
+            return
+        ids = list(dict.fromkeys(diagnosed))
+        for jp in job_photos:
+            p = photos.get(jp.photo_id)
+            if (jp.photo_id not in ids and p is not None and p.get("focus_crop_key")
+                    and p.get("raw_health") == RAW_HEALTH_OK
+                    and (self.store.get_quality_metrics(jp.photo_id) or {}).get(
+                        "topiq_crop") is None):
+                ids.append(jp.photo_id)
+        todo = []
+        for pid in ids:
+            photo = self.store.get_photo(pid)
+            if photo is not None and photo.get("focus_crop_key"):
+                todo.append((pid, photo["focus_crop_key"]))
+        total = len(todo)
+        progress("crop_iqa", 0, total, force=True)
+        for start in range(0, total, IQA_BATCH):
+            batch = todo[start:start + IQA_BATCH]
+            try:
+                res = self.ml_client.infer_crop_blur_iqa([k for _, k in batch])
+                for (pid, _), it in zip(batch, _ml_items(res, len(batch)), strict=True):
+                    self.store.save_quality_metrics(pid, {
+                        k: it.get(k) for k in ("topiq_crop", "arniqa_crop", "liqe_score",
+                                               "liqe_blur_prob")})
+                iqa["scored"] += len(batch)
+            except Exception as e:
+                log.warning("crop IQA batch at %d failed: %s", start, e)
+                iqa["errors"].append(f"{type(e).__name__}: {e}")
+            progress("crop_iqa", min(start + len(batch), total), total)
+        progress("crop_iqa", total, total, force=True)
+
+    def _cull_pass(self, shoots: list[str], summary: dict, progress: _Progress) -> None:
+        progress("cull", 0, len(shoots), force=True)
+        for i, shoot in enumerate(shoots):
+            summary["cull"][shoot] = cull_tier_counts(recull_shoot(self.store, shoot))
+            progress("cull", i + 1, len(shoots))
+        progress("cull", len(shoots), len(shoots), force=True)
 
     # -- stages ------------------------------------------------------------------
 
@@ -359,6 +980,57 @@ class IngestAndCacheJobRunner:
                      message=f"{stage.name}: {ok}/{len(results)} ok")
 
 
+# ---------------------------------------------------------------------------
+# cull from stored metrics
+# ---------------------------------------------------------------------------
+
+def _opt_float(v: Any) -> float | None:
+    return None if v is None else float(v)
+
+
+def recull_shoot(store: M0Store, shoot: str) -> list[CullFrameDecision]:
+    """Rerun cull_shoot on a shoot from what the store holds -- vectors, metrics, faces, the
+    shoot's options (ignore_eyes) and the user's scene categories -- and save the decisions.
+    No RAW is read, so a UI switch takes effect at once. Returns the decisions."""
+    frames = store.list_cull_frames(shoot)
+    if not frames:
+        return []
+    emb = store.get_embeddings_for_shoot(shoot, DINOV2_S)
+    quality = store.get_quality_metrics_for_shoot(shoot)
+    faces = store.get_faces_for_shoot(shoot)
+    previous = store.get_cull_results_for_shoot(shoot)
+    ignore_eyes = ignore_eyes_opt(store.get_shoot_opts(shoot))
+    inputs = []
+    for f in frames:
+        pid = f["id"]
+        q = quality.get(pid) or {}
+        prev = previous.get(pid) or {}
+        manual = bool(prev.get("category_manual"))
+        inputs.append(CullFrameInput(
+            photo_id=pid, capture_epoch=_opt_float(f["capture_epoch"]), embedding=emb.get(pid),
+            frame_cat=prev.get("scene_category") if manual else q.get("frame_cat"),
+            category_manual=manual, raw_health=f["raw_health"] or RAW_HEALTH_OK,
+            diagnostic_source_kind=f["diagnostic_source_kind"], tone_family=f["tone_family"],
+            faces=faces.get(pid, []), topiq_crop=_opt_float(q.get("topiq_crop")),
+            arniqa_crop=_opt_float(q.get("arniqa_crop")),
+            liqe_score=_opt_float(q.get("liqe_score")),
+            subject_mask_sharpness=_opt_float(q.get("subject_mask_sharpness")),
+            directional_anisotropy=_opt_float(q.get("directional_anisotropy")),
+            safe_shutter_ratio=_opt_float(q.get("safe_shutter_ratio")),
+            mean_prev=_opt_float(q.get("mean_prev"))))
+    decisions = cull_shoot(inputs, ignore_eyes=ignore_eyes)
+    store.save_cull_decisions(decisions)
+    return decisions
+
+
+def cull_tier_counts(decisions: Sequence[CullFrameDecision]) -> dict[str, int]:
+    """{'photos', 'deletable', <tier>: n} of one cull."""
+    counts = Counter(str(d.tier.value if hasattr(d.tier, "value") else d.tier)
+                     for d in decisions)
+    return {"photos": len(decisions), "deletable": sum(1 for d in decisions if d.deletable),
+            **dict(sorted(counts.items()))}
+
+
 def _abs_path(group: LogicalPhotoGroup, rel_path: str) -> Path:
     for f in (*group.raw_files, *group.dng_files, *group.companion_files):
         if f.rel_path == rel_path:
@@ -374,13 +1046,16 @@ def _summary_message(s: dict) -> str:
 def run_worker_loop(settings: Settings, store: M0Store | None = None,
                     broker: JobBroker | None = None, max_jobs: int | None = None, *,
                     stage_registry: StageRegistry | None = None,
+                    ml_client: MlServiceClient | None = None,
                     poll_timeout_s: float = 5.0,
                     idle_timeout_s: float | None = None) -> int:
     """Take jobs off the broker and run them, one at a time, until max_jobs were handled,
-    nothing arrived for idle_timeout_s, or Ctrl+C. Builds a PostgreSQL store and a Valkey
-    broker from settings when none is given (and closes them on the way out). Returns the
-    number of jobs handled."""
+    nothing arrived for idle_timeout_s, or Ctrl+C. Without a store this is the production
+    worker: it builds a PostgreSQL store, a Valkey broker (unless given) and a client for
+    settings.ml_service_url, and closes them on the way out. Returns the number of jobs
+    handled."""
     owns_store, owns_broker = store is None, broker is None
+    owns_ml = ml_client is None and owns_store and bool(settings.ml_service_url)
     if store is None:
         from ..db import create_pool
         from .store import PostgresM0Store
@@ -388,7 +1063,11 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
     if broker is None:
         from ..queue import ValkeyJobBroker
         broker = ValkeyJobBroker(settings.valkey_url)
-    runner = IngestAndCacheJobRunner(settings, store, broker, stage_registry)
+    if owns_ml:
+        from ..ml_service.client import MlServiceClient
+        ml_client = MlServiceClient(settings.ml_service_url)
+    runner = IngestAndCacheJobRunner(settings, store, broker, stage_registry,
+                                     ml_client=ml_client)
     handled = 0
     idle_since = time.monotonic()
     log.info("worker: waiting for jobs (media_root=%s)", settings.media_root)
@@ -413,6 +1092,8 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
             except Exception as e:
                 log.warning("worker: broker close failed: %s", e)
         runner.close()
+        if owns_ml and ml_client is not None:
+            ml_client.close()
         if owns_store:
             store.close()
     return handled

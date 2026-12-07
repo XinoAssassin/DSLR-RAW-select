@@ -26,6 +26,68 @@ from ..common.types import FileKind, PreviewSourceKind, StageStatus
 
 LR_ACTION_REJECT_FLAG = "reject_flag"
 
+# jobs.mode (0002): 'cull' runs the half decode and every focus / blur stage, 'ingest_only'
+# indexes an already culled library (previews + embeddings) without it (§5.2)
+JOB_MODE_CULL = "cull"
+JOB_MODE_INGEST_ONLY = "ingest_only"
+JOB_MODES = (JOB_MODE_CULL, JOB_MODE_INGEST_ONLY)
+
+# photos columns added by 0002 that the worker writes with PhotoRepository.set_tracks
+PHOTO_TRACK_COLUMNS = ("model_preview_key", "model_source_kind", "diagnostic_source_kind",
+                       "tone_family", "raw_health", "preview_pipeline_ver")
+# quality_metrics' typed columns; any other measurement goes to quality_metrics.extra
+QUALITY_COLUMNS = ("mean_prev", "clip_hi_prev", "clip_lo_prev", "lapvar_half_global",
+                   "lapvar_tile_max", "lapvar_tile_med", "tile_max_cx", "tile_max_cy",
+                   "subject_mask_sharpness", "subject_bg_sharpness_ratio",
+                   "directional_anisotropy", "spectral_high_freq_ratio", "safe_shutter_ratio",
+                   "blur_model_score", "defocus_model_score", "tech_iqa_score", "aes_iqa_score")
+# faces columns besides photo_id; the M4 face_emb is not written here
+FACE_COLUMNS = ("face_idx", "bbox_norm", "det_score", "width_ratio", "eye_sharpness_max",
+                "eye_sharpness_min", "face_sharpness", "blink_score", "ear_min", "gaze_offcenter",
+                "head_yaw", "head_pitch", "thumb_gray")
+CULL_COLUMNS = ("scene_id", "scene_category", "category_manual", "group_id", "tier",
+                "deletable", "stars", "quality_pct", "reasons")
+
+
+def check_job_mode(mode: str) -> str:
+    if mode not in JOB_MODES:
+        raise ValueError(f"job mode must be one of {JOB_MODES}, got {mode!r}")
+    return mode
+
+
+def check_track_columns(fields_: Mapping[str, Any]) -> list[str]:
+    unknown = set(fields_) - set(PHOTO_TRACK_COLUMNS)
+    if unknown:
+        raise ValueError(f"not track columns: {sorted(unknown)}")
+    return [c for c in PHOTO_TRACK_COLUMNS if c in fields_]
+
+
+def clean_number(v: Any) -> Any:
+    """NaN / inf -> None (JSONB rejects them and they mean 'not measured'); numpy scalars ->
+    Python numbers; anything else unchanged."""
+    if isinstance(v, np.generic):
+        v = v.item()
+    if isinstance(v, float) and not np.isfinite(v):
+        return None
+    return v
+
+
+def clean_json(v: Any) -> Any:
+    """clean_number applied through dicts, lists and tuples (tuples become lists)."""
+    if isinstance(v, Mapping):
+        return {str(k): clean_json(x) for k, x in v.items()}
+    if isinstance(v, list | tuple):
+        return [clean_json(x) for x in v]
+    return clean_number(v)
+
+
+def split_quality_metrics(metrics: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(typed column values, extra) of one save_quality_metrics call, both cleaned."""
+    cols = {c: clean_number(metrics[c]) for c in QUALITY_COLUMNS if c in metrics}
+    extra = {k: clean_json(v) for k, v in metrics.items()
+             if k not in QUALITY_COLUMNS and k != "photo_id"}
+    return cols, extra
+
 
 class JobStatus(StrEnum):
     QUEUED = "queued"
@@ -105,6 +167,14 @@ class PhotoRow:
     in_trash: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # 0002: the three pixel tracks (docs/architecture.md §5.2b)
+    model_preview_key: str | None = None
+    display_source_kind: str | None = None
+    model_source_kind: str | None = None
+    diagnostic_source_kind: str | None = None
+    tone_family: str | None = None
+    raw_health: str = "ok"
+    preview_pipeline_ver: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +182,7 @@ class JobRow:
     id: uuid.UUID
     job_type: str
     target_dir: str | None = None
+    mode: str = "cull"
     status: str = JobStatus.QUEUED
     stage_current: str | None = None
     done_count: int = 0
@@ -451,14 +522,24 @@ class PhotoRepository(_Repo):
         the plan)."""
         kind = PreviewSourceKind(source_kind).value
         return self._exec(
-            """UPDATE photos SET preview_source_kind = %s, preview_cs = %s, thumb_key = %s,
-                   preview_orig_key = %s, preview_srgb_key = %s,
-                   orient = COALESCE(%s::smallint, orient), updated_at = now()
+            """UPDATE photos SET preview_source_kind = %s, display_source_kind = %s,
+                   preview_cs = %s, thumb_key = %s, preview_orig_key = %s, preview_srgb_key = %s,
+                   orient = COALESCE(%s::smallint, orient), preview_pipeline_ver = 2,
+                   updated_at = now()
                WHERE id = %s
                  AND NOT (preview_source_kind = 'raw_native' AND preview_orig_key IS NOT NULL
                           AND %s::text <> 'raw_native')""",
-            (kind, preview_cs, thumb_key, preview_orig_key, preview_srgb_key, orient,
+            (kind, kind, preview_cs, thumb_key, preview_orig_key, preview_srgb_key, orient,
              photo_id, kind)) == 1
+
+    def set_tracks(self, photo_id: int, fields_: Mapping[str, Any]) -> None:
+        """Update the 0002 track columns named in `fields_` (PHOTO_TRACK_COLUMNS only)."""
+        cols = check_track_columns(fields_)
+        if not cols:
+            return
+        sets = ", ".join(f"{c} = %s" for c in cols)
+        self._exec(f"UPDATE photos SET {sets}, updated_at = now() WHERE id = %s",
+                   (*(fields_[c] for c in cols), photo_id))
 
     def set_focus_crop(self, photo_id: int, key: str | None, box: Any) -> None:
         self._exec(
@@ -604,11 +685,11 @@ class StageRepository(_Repo):
 
 class JobRepository(_Repo):
     def create(self, job_type: str, target_dir: str | None = None, *, total_count: int = 0,
-               job_id: uuid.UUID | None = None) -> JobRow:
+               job_id: uuid.UUID | None = None, mode: str = JOB_MODE_CULL) -> JobRow:
         return _from_row(JobRow, self._one(
-            f"""INSERT INTO jobs (id, job_type, target_dir, total_count)
-                VALUES (%s, %s, %s, %s) RETURNING {_JOB_COLS}""",
-            (job_id or uuid.uuid4(), job_type, target_dir, total_count)))
+            f"""INSERT INTO jobs (id, job_type, target_dir, total_count, mode)
+                VALUES (%s, %s, %s, %s, %s) RETURNING {_JOB_COLS}""",
+            (job_id or uuid.uuid4(), job_type, target_dir, total_count, check_job_mode(mode))))
 
     def get(self, job_id: uuid.UUID | str) -> JobRow | None:
         return _from_row(JobRow, self._one(
@@ -692,3 +773,151 @@ class LrSyncRepository(_Repo):
 
     def retarget_pending(self, photo_id: int, target_rel_path: str) -> int:
         return self._exec(_RETARGET_PENDING, (target_rel_path, photo_id, target_rel_path))
+
+
+def _ids_or_null(photo_ids: Sequence[int] | None) -> list[int] | None:
+    return None if photo_ids is None else list(photo_ids)
+
+
+class AnalysisRepository(_Repo):
+    """The M2 results hanging off a photo: quality_metrics, faces, cull_results, shoot_opts,
+    and the embedding queries the cull and the search need (docs/architecture.md §5.3)."""
+
+    # -- quality_metrics -------------------------------------------------------------
+
+    def upsert_quality_metrics(self, photo_id: int, metrics: Mapping[str, Any]) -> None:
+        """Merge into the photo's row: the typed columns named in `metrics` are replaced, the
+        other keys are merged into extra; columns and extra keys not named are left alone."""
+        cols, extra = split_quality_metrics(metrics)
+        names = ["photo_id", *cols, "extra"]
+        sets = [f"{c} = EXCLUDED.{c}" for c in cols]
+        sets += ["extra = quality_metrics.extra || EXCLUDED.extra", "updated_at = now()"]
+        self._exec(
+            f"""INSERT INTO quality_metrics ({", ".join(names)})
+                VALUES ({", ".join(["%s"] * len(names))})
+                ON CONFLICT (photo_id) DO UPDATE SET {", ".join(sets)}""",
+            (photo_id, *cols.values(), Jsonb(extra)))
+
+    def quality_metrics(self, *, photo_ids: Sequence[int] | None = None,
+                        shoot: str | None = None) -> dict[int, dict[str, Any]]:
+        """photo_id -> {typed columns..., extra keys...}, for some photos or a whole shoot."""
+        ids = _ids_or_null(photo_ids)
+        cols = ", ".join(f"q.{c}" for c in QUALITY_COLUMNS)
+        rows = self._all(
+            f"""SELECT q.photo_id, {cols}, q.extra FROM quality_metrics q
+                JOIN photos p ON p.id = q.photo_id
+                WHERE (%s::bigint[] IS NULL OR q.photo_id = ANY(%s::bigint[]))
+                  AND (%s::text IS NULL OR p.shoot = %s::text)""",
+            (ids, ids, shoot, shoot))
+        return {r["photo_id"]: {**(r["extra"] or {}), **{c: r[c] for c in QUALITY_COLUMNS}}
+                for r in rows}
+
+    # -- faces -------------------------------------------------------------------------
+
+    def replace_faces(self, photo_id: int, faces: Sequence[Mapping[str, Any]]) -> int:
+        """The photo's faces become exactly `faces` (dicts with FACE_COLUMNS keys)."""
+        self._exec("DELETE FROM faces WHERE photo_id = %s", (photo_id,))
+        values = ["%s::real[]" if c == "bbox_norm" else "%s" for c in FACE_COLUMNS]
+        return self._many(
+            f"""INSERT INTO faces (photo_id, {", ".join(FACE_COLUMNS)})
+                VALUES (%s, {", ".join(values)})""",
+            [(photo_id, *(f.get(c) for c in FACE_COLUMNS)) for f in faces])
+
+    def faces(self, *, shoot: str | None = None,
+              photo_ids: Sequence[int] | None = None) -> list[dict[str, Any]]:
+        ids = _ids_or_null(photo_ids)
+        cols = ", ".join(f"f.{c}" for c in FACE_COLUMNS)
+        return self._all(
+            f"""SELECT f.photo_id, {cols} FROM faces f JOIN photos p ON p.id = f.photo_id
+                WHERE (%s::text IS NULL OR p.shoot = %s::text)
+                  AND (%s::bigint[] IS NULL OR f.photo_id = ANY(%s::bigint[]))
+                ORDER BY f.photo_id, f.face_idx""",
+            (shoot, shoot, ids, ids))
+
+    # -- cull_results ----------------------------------------------------------------------
+
+    def upsert_cull(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        """Rows with photo_id and CULL_COLUMNS keys. The user's marks live in their own table
+        and are never touched."""
+        return self._many(
+            f"""INSERT INTO cull_results (photo_id, {", ".join(CULL_COLUMNS)})
+                VALUES (%s, {", ".join(["%s"] * len(CULL_COLUMNS))})
+                ON CONFLICT (photo_id) DO UPDATE SET
+                    {", ".join(f"{c} = EXCLUDED.{c}" for c in CULL_COLUMNS)},
+                    updated_at = now()""",
+            [(r["photo_id"], *(r[c] for c in CULL_COLUMNS)) for r in rows])
+
+    def cull_results(self, shoot: str) -> dict[int, dict[str, Any]]:
+        rows = self._all(
+            f"""SELECT c.photo_id, {", ".join(f"c.{c}" for c in CULL_COLUMNS)}
+                FROM cull_results c JOIN photos p ON p.id = c.photo_id WHERE p.shoot = %s""",
+            (shoot,))
+        return {r["photo_id"]: r for r in rows}
+
+    def set_scene_category(self, shoot: str, scene_id: str, category: str) -> int:
+        """The user's category for every photo of the scene; returns the rows changed."""
+        return self._exec(
+            """UPDATE cull_results c SET scene_category = %s, category_manual = TRUE,
+                   updated_at = now()
+               FROM photos p
+               WHERE p.id = c.photo_id AND p.shoot = %s AND c.scene_id = %s""",
+            (category, shoot, scene_id))
+
+    def cull_frames(self, shoot: str) -> list[dict[str, Any]]:
+        """What the cull engine needs from photos, for the shoot's photos in the library."""
+        return self._all(
+            """SELECT id, capture_epoch, raw_health, diagnostic_source_kind, tone_family
+               FROM photos WHERE shoot = %s AND NOT in_trash
+               ORDER BY capture_epoch NULLS LAST, id""", (shoot,))
+
+    # -- shoot_opts ------------------------------------------------------------------------
+
+    def shoot_opts(self, shoot: str) -> dict[str, str]:
+        return {r["k"]: r["v"] for r in self._all(
+            "SELECT k, v FROM shoot_opts WHERE shoot = %s ORDER BY k", (shoot,))}
+
+    def set_shoot_opt(self, shoot: str, k: str, v: str) -> None:
+        self._exec(
+            """INSERT INTO shoot_opts (shoot, k, v) VALUES (%s, %s, %s)
+               ON CONFLICT (shoot, k) DO UPDATE SET v = EXCLUDED.v""", (shoot, k, v))
+
+    # -- embeddings --------------------------------------------------------------------------
+
+    def embeddings_for_shoot(self, model: str, shoot: str) -> dict[int, np.ndarray]:
+        rows = self._all(
+            """SELECT e.photo_id, e.vec::text AS vec FROM embeddings e
+               JOIN photos p ON p.id = e.photo_id WHERE e.model = %s AND p.shoot = %s""",
+            (model, shoot))
+        return {r["photo_id"]: parse_halfvec(r["vec"]) for r in rows}
+
+    def missing_embeddings(self, model: str, photo_ids: Sequence[int]) -> list[int]:
+        """The given photos without a vector of `model`, in the given order."""
+        if not photo_ids:
+            return []
+        rows = self._all(
+            """SELECT i.photo_id
+               FROM unnest(%s::bigint[]) WITH ORDINALITY AS i(photo_id, ord)
+               WHERE NOT EXISTS (SELECT 1 FROM embeddings e
+                                 WHERE e.photo_id = i.photo_id AND e.model = %s)
+               ORDER BY i.ord""", (list(photo_ids), model))
+        return [r["photo_id"] for r in rows]
+
+    def search(self, model: str, query_vec: Any, *, shoot: str | None = None,
+               category: str | None = None, tier: str | None = None,
+               limit: int = 50) -> list[dict[str, Any]]:
+        """[{photo_id, score}] by cosine similarity (1 - pgvector's <=> distance), best first,
+        over photos in the library; category and tier filter on cull_results."""
+        dim, literal = halfvec_literal(query_vec)
+        return self._all(
+            """SELECT e.photo_id, 1 - (e.vec <=> %(q)s::halfvec) AS score
+               FROM embeddings e
+               JOIN photos p ON p.id = e.photo_id
+               LEFT JOIN cull_results c ON c.photo_id = e.photo_id
+               WHERE e.model = %(model)s AND e.dim = %(dim)s AND NOT p.in_trash
+                 AND (%(shoot)s::text IS NULL OR p.shoot = %(shoot)s::text)
+                 AND (%(cat)s::text IS NULL OR c.scene_category = %(cat)s::text)
+                 AND (%(tier)s::text IS NULL OR c.tier = %(tier)s::text)
+               ORDER BY e.vec <=> %(q)s::halfvec, e.photo_id
+               LIMIT %(limit)s""",
+            {"q": literal, "model": model, "dim": dim, "shoot": shoot, "cat": category,
+             "tier": tier, "limit": max(0, int(limit))})

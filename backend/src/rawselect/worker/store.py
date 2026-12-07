@@ -20,12 +20,19 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
+import numpy as np
 from psycopg.rows import dict_row
 
 from ..common.paths import normalize_rel_dir
-from ..common.types import FileKind, PreviewSourceKind
-from ..db import (
+from ..common.types import CullTier, FileKind, PreviewSourceKind
+from ..db.repos import (
+    CULL_COLUMNS,
+    FACE_COLUMNS,
+    JOB_MODE_CULL,
     LR_ACTION_REJECT_FLAG,
+    QUALITY_COLUMNS,
+    AnalysisRepository,
+    EmbeddingBackendMismatchError,
     JobRepository,
     JobStatus,
     LogicalPhotoReconcilePlan,
@@ -33,27 +40,44 @@ from ..db import (
     PhotoRepository,
     ScannedFileRecord,
     StageRepository,
+    check_embed_backend,
+    check_job_mode,
+    check_track_columns,
     choose_lr_sync_rel_path,
     choose_pixel_file,
+    clean_json,
+    clean_number,
+    embed_backend_key,
     plan_photo_reconciliation,
+    split_quality_metrics,
 )
 from ..imaging import BuiltPreviewArtifacts
 from ..ingest import ExtractedExif, LogicalPhotoGroup
 from ..pipeline import StageState, StageStateStore
+from ..stages import CullFrameDecision, DetectedFaceDiagnostic
+from ..stages.cull_engine import CATEGORIES
 
 # exif_meta's typed columns, filled from the ExtractedExif attributes of the same name
 EXIF_COLUMNS = ("camera_make", "camera_model", "lens_model", "focal_length_mm", "focal_35mm",
                 "shutter_s", "f_number", "iso", "exposure_bias", "gps_lat", "gps_lon",
                 "gps_alt", "raw_width", "raw_height")
+# the few EXIF values the review UI shows next to a cull verdict
+EXIF_SUMMARY_COLUMNS = ("shutter_s", "f_number", "iso", "focal_35mm", "camera_model")
 
 PHOTO_COLUMNS = ("id", "shoot", "rel_dir", "stem", "capture_time", "capture_epoch", "orient",
                  "preview_cs", "preview_source_kind", "thumb_key", "preview_orig_key",
-                 "preview_srgb_key", "focus_crop_key", "focus_crop_box", "status", "in_trash")
-JOB_COLUMNS = ("id", "job_type", "target_dir", "status", "stage_current", "done_count",
+                 "preview_srgb_key", "focus_crop_key", "focus_crop_box", "status", "in_trash",
+                 "model_preview_key", "display_source_kind", "model_source_kind",
+                 "diagnostic_source_kind", "tone_family", "raw_health", "preview_pipeline_ver")
+JOB_COLUMNS = ("id", "job_type", "target_dir", "mode", "status", "stage_current", "done_count",
                "total_count", "error", "created_at", "started_at", "finished_at")
 LR_QUEUE_COLUMNS = ("id", "photo_id", "target_rel_path", "action", "queued_at", "synced_at")
 _CULL_COLUMNS = ("scene_category", "group_id", "tier", "deletable", "stars", "quality_pct",
                  "reasons")
+# the per-face values the faces table has no column for; kept in quality_metrics.extra
+_FACES_EXTRA = "faces_extra"
+_FACE_EXTRA_FIELDS = ("eye_center_xy_norm", "inner_clip_hi", "preview_face_mean")
+_IGNORE_EYES = "ignore_eyes"
 
 # The queue module calls a finished job 'succeeded'; jobs.status (db.JobStatus) says 'done'.
 _JOB_STATUS_ALIASES = {"succeeded": JobStatus.DONE.value, "completed": JobStatus.DONE.value}
@@ -101,11 +125,31 @@ def _in_library(f: Mapping[str, Any]) -> bool:
     return bool(f["is_present"]) and f.get("trash_orig_rel_path") is None
 
 
+def _main_face_view(faces: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Box and eye summary of face 0 (the largest) from faces rows, for the review UI."""
+    if not faces:
+        return None
+    f = min(faces, key=lambda r: r["face_idx"])
+    return {"bbox_norm": [float(v) for v in f["bbox_norm"]], "det_score": f["det_score"],
+            "width_ratio": f["width_ratio"], "blink_score": f["blink_score"],
+            "ear_min": f["ear_min"], "eye_sharpness_min": f["eye_sharpness_min"],
+            "eye_sharpness_max": f["eye_sharpness_max"], "face_count": len(faces)}
+
+
+def _cull_view(cull: Mapping[str, Any]) -> dict[str, Any]:
+    return {c: _jsonable(cull.get(c)) for c in CULL_COLUMNS} | {
+        "category_manual": bool(cull.get("category_manual") or False),
+        "deletable": bool(cull.get("deletable") or False),
+        "reasons": list(cull.get("reasons") or [])}
+
+
 def _photo_view(photo: Mapping[str, Any], files: Iterable[Mapping[str, Any]],
                 mark: Mapping[str, Any] | None, cull: Mapping[str, Any] | None,
-                exif: Mapping[str, Any] | None) -> dict[str, Any]:
+                exif: Mapping[str, Any] | None,
+                faces: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """The one photo shape both stores return. The §5.1 flags are derived from the files the
-    same way plan_photo_reconciliation derives them."""
+    same way plan_photo_reconciliation derives them. The cull verdict is there twice: flat
+    (the M0 keys) and as `cull` (None before the first cull)."""
     files = sorted(files, key=lambda f: f["rel_path"])
     present = [ScannedFileRecord(rel_dir=photo["rel_dir"], stem=photo["stem"], ext=f["ext"],
                                  rel_path=f["rel_path"], file_kind=f["file_kind"],
@@ -132,12 +176,18 @@ def _photo_view(photo: Mapping[str, Any], files: Iterable[Mapping[str, Any]],
     out["user_pick"] = int(mark.get("user_pick") or 0)
     out["user_stars"] = mark.get("user_stars")
     out["accepted_suggestion"] = bool(mark.get("accepted_suggestion") or False)
+    out["cull"] = _cull_view(cull) if cull is not None else None
     cull = cull or {}
     for c in _CULL_COLUMNS:
         out["model_stars" if c == "stars" else c] = _jsonable(cull.get(c))
+    out["scene_id"] = cull.get("scene_id")
+    out["category_manual"] = bool(cull.get("category_manual") or False)
     out["deletable"] = bool(cull.get("deletable") or False)
     out["reasons"] = list(cull.get("reasons") or [])
     out["exif"] = ({c: exif.get(c) for c in EXIF_COLUMNS} if exif is not None else None)
+    out["exif_summary"] = ({c: exif.get(c) for c in EXIF_SUMMARY_COLUMNS}
+                           if exif is not None else None)
+    out["main_face"] = _main_face_view(faces)
     return out
 
 
@@ -162,6 +212,79 @@ def _capture_datetime(iso: str | None) -> datetime | None:
 
 
 # ---------------------------------------------------------------------------
+# M2 rows: faces, cull decisions, quality metrics
+# ---------------------------------------------------------------------------
+
+def _face_row(face: DetectedFaceDiagnostic) -> dict[str, Any]:
+    """A faces row (FACE_COLUMNS) from a detection."""
+    row = {c: clean_number(getattr(face, c)) for c in FACE_COLUMNS
+           if c not in ("bbox_norm", "thumb_gray")}
+    row["face_idx"] = int(face.face_idx)
+    row["bbox_norm"] = [float(v) for v in face.bbox_norm]
+    row["thumb_gray"] = bytes(face.thumb_gray) if face.thumb_gray else None
+    return row
+
+
+def _face_extra(face: DetectedFaceDiagnostic) -> dict[str, Any]:
+    return clean_json({"face_idx": int(face.face_idx),
+                       **{k: getattr(face, k) for k in _FACE_EXTRA_FIELDS}})
+
+
+def _face_from(row: Mapping[str, Any], extra: Mapping[str, Any] | None) -> DetectedFaceDiagnostic:
+    """DetectedFaceDiagnostic back from a faces row and its faces_extra entry."""
+    extra = extra or {}
+    x, y, w, h = (float(v) for v in row["bbox_norm"])
+    eye = extra.get("eye_center_xy_norm") or (x + w / 2, y + h * 0.4)
+    thumb = row.get("thumb_gray")
+    return DetectedFaceDiagnostic(
+        face_idx=int(row["face_idx"]), bbox_norm=(x, y, w, h),
+        det_score=float(row["det_score"]), width_ratio=float(row["width_ratio"]),
+        eye_center_xy_norm=(float(eye[0]), float(eye[1])),
+        **{c: row.get(c) for c in FACE_COLUMNS if c not in (
+            "face_idx", "bbox_norm", "det_score", "width_ratio", "thumb_gray")},
+        thumb_gray=bytes(thumb) if thumb else b"",
+        inner_clip_hi=extra.get("inner_clip_hi"),
+        preview_face_mean=extra.get("preview_face_mean"))
+
+
+def _faces_by_photo(rows: Iterable[Mapping[str, Any]],
+                    quality: Mapping[int, Mapping[str, Any]]
+                    ) -> dict[int, list[DetectedFaceDiagnostic]]:
+    out: dict[int, list[DetectedFaceDiagnostic]] = {}
+    for r in sorted(rows, key=lambda r: (r["photo_id"], r["face_idx"])):
+        extras = {e.get("face_idx"): e
+                  for e in (quality.get(r["photo_id"]) or {}).get(_FACES_EXTRA) or []}
+        out.setdefault(r["photo_id"], []).append(_face_from(r, extras.get(r["face_idx"])))
+    return out
+
+
+def _cull_row(d: CullFrameDecision) -> dict[str, Any]:
+    return {"photo_id": int(d.photo_id), "scene_id": d.scene_id,
+            "scene_category": d.scene_category, "category_manual": bool(d.category_manual),
+            "group_id": d.group_id, "tier": CullTier(d.tier).value,
+            "deletable": bool(d.deletable), "stars": int(d.stars),
+            "quality_pct": clean_number(float(d.quality_pct)), "reasons": list(d.reasons)}
+
+
+def _check_category(category: str) -> str:
+    if category not in CATEGORIES:
+        raise ValueError(f"category must be one of {CATEGORIES}, got {category!r}")
+    return category
+
+
+def _unit_query(query_vec: Any) -> np.ndarray:
+    q = np.asarray(query_vec, np.float32).ravel()
+    if q.size == 0 or not np.isfinite(q).all():
+        raise ValueError("query vector must be a non-empty finite 1-D vector")
+    return q
+
+
+def ignore_eyes_opt(opts: Mapping[str, str]) -> bool:
+    """shoot_opts 'ignore_eyes' as a bool ('true' / '1' / 'yes' are on)."""
+    return str(opts.get(_IGNORE_EYES, "")).strip().lower() in ("true", "1", "yes", "on")
+
+
+# ---------------------------------------------------------------------------
 # protocol
 # ---------------------------------------------------------------------------
 
@@ -169,7 +292,7 @@ def _capture_datetime(iso: str | None) -> datetime | None:
 class M0Store(Protocol):
     # jobs
     def create_job(self, job_type: str, target_dir: str | None = None, *,
-                   job_id: str | None = None) -> dict: ...
+                   job_id: str | None = None, mode: str = JOB_MODE_CULL) -> dict: ...
     def get_job(self, job_id: Any) -> dict | None: ...
     def list_jobs(self, limit: int = 50) -> list[dict]: ...
     def update_job_progress(self, job_id: Any, *, status: str | None = None,
@@ -202,6 +325,27 @@ class M0Store(Protocol):
     def enqueue_lr_rejects(self, photo_ids: list[int]) -> list[dict]: ...
     def list_pending_lr_rejects(self) -> list[dict]: ...
     def ack_lr_rejects(self, queue_ids: list[int]) -> int: ...
+
+    # M2: pixel tracks, embeddings, faces, metrics, cull (docs/architecture.md §5.2b, §5.3)
+    def save_photo_tracks(self, photo_id: int, **fields: Any) -> None: ...
+    def save_embeddings(self, model: str, version: str, backend: str, dim: int,
+                        items: list[tuple[int, list[float]]]) -> int: ...
+    def get_embeddings_for_shoot(self, shoot: str, model: str) -> dict[int, np.ndarray]: ...
+    def missing_embeddings(self, model: str, photo_ids: Sequence[int]) -> list[int]: ...
+    def save_faces(self, photo_id: int, faces: list[DetectedFaceDiagnostic]) -> None: ...
+    def get_faces_for_shoot(self, shoot: str) -> dict[int, list[DetectedFaceDiagnostic]]: ...
+    def save_quality_metrics(self, photo_id: int, metrics: dict) -> None: ...
+    def get_quality_metrics(self, photo_id: int) -> dict | None: ...
+    def get_quality_metrics_for_shoot(self, shoot: str) -> dict[int, dict]: ...
+    def save_cull_decisions(self, decisions: list[CullFrameDecision]) -> int: ...
+    def get_cull_results_for_shoot(self, shoot: str) -> dict[int, dict]: ...
+    def list_cull_frames(self, shoot: str) -> list[dict]: ...
+    def get_shoot_opts(self, shoot: str) -> dict[str, str]: ...
+    def set_shoot_opt(self, shoot: str, k: str, v: str) -> None: ...
+    def set_scene_manual_category(self, shoot: str, scene_id: str, category: str) -> int: ...
+    def search_by_embedding(self, model: str, query_vec: list[float], *,
+                            shoot: str | None = None, category: str | None = None,
+                            tier: str | None = None, limit: int = 50) -> list[dict]: ...
 
     # pipeline
     def stage_state_store(self) -> StageStateStore: ...
@@ -292,12 +436,13 @@ class PostgresM0Store:
         return _view({c: getattr(row, c) for c in JOB_COLUMNS}, JOB_COLUMNS)
 
     def create_job(self, job_type: str, target_dir: str | None = None, *,
-                   job_id: str | None = None) -> dict:
+                   job_id: str | None = None, mode: str = JOB_MODE_CULL) -> dict:
         jid = _as_uuid(job_id) if job_id is not None else None
         if job_id is not None and jid is None:
             raise ValueError(f"job_id must be a UUID, got {job_id!r}")
         with self._pool.connection() as conn:
-            return self._job_view(JobRepository(conn).create(job_type, target_dir, job_id=jid))
+            return self._job_view(JobRepository(conn).create(job_type, target_dir, job_id=jid,
+                                                             mode=mode))
 
     def get_job(self, job_id: Any) -> dict | None:
         jid = _as_uuid(job_id)
@@ -401,8 +546,11 @@ class PostgresM0Store:
         exifs = {r["photo_id"]: r for r in _q_all(
             conn, f"SELECT photo_id, {', '.join(EXIF_COLUMNS)} FROM exif_meta "
                   "WHERE photo_id = ANY(%s)", (ids,))}
+        faces: dict[int, list[dict]] = {}
+        for f in AnalysisRepository(conn).faces(photo_ids=ids):
+            faces.setdefault(f["photo_id"], []).append(f)
         return [_photo_view(p, files[p["id"]], marks.get(p["id"]), culls.get(p["id"]),
-                            exifs.get(p["id"])) for p in photos]
+                            exifs.get(p["id"]), faces.get(p["id"], ())) for p in photos]
 
     def list_photos(self, *, shoot: str | None = None, tier: str | None = None,
                     deletable: bool | None = None, has_companion_non_raw: bool | None = None,
@@ -495,6 +643,102 @@ class PostgresM0Store:
         with self._pool.connection() as conn:
             return LrSyncRepository(conn).ack(queue_ids)
 
+    # -- M2 ------------------------------------------------------------------------------
+
+    def save_photo_tracks(self, photo_id: int, **fields: Any) -> None:
+        with self._pool.connection() as conn:
+            PhotoRepository(conn).set_tracks(photo_id, fields)
+
+    def save_embeddings(self, model: str, version: str, backend: str, dim: int,
+                        items: list[tuple[int, list[float]]]) -> int:
+        items = _checked_vectors(dim, items)
+        with self._pool.connection() as conn:
+            return StageRepository(conn).put_embeddings(model, version, backend, items)
+
+    def get_embeddings_for_shoot(self, shoot: str, model: str) -> dict[int, np.ndarray]:
+        with self._pool.connection() as conn:
+            return AnalysisRepository(conn).embeddings_for_shoot(model, shoot)
+
+    def missing_embeddings(self, model: str, photo_ids: Sequence[int]) -> list[int]:
+        with self._pool.connection() as conn:
+            return AnalysisRepository(conn).missing_embeddings(model, photo_ids)
+
+    def save_faces(self, photo_id: int, faces: list[DetectedFaceDiagnostic]) -> None:
+        with self._pool.connection() as conn:
+            repo = AnalysisRepository(conn)
+            repo.replace_faces(photo_id, [_face_row(f) for f in faces])
+            repo.upsert_quality_metrics(photo_id, {_FACES_EXTRA: [_face_extra(f) for f in faces]})
+
+    def get_faces_for_shoot(self, shoot: str) -> dict[int, list[DetectedFaceDiagnostic]]:
+        with self._pool.connection() as conn:
+            repo = AnalysisRepository(conn)
+            return _faces_by_photo(repo.faces(shoot=shoot), repo.quality_metrics(shoot=shoot))
+
+    def save_quality_metrics(self, photo_id: int, metrics: dict) -> None:
+        with self._pool.connection() as conn:
+            AnalysisRepository(conn).upsert_quality_metrics(photo_id, metrics)
+
+    def get_quality_metrics(self, photo_id: int) -> dict | None:
+        with self._pool.connection() as conn:
+            return AnalysisRepository(conn).quality_metrics(photo_ids=[photo_id]).get(photo_id)
+
+    def get_quality_metrics_for_shoot(self, shoot: str) -> dict[int, dict]:
+        with self._pool.connection() as conn:
+            return AnalysisRepository(conn).quality_metrics(shoot=shoot)
+
+    def save_cull_decisions(self, decisions: list[CullFrameDecision]) -> int:
+        with self._pool.connection() as conn:
+            return AnalysisRepository(conn).upsert_cull([_cull_row(d) for d in decisions])
+
+    def get_cull_results_for_shoot(self, shoot: str) -> dict[int, dict]:
+        with self._pool.connection() as conn:
+            rows = AnalysisRepository(conn).cull_results(shoot)
+        return {pid: _cull_view(r) for pid, r in rows.items()}
+
+    def list_cull_frames(self, shoot: str) -> list[dict]:
+        with self._pool.connection() as conn:
+            return AnalysisRepository(conn).cull_frames(shoot)
+
+    def get_shoot_opts(self, shoot: str) -> dict[str, str]:
+        with self._pool.connection() as conn:
+            return AnalysisRepository(conn).shoot_opts(shoot)
+
+    def set_shoot_opt(self, shoot: str, k: str, v: str) -> None:
+        with self._pool.connection() as conn:
+            AnalysisRepository(conn).set_shoot_opt(shoot, k, str(v))
+
+    def set_scene_manual_category(self, shoot: str, scene_id: str, category: str) -> int:
+        _check_category(category)
+        with self._pool.connection() as conn:
+            return AnalysisRepository(conn).set_scene_category(shoot, scene_id, category)
+
+    def search_by_embedding(self, model: str, query_vec: list[float], *,
+                            shoot: str | None = None, category: str | None = None,
+                            tier: str | None = None, limit: int = 50) -> list[dict]:
+        q = _unit_query(query_vec)
+        with self._pool.connection() as conn:
+            hits = AnalysisRepository(conn).search(model, q, shoot=shoot, category=category,
+                                                   tier=tier, limit=limit)
+            if not hits:
+                return []
+            ids = [h["photo_id"] for h in hits]
+            rows = {r["id"]: r for r in _q_all(
+                conn, f"SELECT {', '.join(PHOTO_COLUMNS)} FROM photos WHERE id = ANY(%s)",
+                (ids,))}
+            views = self._views(conn, [rows[i] for i in ids if i in rows])
+        scores = {h["photo_id"]: float(h["score"]) for h in hits}
+        return [{**v, "score": scores[v["id"]]} for v in views]
+
+
+def _checked_vectors(dim: int, items: Iterable[tuple[int, Any]]) -> list[tuple[int, Any]]:
+    out = []
+    for photo_id, vec in items:
+        n = int(np.asarray(vec).size)
+        if n != int(dim):
+            raise ValueError(f"photo {photo_id}: {n}-d vector, the batch says dim={dim}")
+        out.append((int(photo_id), vec))
+    return out
+
 
 # ---------------------------------------------------------------------------
 # in memory
@@ -533,10 +777,16 @@ class InMemoryM0Store:
         self._files: dict[str, dict[str, Any]] = {}        # rel_path -> photo_files row
         self._exif: dict[int, dict[str, Any]] = {}
         self._marks: dict[int, dict[str, Any]] = {}
-        self._cull: dict[int, dict[str, Any]] = {}         # filled by later (M2) stages
+        self._cull: dict[int, dict[str, Any]] = {}
         self._lr_queue: dict[int, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._stage_states = _LockedStageStateStore()
+        # M2: (photo_id, model) -> row with a float16 vec, as halfvec stores it
+        self._embeddings: dict[tuple[int, str], dict[str, Any]] = {}
+        self._meta: dict[str, str] = {}
+        self._faces: dict[int, list[dict[str, Any]]] = {}
+        self._quality: dict[int, dict[str, Any]] = {}    # {"cols": {...}, "extra": {...}}
+        self._shoot_opts: dict[str, dict[str, str]] = {}
 
     def close(self) -> None:
         pass
@@ -547,16 +797,18 @@ class InMemoryM0Store:
     # -- jobs ------------------------------------------------------------------
 
     def create_job(self, job_type: str, target_dir: str | None = None, *,
-                   job_id: str | None = None) -> dict:
+                   job_id: str | None = None, mode: str = JOB_MODE_CULL) -> dict:
         jid = _as_uuid(job_id) if job_id is not None else uuid.uuid4()
         if jid is None:
             raise ValueError(f"job_id must be a UUID, got {job_id!r}")
+        check_job_mode(mode)
         with self._lock:
             if str(jid) in self._jobs:
                 raise ValueError(f"job {jid} already exists")
             row = {"id": str(jid), "job_type": job_type, "target_dir": target_dir,
-                   "status": JobStatus.QUEUED.value, "stage_current": None, "done_count": 0,
-                   "total_count": 0, "error": None, "created_at": _now(), "started_at": None,
+                   "mode": mode, "status": JobStatus.QUEUED.value, "stage_current": None,
+                   "done_count": 0, "total_count": 0, "error": None, "created_at": _now(),
+                   "started_at": None,
                    "finished_at": None, "_seq": next(self._job_seq)}
             self._jobs[row["id"]] = row
             return _view(row, JOB_COLUMNS)
@@ -620,7 +872,10 @@ class InMemoryM0Store:
                 "capture_epoch": None, "orient": 0, "preview_cs": None,
                 "preview_source_kind": None, "thumb_key": None, "preview_orig_key": None,
                 "preview_srgb_key": None, "focus_crop_key": None, "focus_crop_box": None,
-                "status": "discovered", "in_trash": False}
+                "status": "discovered", "in_trash": False, "model_preview_key": None,
+                "display_source_kind": None, "model_source_kind": None,
+                "diagnostic_source_kind": None, "tone_family": None, "raw_health": "ok",
+                "preview_pipeline_ver": 2}
             self._photo_by_key[(plan.rel_dir, plan.stem)] = photo_id
         if not plan.has_file_changes:
             return photo_id
@@ -678,10 +933,11 @@ class InMemoryM0Store:
             if (photo["preview_source_kind"] == PreviewSourceKind.RAW_NATIVE
                     and photo["preview_orig_key"] and kind != PreviewSourceKind.RAW_NATIVE):
                 return False        # §5.1 rule 3: never downgrade a raw_native preview
-            photo.update(preview_source_kind=kind, preview_cs=str(artifacts.colorspace),
+            photo.update(preview_source_kind=kind, display_source_kind=kind,
+                         preview_cs=str(artifacts.colorspace),
                          thumb_key=artifacts.thumb_key,
                          preview_orig_key=artifacts.preview_orig_key,
-                         preview_srgb_key=artifacts.preview_srgb_key)
+                         preview_srgb_key=artifacts.preview_srgb_key, preview_pipeline_ver=2)
             return True
 
     def save_focus_crop(self, photo_id: int, crop_key: str, crop_box: dict) -> None:
@@ -699,7 +955,8 @@ class InMemoryM0Store:
     def _photo_view(self, photo_id: int) -> dict:
         return copy.deepcopy(_photo_view(
             self._photos[photo_id], self._files_of(photo_id), self._marks.get(photo_id),
-            self._cull.get(photo_id), self._exif.get(photo_id)))
+            self._cull.get(photo_id), self._exif.get(photo_id),
+            self._faces.get(photo_id, ())))
 
     def list_shoots(self) -> list[dict]:
         with self._lock:
@@ -835,12 +1092,165 @@ class InMemoryM0Store:
                     n += 1
         return n
 
+    # -- M2 ------------------------------------------------------------------------------
+
+    def _shoot_ids(self, shoot: str) -> list[int]:
+        return [pid for pid, p in self._photos.items() if p["shoot"] == shoot]
+
+    def save_photo_tracks(self, photo_id: int, **fields: Any) -> None:
+        cols = check_track_columns(fields)
+        with self._lock:
+            self._photo(photo_id).update({c: fields[c] for c in cols})
+
+    def save_embeddings(self, model: str, version: str, backend: str, dim: int,
+                        items: list[tuple[int, list[float]]]) -> int:
+        """StageRepository.put_embeddings, in dicts: the same backend guard and stamp."""
+        if not backend:
+            raise ValueError("embedding backend must be named")
+        items = _checked_vectors(dim, items)
+        vecs = []
+        for pid, vec in items:
+            arr = np.asarray(vec, np.float32).ravel()
+            if not np.isfinite(arr).all():
+                raise ValueError("embedding has NaN or inf")
+            vecs.append((pid, arr.astype(np.float16)))
+        with self._lock:
+            key = embed_backend_key(model)
+            check_embed_backend(model, self._meta.get(key), backend)
+            if key not in self._meta:
+                other = next((r["backend"] for (_, m), r in self._embeddings.items()
+                              if m == model and r["backend"] != backend), None)
+                if other is not None:
+                    raise EmbeddingBackendMismatchError(model, other, backend)
+                self._meta[key] = backend
+            for pid, arr in vecs:
+                self._photo(pid)
+                self._embeddings[(pid, model)] = {"version": version, "backend": backend,
+                                                  "dim": int(dim), "vec": arr}
+        return len(vecs)
+
+    def get_embeddings_for_shoot(self, shoot: str, model: str) -> dict[int, np.ndarray]:
+        with self._lock:
+            return {pid: self._embeddings[(pid, model)]["vec"].astype(np.float32)
+                    for pid in self._shoot_ids(shoot) if (pid, model) in self._embeddings}
+
+    def missing_embeddings(self, model: str, photo_ids: Sequence[int]) -> list[int]:
+        with self._lock:
+            return [pid for pid in photo_ids if (pid, model) not in self._embeddings]
+
+    def _merge_quality(self, photo_id: int, metrics: Mapping[str, Any]) -> None:
+        cols, extra = split_quality_metrics(metrics)
+        row = self._quality.setdefault(photo_id, {"cols": {}, "extra": {}})
+        row["cols"].update(cols)
+        row["extra"].update(copy.deepcopy(extra))
+
+    def _quality_view(self, photo_id: int) -> dict[str, Any] | None:
+        row = self._quality.get(photo_id)
+        if row is None:
+            return None
+        return copy.deepcopy({**row["extra"],
+                              **{c: row["cols"].get(c) for c in QUALITY_COLUMNS}})
+
+    def save_faces(self, photo_id: int, faces: list[DetectedFaceDiagnostic]) -> None:
+        with self._lock:
+            self._photo(photo_id)
+            self._faces[photo_id] = [{"photo_id": photo_id, **_face_row(f)} for f in faces]
+            self._merge_quality(photo_id, {_FACES_EXTRA: [_face_extra(f) for f in faces]})
+
+    def get_faces_for_shoot(self, shoot: str) -> dict[int, list[DetectedFaceDiagnostic]]:
+        with self._lock:
+            ids = self._shoot_ids(shoot)
+            rows = [r for pid in ids for r in self._faces.get(pid, [])]
+            quality = {pid: self._quality_view(pid) or {} for pid in ids}
+        return _faces_by_photo(rows, quality)
+
+    def save_quality_metrics(self, photo_id: int, metrics: dict) -> None:
+        with self._lock:
+            self._photo(photo_id)
+            self._merge_quality(photo_id, metrics)
+
+    def get_quality_metrics(self, photo_id: int) -> dict | None:
+        with self._lock:
+            return self._quality_view(photo_id)
+
+    def get_quality_metrics_for_shoot(self, shoot: str) -> dict[int, dict]:
+        with self._lock:
+            return {pid: q for pid in self._shoot_ids(shoot)
+                    if (q := self._quality_view(pid)) is not None}
+
+    def save_cull_decisions(self, decisions: list[CullFrameDecision]) -> int:
+        rows = [_cull_row(d) for d in decisions]
+        with self._lock:
+            for r in rows:
+                self._photo(r["photo_id"])
+                self._cull[r["photo_id"]] = {**r, "updated_at": _now()}
+        return len(rows)
+
+    def get_cull_results_for_shoot(self, shoot: str) -> dict[int, dict]:
+        with self._lock:
+            return {pid: _cull_view(self._cull[pid]) for pid in self._shoot_ids(shoot)
+                    if pid in self._cull}
+
+    def list_cull_frames(self, shoot: str) -> list[dict]:
+        cols = ("id", "capture_epoch", "raw_health", "diagnostic_source_kind", "tone_family")
+        with self._lock:
+            ps = [self._photos[pid] for pid in self._shoot_ids(shoot)
+                  if not self._photos[pid]["in_trash"]]
+            ps.sort(key=lambda p: (p["capture_epoch"] is None, p["capture_epoch"] or 0.0,
+                                   p["id"]))
+            return [{c: p[c] for c in cols} for p in ps]
+
+    def get_shoot_opts(self, shoot: str) -> dict[str, str]:
+        with self._lock:
+            return dict(sorted(self._shoot_opts.get(shoot, {}).items()))
+
+    def set_shoot_opt(self, shoot: str, k: str, v: str) -> None:
+        with self._lock:
+            self._shoot_opts.setdefault(shoot, {})[k] = str(v)
+
+    def set_scene_manual_category(self, shoot: str, scene_id: str, category: str) -> int:
+        _check_category(category)
+        n = 0
+        with self._lock:
+            for pid in self._shoot_ids(shoot):
+                c = self._cull.get(pid)
+                if c is not None and c["scene_id"] == scene_id:
+                    c.update(scene_category=category, category_manual=True, updated_at=_now())
+                    n += 1
+        return n
+
+    def search_by_embedding(self, model: str, query_vec: list[float], *,
+                            shoot: str | None = None, category: str | None = None,
+                            tier: str | None = None, limit: int = 50) -> list[dict]:
+        """Cosine similarity, as 1 - pgvector's <=> distance; best first, ties by photo id."""
+        q = _unit_query(query_vec)
+        qn = float(np.linalg.norm(q))
+        with self._lock:
+            hits = []
+            for (pid, m), row in self._embeddings.items():
+                p = self._photos[pid]
+                cull = self._cull.get(pid) or {}
+                if (m != model or row["dim"] != q.size or p["in_trash"]
+                        or (shoot is not None and p["shoot"] != shoot)
+                        or (category is not None and cull.get("scene_category") != category)
+                        or (tier is not None and cull.get("tier") != tier)):
+                    continue
+                v = row["vec"].astype(np.float32)
+                vn = float(np.linalg.norm(v))
+                score = float(q @ v) / (qn * vn) if qn > 0 and vn > 0 else 0.0
+                hits.append((score, pid))
+            hits.sort(key=lambda h: (-h[0], h[1]))
+            return [{**self._photo_view(pid), "score": score}
+                    for score, pid in hits[:max(0, int(limit))]]
+
 
 __all__ = [
     "EXIF_COLUMNS",
+    "EXIF_SUMMARY_COLUMNS",
     "TERMINAL_JOB_STATUSES",
     "InMemoryM0Store",
     "M0Store",
     "PostgresM0Store",
+    "ignore_eyes_opt",
     "normalize_job_status",
 ]

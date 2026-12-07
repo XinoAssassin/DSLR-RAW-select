@@ -1,21 +1,25 @@
 """rawselect-server: the FastAPI app (docs/architecture.md §4, §5.2, §6).
 
 REST over the M0 store, the manual "scan and process" trigger (enqueued on the broker for
-rawselect-worker), SSE relay of the worker's progress events, the three cache tiers streamed
-with content-addressed ETags, soft delete into <media_root>/_trash, and the queue the
-RawSelectBridge.lrplugin pulls Lightroom rejects from.
+rawselect-worker, in `cull` or `ingest_only` mode), SSE relay of the worker's progress events,
+the three cache tiers streamed with content-addressed ETags, soft delete into
+<media_root>/_trash, and the queue the RawSelectBridge.lrplugin pulls Lightroom rejects from.
+M2 adds the per-shoot cull switches (ignore_eyes, a scene's category), which re-cull the shoot
+from stored metrics at once, and SigLIP 2 text search through rawselect-ml.
 
 The store is synchronous (psycopg), so endpoints that touch it are plain `def` and run in the
-thread pool; only the broker calls are awaited. No torch here: the server never does GPU work.
+thread pool; only the broker calls are awaited. No torch here: the server never does GPU work,
+it only asks rawselect-ml for a query's text vector.
 """
 from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
@@ -25,8 +29,12 @@ from starlette.concurrency import run_in_threadpool
 from ..common.config import Settings, get_settings
 from ..common.paths import normalize_rel_dir
 from ..queue import Job, JobBroker, JobEvent, JobStatus
-from ..worker.store import M0Store, normalize_job_status
+from ..worker.runner import SIGLIP2_B16, cull_tier_counts, recull_shoot
+from ..worker.store import M0Store, ignore_eyes_opt, normalize_job_status
 from .trash import move_files_to_trash, restore_files_from_trash
+
+if TYPE_CHECKING:
+    from ..ml_service.client import MlServiceClient
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +54,17 @@ class ScanRequest(BaseModel):
     target_dir: str | None = Field(default=None,
                                    description="dir under the media root; empty = whole library")
     retry_failed: bool = False
+    mode: Literal["cull", "ingest_only"] = Field(
+        default="cull", description="cull: half decode + focus / blur verdicts (a new shoot); "
+                                    "ingest_only: previews + embeddings (a culled library)")
+
+
+class ShootOptionsRequest(BaseModel):
+    ignore_eyes: bool
+
+
+class SceneCategoryRequest(BaseModel):
+    category: Literal["portrait", "documentary", "landscape"]
 
 
 class MarkRequest(BaseModel):
@@ -88,9 +107,30 @@ def _settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
+def _ml(request: Request) -> MlServiceClient:
+    ml = request.app.state.ml_client
+    if ml is None:
+        raise HTTPException(503, "rawselect-ml is not configured")
+    return ml
+
+
 StoreDep = Annotated[M0Store, Depends(_store)]
 BrokerDep = Annotated[JobBroker, Depends(_broker)]
 SettingsDep = Annotated[Settings, Depends(_settings)]
+# Any: the client class is only imported for type checking, so the server stays torch-free
+MlDep = Annotated[Any, Depends(_ml)]
+
+
+def _require_shoot(store: M0Store, shoot: str) -> None:
+    if not store.list_cull_frames(shoot):
+        raise HTTPException(404, f"no photos in shoot {shoot!r}")
+
+
+def _recull(store: M0Store, shoot: str) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    decisions = recull_shoot(store, shoot)
+    return {"counts": cull_tier_counts(decisions),
+            "recull_ms": round((time.perf_counter() - t0) * 1000, 2)}
 
 
 def _get_photo_or_404(store: M0Store, photo_id: int) -> dict:
@@ -189,21 +229,28 @@ async def _event_stream(broker: JobBroker, job_id: str | None, max_events: int |
 
 def create_server_app(settings: Settings | None = None, store: M0Store | None = None,
                       broker: JobBroker | None = None, *,
+                      ml_client: MlServiceClient | None = None,
                       sse_keepalive_s: float = SSE_KEEPALIVE_S) -> FastAPI:
     """The rawselect-server app. Without `store` / `broker`, a PostgreSQL store and a Valkey
-    broker are built from settings when the app starts and closed when it stops; passed-in
-    ones are used as they are and left open."""
+    broker are built from settings when the app starts and closed when it stops -- and then,
+    without `ml_client`, a client for settings.ml_service_url too; passed-in ones are used as
+    they are and left open. Search answers 503 while there is no ML client."""
     settings = settings or get_settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         owned_store: M0Store | None = None
         owned_broker: JobBroker | None = None
+        owned_ml: MlServiceClient | None = None
         if app.state.store is None:
             from ..db import create_pool
             from ..worker.store import PostgresM0Store
             owned_store = PostgresM0Store(create_pool(settings.db_url), owns_pool=True)
             app.state.store = owned_store
+            if app.state.ml_client is None and settings.ml_service_url:
+                from ..ml_service.client import MlServiceClient
+                owned_ml = MlServiceClient(settings.ml_service_url)
+                app.state.ml_client = owned_ml
         if app.state.broker is None:
             from ..queue import ValkeyJobBroker
             owned_broker = ValkeyJobBroker(settings.valkey_url)
@@ -211,6 +258,9 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
         try:
             yield
         finally:
+            if owned_ml is not None:
+                app.state.ml_client = None
+                owned_ml.close()
             if owned_broker is not None:
                 app.state.broker = None
                 try:
@@ -225,6 +275,7 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
     app.state.settings = settings
     app.state.store = store
     app.state.broker = broker
+    app.state.ml_client = ml_client
 
     # -- service ---------------------------------------------------------------------
 
@@ -248,8 +299,8 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
             raise HTTPException(400, str(e)) from e
         if target is not None and target.split("/")[0] == settings.trash_dirname:
             raise HTTPException(400, f"{settings.trash_dirname}/ is never scanned")
-        job = await run_in_threadpool(store.create_job, "scan", target)
-        params = {"target_dir": target, "retry_failed": body.retry_failed}
+        job = await run_in_threadpool(lambda: store.create_job("scan", target, mode=body.mode))
+        params = {"target_dir": target, "retry_failed": body.retry_failed, "mode": body.mode}
         try:
             await broker.enqueue(Job("scan", params, job_id=job["id"]))
         except Exception as e:
@@ -262,7 +313,7 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
         except Exception as e:      # progress is best effort; the job itself is queued
             log.warning("job %s: queued event not published: %s", job["id"], e)
         return {"job_id": job["id"], "status": "queued", "target_dir": target,
-                "retry_failed": body.retry_failed}
+                "retry_failed": body.retry_failed, "mode": body.mode}
 
     @app.get("/api/v1/jobs")
     def list_jobs(store: StoreDep,
@@ -292,6 +343,46 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
     @app.get("/api/v1/shoots")
     def list_shoots(store: StoreDep) -> list[dict]:
         return store.list_shoots()
+
+    @app.get("/api/v1/shoots/{shoot}/options")
+    def get_shoot_options(shoot: str, store: StoreDep) -> dict:
+        _require_shoot(store, shoot)
+        opts = store.get_shoot_opts(shoot)
+        return {"shoot": shoot, "ignore_eyes": ignore_eyes_opt(opts), "options": opts}
+
+    @app.post("/api/v1/shoots/{shoot}/options")
+    def set_shoot_options(shoot: str, body: ShootOptionsRequest, store: StoreDep) -> dict:
+        """ignore_eyes switches the closed-eye rules off for the shoot (a second camera's
+        frames: averted eyes are normal there); the shoot is re-culled from stored metrics."""
+        _require_shoot(store, shoot)
+        store.set_shoot_opt(shoot, "ignore_eyes", "true" if body.ignore_eyes else "false")
+        opts = store.get_shoot_opts(shoot)
+        return {"shoot": shoot, "ignore_eyes": ignore_eyes_opt(opts), "options": opts,
+                **_recull(store, shoot)}
+
+    @app.post("/api/v1/shoots/{shoot}/scenes/{scene_id}/category")
+    def set_scene_category(shoot: str, scene_id: str, body: SceneCategoryRequest,
+                           store: StoreDep) -> dict:
+        """The user's category for one scene (portrait gets the full cull, documentary and
+        landscape only focus marks); the shoot is re-culled from stored metrics."""
+        n = store.set_scene_manual_category(shoot, scene_id, body.category)
+        if n == 0:
+            raise HTTPException(404, f"no scene {scene_id!r} in shoot {shoot!r}")
+        return {"shoot": shoot, "scene_id": scene_id, "category": body.category,
+                "photos": n, **_recull(store, shoot)}
+
+    @app.get("/api/v1/search")
+    def search(store: StoreDep, ml: MlDep, q: Annotated[str, Query(min_length=1)],
+               shoot: str | None = None, category: str | None = None, tier: str | None = None,
+               limit: Annotated[int, Query(ge=1, le=500)] = 50) -> dict:
+        """Natural-language search (zh / en) over the SigLIP 2 image vectors."""
+        try:
+            (vec,) = ml.embed_text([q], model=SIGLIP2_B16)
+        except Exception as e:
+            raise HTTPException(502, f"rawselect-ml text embedding failed: {e}") from e
+        items = store.search_by_embedding(SIGLIP2_B16, vec, shoot=shoot, category=category,
+                                          tier=tier, limit=limit)
+        return {"query": q, "model": SIGLIP2_B16, "items": items}
 
     @app.get("/api/v1/photos")
     def list_photos(store: StoreDep, shoot: str | None = None, tier: str | None = None,
@@ -453,6 +544,9 @@ INDEX_HTML = """<!doctype html>
 <form id="scan-form">
   <label>目录（相对 DSLR 根目录，留空 = 全库增量扫描）
     <input type="text" id="target-dir" placeholder="2026/2026-12-06"></label>
+  <label>模式 <select id="mode">
+    <option value="cull">完整废片初筛（cull）</option>
+    <option value="ingest_only">仅归档索引（ingest_only）</option></select></label>
   <label><input type="checkbox" id="retry-failed"> 重跑失败的阶段</label>
   <button type="submit">扫描并开始处理</button>
 </form>
@@ -513,7 +607,8 @@ document.getElementById("scan-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const out = document.getElementById("scan-result");
   const body = { target_dir: document.getElementById("target-dir").value.trim() || null,
-                 retry_failed: document.getElementById("retry-failed").checked };
+                 retry_failed: document.getElementById("retry-failed").checked,
+                 mode: document.getElementById("mode").value };
   try {
     const res = await api("/api/v1/jobs/scan", {
       method: "POST", headers: { "Content-Type": "application/json" },
