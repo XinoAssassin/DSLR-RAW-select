@@ -36,7 +36,10 @@ const HEADING = "text-[11px] font-medium tracking-[0.06em] text-ink-secondary";
 const BADGE = "rounded-[2px] border border-hairline px-1.5 text-[10px] leading-4 text-ink-secondary";
 
 const CROP_SOURCE_LABEL: Record<string, string> = {
+  face_af: "对焦点·人脸",
   face: "人脸眼部",
+  af_point: "相机对焦点",
+  saliency_focus: "主体焦点",
   saliency: "显著主体",
   sharpest_tile: "清晰区域",
 };

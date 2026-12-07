@@ -92,7 +92,14 @@ export interface FocusCropBox {
   src_w: number;
   src_h: number;
   /** What centred the crop. */
-  source?: "face" | "saliency" | "sharpest_tile" | (string & {});
+  source?:
+    | "face_af"
+    | "face"
+    | "af_point"
+    | "saliency_focus"
+    | "saliency"
+    | "sharpest_tile"
+    | (string & {});
 }
 
 /** `cull` of a photo view (`_cull_view`); null before the first cull. */
