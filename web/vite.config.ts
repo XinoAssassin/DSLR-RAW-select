@@ -19,10 +19,14 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          react: ["react", "react-dom"],
-          virtual: ["@tanstack/react-virtual"],
-          icons: ["lucide-react"],
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (id.includes("react-dom") || id.includes("scheduler") || /[\\/]react[\\/]/.test(id)) {
+            return "react";
+          }
+          if (id.includes("@tanstack")) return "virtual";
+          if (id.includes("lucide-react")) return "icons";
+          return undefined;
         },
       },
     },
