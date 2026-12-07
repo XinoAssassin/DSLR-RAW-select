@@ -23,7 +23,7 @@ SERVICES = {
     "rawselect-ml",
 }
 DATASETS = {
-    "pgdata": "/var/lib/postgresql/data",
+    "pgdata": "/var/lib/postgresql",
     "valkey": "/data",
     "thumbs": "/cache/thumbs",
     "previews": "/cache/previews",
@@ -70,7 +70,7 @@ def test_exactly_five_services(services: dict) -> None:
 
 def test_postgres(services: dict) -> None:
     pg = services["rawselect-postgres"]
-    assert pg["image"] == "pgvector/pgvector:pg17"
+    assert pg["image"] == "pgvector/pgvector:pg18"
     assert pg["mem_limit"] == "2g"
     assert pg["shm_size"] == "256m"
     cmd = " ".join(pg["command"])
@@ -102,6 +102,8 @@ def test_worker_mounts_library_read_only(services: dict) -> None:
     worker = services["rawselect-worker"]
     dslr = [v for v in _volumes(worker) if _target(v)[0] == "/media/dslr"]
     assert dslr == ["${DSLR_HOST_PATH}:/media/dslr:ro"]
+    models = [v for v in _volumes(worker) if _target(v)[0] == "/cache/models"]
+    assert models == ["${HIGHSPEED_ROOT}/models:/cache/models:ro"]
     assert worker["command"] == ["uv", "run", "--no-sync", "rawselect", "worker"]
     assert "rawselect-ml:8001" in _env(worker)["RAWSELECT_ML_SERVICE_URL"]
     assert set(worker["depends_on"]) == {"rawselect-postgres", "rawselect-valkey", "rawselect-ml"}

@@ -4,7 +4,7 @@ Five containers (`docs/architecture.md` §3–§4) on `Xino-NAS` (192.168.2.33):
 
 | Service | Image | GPU | Photo library `/media/dslr` | Host port |
 |---|---|---|---|---|
-| `rawselect-postgres` | `pgvector/pgvector:pg17` | – | – | – |
+| `rawselect-postgres` | `pgvector/pgvector:pg18` | – | – | – |
 | `rawselect-valkey` | `valkey/valkey:8-alpine` | – | – | – |
 | `rawselect-server` | `backend/Dockerfile.cpu` | – | read-write, `_trash` moves only | `SERVER_PORT` (8780) |
 | `rawselect-worker` | `backend/Dockerfile.cpu` | – | **read-only** | – |
@@ -17,7 +17,7 @@ Run once in the TrueNAS shell as root. The parent dataset sets `compression=lz4`
 
 ```bash
 zfs create -o compression=lz4 -o atime=off highspeed/rawselect
-zfs create -o recordsize=8K   -o com.sun:auto-snapshot=true  highspeed/rawselect/pgdata
+zfs create -o recordsize=16K  -o com.sun:auto-snapshot=true  highspeed/rawselect/pgdata
 zfs create -o recordsize=16K  -o com.sun:auto-snapshot=false highspeed/rawselect/valkey
 zfs create -o recordsize=32K  -o com.sun:auto-snapshot=false highspeed/rawselect/thumbs
 zfs create -o recordsize=128K -o com.sun:auto-snapshot=false highspeed/rawselect/previews
@@ -26,7 +26,7 @@ zfs create -o recordsize=1M   -o com.sun:auto-snapshot=false highspeed/rawselect
 
 | Dataset | `recordsize` | Container path | Snapshots |
 |---|---|---|---|
-| `pgdata` | 8K (PostgreSQL page) | `/var/lib/postgresql/data` | **on** — the only non-rebuildable state |
+| `pgdata` | 16K (PostgreSQL 18 + pgvector on NVMe/LZ4) | `/var/lib/postgresql` | **on** — the only non-rebuildable state |
 | `valkey` | 16K | `/data` | off |
 | `thumbs` | 32K (15–30 KB grid thumbnails) | `/cache/thumbs` | off — rebuildable cache |
 | `previews` | 128K (~120–350 KB previews / 1:1 crops) | `/cache/previews` | off — rebuildable cache |

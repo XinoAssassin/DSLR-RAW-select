@@ -16,7 +16,7 @@ x-db-env: &db-env
 services:
   rawselect-postgres:
     container_name: rawselect-postgres
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:pg18
     restart: unless-stopped
     mem_limit: 2g
     shm_size: 256m
@@ -38,7 +38,7 @@ services:
       - -c
       - max_connections=32
     volumes:
-      - ${HIGHSPEED_ROOT}/pgdata:/var/lib/postgresql/data
+      - ${HIGHSPEED_ROOT}/pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
@@ -109,6 +109,7 @@ services:
       - ${DSLR_HOST_PATH}:/media/dslr:ro
       - ${HIGHSPEED_ROOT}/thumbs:/cache/thumbs
       - ${HIGHSPEED_ROOT}/previews:/cache/previews
+      - ${HIGHSPEED_ROOT}/models:/cache/models:ro
     depends_on:
       rawselect-postgres:
         condition: service_healthy
