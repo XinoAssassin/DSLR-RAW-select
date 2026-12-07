@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     previews_dir: Path = Path("/cache/previews")
     models_dir: Path = Path("/cache/models")
     trash_dirname: str = "_trash"
+    web_dist_dir: Path | None = None  # the built web SPA (web/dist); None = M0 control page
     exiftool_pool_size: int = 2
     raw_decode_workers: int = 4
     gpu_memory_fraction: float = 0.80

@@ -2,7 +2,8 @@
 
 REST over the M0 store, the manual "scan and process" trigger (enqueued on the broker for
 rawselect-worker, in `cull` or `ingest_only` mode), SSE relay of the worker's progress events,
-the three cache tiers streamed with content-addressed ETags, soft delete into
+the three cache tiers streamed with content-addressed ETags, the built web SPA (web/dist) with
+the M0 control page as its fallback, soft delete into
 <media_root>/_trash, and the queue the RawSelectBridge.lrplugin pulls Lightroom rejects from.
 M2 adds the per-shoot cull switches (ignore_eyes, a scene's category), which re-cull the shoot
 from stored metrics at once, and SigLIP 2 text search through rawselect-ml.
@@ -44,6 +45,11 @@ SSE_KEEPALIVE_S = 15.0
 _TERMINAL_EVENTS = frozenset({JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED})
 _MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
                 ".png": "image/png"}
+# Explicit, so the Windows registry cannot turn .js into text/plain through mimetypes.
+_WEB_MEDIA_TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+                    ".svg": "image/svg+xml", ".ico": "image/x-icon", ".json": "application/json",
+                    ".woff2": "font/woff2", ".woff": "font/woff", ".map": "application/json",
+                    **_MEDIA_TYPES}
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +199,20 @@ def _cached_file_response(request: Request, root: Path, key: str | None) -> Resp
     return FileResponse(path, media_type=media_type, headers=headers)
 
 
+def _web_file_response(root: Path, rel: str, cache_control: str) -> FileResponse:
+    """root/rel, or 404 when it is not a regular file inside root: '..', absolute paths and
+    symlinks that resolve outside root are all rejected."""
+    try:
+        root = root.resolve()
+        target = (root / rel).resolve()
+    except (OSError, ValueError) as e:
+        raise HTTPException(404, "not found") from e
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(404, "not found")
+    return FileResponse(target, media_type=_WEB_MEDIA_TYPES.get(target.suffix.lower()),
+                        headers={"Cache-Control": cache_control})
+
+
 def _sse(event: JobEvent) -> str:
     """One SSE message. `job_status` is the event status in jobs.status terms ('succeeded'
     -> 'done'), so a client can compare it with GET /api/v1/jobs directly."""
@@ -230,12 +250,18 @@ async def _event_stream(broker: JobBroker, job_id: str | None, max_events: int |
 def create_server_app(settings: Settings | None = None, store: M0Store | None = None,
                       broker: JobBroker | None = None, *,
                       ml_client: MlServiceClient | None = None,
-                      sse_keepalive_s: float = SSE_KEEPALIVE_S) -> FastAPI:
+                      sse_keepalive_s: float = SSE_KEEPALIVE_S,
+                      web_dist_dir: Path | None = None) -> FastAPI:
     """The rawselect-server app. Without `store` / `broker`, a PostgreSQL store and a Valkey
     broker are built from settings when the app starts and closed when it stops -- and then,
     without `ml_client`, a client for settings.ml_service_url too; passed-in ones are used as
-    they are and left open. Search answers 503 while there is no ML client."""
+    they are and left open. Search answers 503 while there is no ML client.
+
+    `web_dist_dir` (default settings.web_dist_dir) is the built web SPA: GET / serves its
+    index.html and /assets/* its hashed bundles. Without it, or before it is built, GET / is
+    the M0 control page, which GET /control always is."""
     settings = settings or get_settings()
+    dist_dir = web_dist_dir if web_dist_dir is not None else settings.web_dist_dir
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -283,9 +309,42 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
     def health() -> dict:
         return {"status": "ok", "service": SERVICE_NAME}
 
+    # -- web UI ----------------------------------------------------------------------
+
     @app.get("/", response_class=HTMLResponse)
-    def index() -> HTMLResponse:
+    def index() -> Response:
+        """The SPA when it is built (no-cache: it names the current hashed bundles), else the
+        M0 control page."""
+        if dist_dir is not None and (dist_dir / "index.html").is_file():
+            return FileResponse(dist_dir / "index.html", media_type="text/html; charset=utf-8",
+                                headers={"Cache-Control": "no-cache"})
         return HTMLResponse(INDEX_HTML)
+
+    @app.get("/control", response_class=HTMLResponse)
+    def control() -> HTMLResponse:
+        """The zero-JS-build M0 control page, kept as the operator's fallback."""
+        return HTMLResponse(INDEX_HTML)
+
+    @app.get("/assets/{asset_path:path}", include_in_schema=False)
+    def web_asset(asset_path: str) -> FileResponse:
+        """Vite puts a content hash in every file name under dist/assets/, so they never
+        change: cache them for good."""
+        if dist_dir is None:
+            raise HTTPException(404, "web assets not built")
+        return _web_file_response(dist_dir / "assets", asset_path, IMMUTABLE_CACHE)
+
+    def _favicon(name: str) -> FileResponse:
+        if dist_dir is None:
+            raise HTTPException(404, "web assets not built")
+        return _web_file_response(dist_dir, name, "no-cache")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon_ico() -> FileResponse:
+        return _favicon("favicon.ico")
+
+    @app.get("/favicon.svg", include_in_schema=False)
+    def favicon_svg() -> FileResponse:
+        return _favicon("favicon.svg")
 
     # -- jobs ------------------------------------------------------------------------
 

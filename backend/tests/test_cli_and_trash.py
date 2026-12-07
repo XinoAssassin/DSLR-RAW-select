@@ -283,7 +283,7 @@ def test_serve_and_ml_serve(monkeypatch: pytest.MonkeyPatch) -> None:
     runs = []
     monkeypatch.setattr("uvicorn.run", lambda app, **kw: runs.append((app, kw)))
     _fake_module(monkeypatch, "rawselect.server.app",
-                 create_server_app=lambda settings: ("server", settings))
+                 create_server_app=lambda settings, web_dist_dir=None: ("server", settings))
     _fake_module(monkeypatch, "rawselect.ml_service.app",
                  create_ml_app=lambda settings: ("ml", settings))
 

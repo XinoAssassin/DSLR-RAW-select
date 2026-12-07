@@ -30,6 +30,9 @@ _PACKAGES = [
     ("fastapi", "fastapi", "fastapi"),
 ]
 
+# cli.py -> rawselect -> src -> backend -> the repo checkout
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 def _redact_url(url: str) -> str:
     """Hide the password in 'scheme://user:password@host/db', so doctor output can be shared."""
@@ -98,6 +101,7 @@ def collect_doctor_report(settings: Settings | None = None) -> dict[str, Any]:
             "valkey_url": _redact_url(settings.valkey_url),
             "ml_service_url": settings.ml_service_url,
             "trash_dirname": settings.trash_dirname,
+            "web_dist_dir": str(settings.web_dist_dir) if settings.web_dist_dir else None,
             "prefer_nvjpeg": settings.prefer_nvjpeg,
             "gpu_memory_fraction": settings.gpu_memory_fraction,
         },
@@ -177,14 +181,23 @@ def _cmd_db_migrate(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _resolve_web_dist_dir(settings: Settings, repo_root: Path | None = None) -> Path | None:
+    """settings.web_dist_dir (RAWSELECT_WEB_DIST_DIR) when set; else the repo checkout's
+    web/dist once `pnpm run build` has produced its index.html; else None (M0 control page)."""
+    if settings.web_dist_dir is not None:
+        return settings.web_dist_dir
+    candidate = (repo_root or _REPO_ROOT) / "web" / "dist"
+    return candidate if (candidate / "index.html").is_file() else None
+
+
 def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
     import uvicorn
 
     from rawselect.server.app import create_server_app
 
     setup_logging(settings.log_level, service="server")
-    uvicorn.run(create_server_app(settings), host=args.host, port=args.port,
-                log_level=settings.log_level.lower())
+    app = create_server_app(settings, web_dist_dir=_resolve_web_dist_dir(settings))
+    uvicorn.run(app, host=args.host, port=args.port, log_level=settings.log_level.lower())
     return 0
 
 
