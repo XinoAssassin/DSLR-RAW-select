@@ -80,6 +80,43 @@ class MlServiceClient:
         body["params"] = dict(params or {})
         return self._call("POST", f"/v1/infer/{model_key}", body)
 
+    def _infer_b64(self, model_key: str, keys: Sequence[str] | None,
+                   jpegs_b64: Sequence[str] | None, flips: Sequence[int] | None,
+                   params: dict[str, Any] | None) -> dict[str, Any]:
+        body: dict[str, Any] = {"keys": list(keys or []), "jpeg_b64": list(jpegs_b64 or []),
+                                "params": dict(params or {})}
+        if flips is not None:
+            body["flips"] = [int(f) for f in flips]
+        return self._call("POST", f"/v1/infer/{model_key}", body)["result"]
+
+    def infer_dinov2(self, preview_keys: list[str] | None = None,
+                     inline_jpegs_b64: list[str] | None = None, *,
+                     flips: Sequence[int] | None = None,
+                     params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """dinov2_s result: items with a 384-d embedding, saliency_centroid [cx, cy] in 0..1
+        and saliency_grid_16x16 (256 floats, row-major, 0..1)."""
+        return self._infer_b64("dinov2_s", preview_keys, inline_jpegs_b64, flips, params)
+
+    def infer_siglip2(self, preview_keys: list[str] | None = None,
+                      inline_jpegs_b64: list[str] | None = None, *,
+                      flips: Sequence[int] | None = None,
+                      params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """siglip2_b16 result: items with a 768-d embedding, s_portrait / s_documentary /
+        s_landscape (mean prompt similarity) and frame_cat."""
+        return self._infer_b64("siglip2_b16", preview_keys, inline_jpegs_b64, flips, params)
+
+    def infer_crop_blur_iqa(self, crop_keys: list[str] | None = None,
+                            inline_jpegs_b64: list[str] | None = None, *,
+                            params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """crop_blur_iqa result for 768x768 1:1 subject crops: topiq_crop, arniqa_crop,
+        liqe_score (higher = sharper) and liqe_blur_prob per item."""
+        return self._infer_b64("crop_blur_iqa", crop_keys, inline_jpegs_b64, None, params)
+
+    def embed_text(self, queries: list[str], model: str = "siglip2_b16") -> list[list[float]]:
+        """L2-normalised text vectors (zh or en) in the image embedding space of `model`."""
+        r = self._call("POST", "/v1/embed-text", {"queries": list(queries), "model": model})
+        return r["vectors"]
+
     def close(self) -> None:
         self._http.close()
 

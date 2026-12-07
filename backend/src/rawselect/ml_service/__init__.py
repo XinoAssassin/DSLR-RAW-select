@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .app import (
     DecodeCheckRequest,
+    EmbedTextRequest,
     InferContext,
     InferenceHandler,
     InferRequest,
@@ -22,11 +23,29 @@ from .gpu_manager import (
     lanczos4_resize_gpu,
     probe_compute_environment,
 )
+from .models import (
+    BUILTIN_MODEL_KEYS,
+    CROP_BLUR_IQA,
+    DINOV2_S,
+    PORTRAIT_AWARE_PROMPTS,
+    SCENE_CATEGORIES,
+    SIGLIP2_B16,
+    builtin_handlers,
+    crop_blur_iqa_handler,
+    dinov2_handler,
+    register_builtin_models,
+    saliency_summary,
+    siglip2_handler,
+)
 
 __all__ = [
     "BACKEND_CPU",
     "BACKEND_NVJPEG",
+    "BUILTIN_MODEL_KEYS",
+    "CROP_BLUR_IQA",
+    "DINOV2_S",
     "DecodeCheckRequest",
+    "EmbedTextRequest",
     "GpuModelManager",
     "InferContext",
     "InferRequest",
@@ -35,11 +54,20 @@ __all__ = [
     "MlRuntime",
     "MlServiceClient",
     "MlServiceError",
+    "PORTRAIT_AWARE_PROMPTS",
+    "SCENE_CATEGORIES",
+    "SIGLIP2_B16",
+    "builtin_handlers",
     "cap_long_side_for_iqa",
     "create_ml_app",
+    "crop_blur_iqa_handler",
     "decode_jpegs_gpu",
+    "dinov2_handler",
     "lanczos4_resize_gpu",
     "probe_compute_environment",
+    "register_builtin_models",
     "register_inference_handler",
+    "saliency_summary",
+    "siglip2_handler",
     "unregister_inference_handler",
 ]

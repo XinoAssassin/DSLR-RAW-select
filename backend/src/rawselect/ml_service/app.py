@@ -3,7 +3,9 @@
 No database, no /media/dslr: inputs are preview keys relative to the shared, read-only
 /cache/previews (settings.previews_dir), or inline base64 JPEGs when the app is created with
 allow_inline_jpeg=True (tests). Model handlers plug in through register_inference_handler and
-are served at POST /v1/infer/{model_key}, one resident model at a time via GpuModelManager.
+are served at POST /v1/infer/{model_key}, one resident model at a time via GpuModelManager;
+text-capable ones (siglip2_b16) also at POST /v1/embed-text. The production handlers live in
+models.py and are registered on app creation unless register_builtins=False.
 """
 from __future__ import annotations
 
@@ -64,12 +66,20 @@ class InferContext:
         return cap_long_side_for_iqa(img, self.settings.iqa_max_long_side)
 
 
+class EmbedTextRequest(BaseModel):
+    queries: list[str] = Field(min_length=1, max_length=MAX_BATCH)
+    model: str = "siglip2_b16"
+
+
 @dataclass(frozen=True)
 class InferenceHandler:
     """load(device) -> model, run by GpuModelManager when model_key becomes resident.
-    infer(model, ctx) -> JSON-able dict, run while the model is held."""
+    infer(model, ctx) -> JSON-able dict, run while the model is held.
+    embed_text(model, queries) -> one vector per query, for models that also embed text."""
     load: Callable[[str], Any]
     infer: Callable[[Any, InferContext], dict[str, Any]]
+    embed_text: Callable[[Any, list[str]], list[list[float]]] | None = None
+    version: str | None = None
 
 
 _GLOBAL_HANDLERS: dict[str, InferenceHandler] = {}
@@ -94,19 +104,30 @@ class MlRuntime:
     manager: GpuModelManager
     allow_inline_jpeg: bool = False
     handlers: dict[str, InferenceHandler] = field(default_factory=dict)
+    builtin_handlers: dict[str, InferenceHandler] = field(default_factory=dict)
 
     def register_inference_handler(self, model_key: str, handler: InferenceHandler) -> None:
         self.handlers[model_key] = handler
+
+    def register_builtin_handler(self, model_key: str, handler: InferenceHandler) -> None:
+        """The production models (models.py): served unless a handler of the same key is
+        registered app-locally or process-wide, and listed apart as builtin_models."""
+        self.builtin_handlers[model_key] = handler
 
     def handler_for(self, model_key: str) -> InferenceHandler | None:
         if model_key in self.handlers:
             return self.handlers[model_key]
         with _GLOBAL_LOCK:
-            return _GLOBAL_HANDLERS.get(model_key)
+            if model_key in _GLOBAL_HANDLERS:
+                return _GLOBAL_HANDLERS[model_key]
+        return self.builtin_handlers.get(model_key)
 
     def model_keys(self) -> list[str]:
         with _GLOBAL_LOCK:
             return sorted(set(self.handlers) | set(_GLOBAL_HANDLERS))
+
+    def builtin_model_keys(self) -> list[str]:
+        return sorted(self.builtin_handlers)
 
     # -- inputs --------------------------------------------------------------
 
@@ -165,13 +186,32 @@ def _fit_long_side(h: int, w: int, long_side: int) -> tuple[int, int]:
 
 def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager | None = None,
                   allow_inline_jpeg: bool = False,
-                  handlers: dict[str, InferenceHandler] | None = None) -> FastAPI:
+                  handlers: dict[str, InferenceHandler] | None = None,
+                  register_builtins: bool = True) -> FastAPI:
+    """register_builtins adds dinov2_s, siglip2_b16 and crop_blur_iqa (models.py) as the
+    lowest-precedence handlers; nothing is loaded until the first request for one."""
     settings = settings or get_settings()
     manager = manager or GpuModelManager(memory_fraction=settings.gpu_memory_fraction)
     rt = MlRuntime(settings=settings, manager=manager, allow_inline_jpeg=allow_inline_jpeg,
                    handlers=dict(handlers or {}))
+    if register_builtins:
+        from .models import register_builtin_models  # models.py imports this module
+        register_builtin_models(rt.register_builtin_handler)
     app = FastAPI(title="rawselect-ml", version="0.1.0")
     app.state.runtime = rt
+
+    def run_held(model_key: str, handler: InferenceHandler, fn: Callable[[Any], Any]) -> Any:
+        """fn(model) with model_key resident and held; errors mapped to HTTP statuses."""
+        try:
+            with manager.use(model_key, handler.load) as model:
+                return fn(model)
+        except HTTPException:
+            raise
+        except Exception as e:
+            if type(e).__name__ == "OutOfMemoryError":       # torch.cuda.OutOfMemoryError
+                manager.unload_all()
+                raise HTTPException(503, f"out of GPU memory in {model_key}: {e}") from None
+            raise HTTPException(500, f"{model_key} failed: {type(e).__name__}: {e}") from None
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -180,11 +220,12 @@ def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager 
     @app.get("/probe")
     def probe() -> dict[str, Any]:
         return {**probe_compute_environment(), "manager": manager.status(),
-                "models": rt.model_keys()}
+                "models": rt.model_keys(), "builtin_models": rt.builtin_model_keys()}
 
     @app.get("/status")
     def status() -> dict[str, Any]:
-        return {**manager.status(), "models": rt.model_keys()}
+        return {**manager.status(), "models": rt.model_keys(),
+                "builtin_models": rt.builtin_model_keys()}
 
     @app.post("/unload")
     def unload() -> dict[str, Any]:
@@ -223,19 +264,26 @@ def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager 
         if handler is None:
             raise HTTPException(404, f"no inference handler for {model_key!r}")
         t0 = time.perf_counter()
-        try:
-            with manager.use(model_key, handler.load) as model:
-                ctx = InferContext(device=manager.device, settings=settings, request=req,
-                                   _decode=rt.decode)
-                result = handler.infer(model, ctx)
-        except HTTPException:
-            raise
-        except Exception as e:
-            if type(e).__name__ == "OutOfMemoryError":       # torch.cuda.OutOfMemoryError
-                manager.unload_all()
-                raise HTTPException(503, f"out of GPU memory in {model_key}: {e}") from None
-            raise HTTPException(500, f"{model_key} failed: {type(e).__name__}: {e}") from None
+
+        def run(model: Any) -> dict[str, Any]:
+            ctx = InferContext(device=manager.device, settings=settings, request=req,
+                               _decode=rt.decode)
+            return handler.infer(model, ctx)
+
+        result = run_held(model_key, handler, run)
         return {"model_key": model_key, "device": manager.device,
                 "duration_ms": round((time.perf_counter() - t0) * 1000, 2), "result": result}
+
+    @app.post("/v1/embed-text")
+    def embed_text(req: EmbedTextRequest) -> dict[str, Any]:
+        handler = rt.handler_for(req.model)
+        if handler is None:
+            raise HTTPException(404, f"no inference handler for {req.model!r}")
+        if handler.embed_text is None:
+            raise HTTPException(400, f"{req.model!r} does not embed text")
+        embed = handler.embed_text
+        vectors = run_held(req.model, handler, lambda model: embed(model, list(req.queries)))
+        return {"model": req.model, "version": handler.version,
+                "dim": len(vectors[0]) if vectors else 0, "vectors": vectors}
 
     return app
