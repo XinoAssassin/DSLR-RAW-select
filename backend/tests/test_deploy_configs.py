@@ -146,27 +146,49 @@ def test_gpu_only_on_ml(services: dict) -> None:
 
 
 def test_builds_point_at_backend(services: dict) -> None:
+    """server and worker build from the repo root (the CPU image also builds web/); ml builds
+    from backend/ alone."""
     expected = {
-        "rawselect-server": "Dockerfile.cpu",
-        "rawselect-worker": "Dockerfile.cpu",
-        "rawselect-ml": "Dockerfile.ml",
+        "rawselect-server": (REPO, "backend/Dockerfile.cpu"),
+        "rawselect-worker": (REPO, "backend/Dockerfile.cpu"),
+        "rawselect-ml": (BACKEND, "Dockerfile.ml"),
     }
-    for name, dockerfile in expected.items():
+    for name, (context, dockerfile) in expected.items():
         build = services[name]["build"]
         assert build["dockerfile"] == dockerfile
-        assert (DEPLOY / build["context"]).resolve() == BACKEND
-        assert (BACKEND / dockerfile).is_file()
+        assert (DEPLOY / build["context"]).resolve() == context
+        assert (context / dockerfile).is_file()
 
 
 def test_dockerfile_cpu() -> None:
     text = _read(BACKEND / "Dockerfile.cpu")
+    assert re.search(r"^FROM node:22-alpine AS web-builder\s*$", text, re.M)
+    assert "pnpm install --frozen-lockfile" in text
+    assert "pnpm run build" in text
     assert re.search(r"^FROM python:3\.12-slim-bookworm\s*$", text, re.M)
+    assert "COPY --from=web-builder /web/dist /app/web/dist" in text
+    assert "RAWSELECT_WEB_DIST_DIR=/app/web/dist" in text
+    assert "COPY backend/pyproject.toml backend/uv.lock ./" in text
+    assert "COPY backend/src/ ./src/" in text
     assert "libimage-exiftool-perl" in text
     assert "ghcr.io/astral-sh/uv" in text
     assert re.search(r"^EXPOSE 8780\s*$", text, re.M)
     assert '"rawselect", "serve"' in text
     for pkg in ("torch", "torchvision", "triton"):
         assert f"--no-install-package {pkg} " in text
+
+
+def test_dockerignore_keeps_repo_root_context_small() -> None:
+    path = REPO / ".dockerignore"
+    assert path.is_file()
+    patterns = {line.strip().rstrip("/") for line in _read(path).splitlines()
+                if line.strip() and not line.lstrip().startswith("#")}
+    for pattern in ("web/node_modules", "web/dist", "backend/.venv", "backend/tests", ".git",
+                    "Scripts", "Lib", "tools", "experiments"):
+        assert pattern in patterns, pattern
+    # what the build needs must not be ignored
+    for needed in ("web", "web/src", "backend", "backend/src", "backend/uv.lock"):
+        assert needed not in patterns, needed
 
 
 def test_dockerfile_cpu_excludes_all_torch_cuda_wheels() -> None:

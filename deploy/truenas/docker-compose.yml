@@ -66,8 +66,8 @@ services:
     container_name: rawselect-server
     image: rawselect-cpu:local
     build:
-      context: ../../backend
-      dockerfile: Dockerfile.cpu
+      context: ../..
+      dockerfile: backend/Dockerfile.cpu
     restart: unless-stopped
     environment:
       <<: *db-env
@@ -96,8 +96,8 @@ services:
     container_name: rawselect-worker
     image: rawselect-cpu:local
     build:
-      context: ../../backend
-      dockerfile: Dockerfile.cpu
+      context: ../..
+      dockerfile: backend/Dockerfile.cpu
     restart: unless-stopped
     command: ["uv", "run", "--no-sync", "rawselect", "worker"]
     environment:

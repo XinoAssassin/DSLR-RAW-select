@@ -1,0 +1,45 @@
+# Build context for backend/Dockerfile.cpu is the repo root (deploy/truenas/docker-compose.yml:
+# build.context ../..), so it can build web/ too. Only backend/ and web/ sources are needed.
+
+# VCS and tool caches
+.git
+.gitignore
+.gitattributes
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.claude/
+
+# Research tree, measurements, docs: not part of the image
+tmp/
+tools/
+benchmarks/
+docs/
+lrplugin/
+experiments/
+results/
+optimized-soaring-badger.md
+
+# The local Windows venv at the repo root
+Scripts/
+Lib/
+Include/
+share/
+pyvenv.cfg
+.lock
+
+# Backend: the image runs its own uv sync and does not ship tests
+backend/.venv/
+backend/tests/
+**/__pycache__/
+**/*.pyc
+
+# Web: the web-builder stage installs and builds from the lockfile itself
+web/node_modules/
+web/dist/
+
+# Photos never belong in an image
+**/*.ARW
+**/*.DNG
+**/*.JPG
+**/*.PNG
