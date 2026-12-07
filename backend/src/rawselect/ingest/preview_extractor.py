@@ -1,10 +1,14 @@
-"""Header-only extraction of the JPEG preview embedded in a RAW/DNG. No RAW decode.
+"""Extraction of the JPEG preview embedded in a RAW/DNG. No RAW decode.
 
-Ported from tools/rawscreener.py (extract_preview), whose rules were each forced by a measured
-failure: explicit (w, h) order (120x160 EXIF thumbnails won on portrait frames), every SOI opens
-its own candidate (a stray FFD8FF inside a table swallowed the real preview), Lightroom DNG tile
-sets are not previews (181 of 13,075 DNGs returned a 512x448 tile), and a candidate only counts
-once it actually decodes."""
+The primary locator is LibRaw's extract_thumb(), which seeks to the preview through the TIFF
+IFDs: 2-8 ms wherever the preview sits, including the 7952x5304 previews of recent Lightroom
+DNGs and the Pentax K-50 DNG previews that end past 16 MB (docs/benchmarks.md §1.2, §1.4).
+
+The fallback is the header byte scanner, ported from tools/rawscreener.py (extract_preview),
+whose rules were each forced by a measured failure: explicit (w, h) order (120x160 EXIF
+thumbnails won on portrait frames), every SOI opens its own candidate (a stray FFD8FF inside a
+table swallowed the real preview), Lightroom DNG tile sets are not previews (181 of 13,075 DNGs
+returned a 512x448 tile), and a candidate only counts once it actually decodes."""
 from __future__ import annotations
 
 import struct
@@ -13,6 +17,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import rawpy
 
 from ..common.types import PreviewSourceKind
 
@@ -29,6 +34,15 @@ _DNG_FULL_PREVIEW_W = 1000      # below this a DNG frame is its 512-px thumbnail
 
 _SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB,
                           0xCD, 0xCE, 0xCF})
+
+# Tone families: exposure is only compared within one (docs/architecture.md §5.2b).
+TONE_CAMERA_ARW = "camera_arw"
+TONE_LR_DNG = "lr_dng"
+TONE_CAMERA_OTHER = "camera_other"
+_SONY_RAW_EXTS = frozenset({"arw", "srf", "sr2"})
+# makers whose cameras write DNG themselves; any other DNG is taken to be a Lightroom conversion
+_NATIVE_DNG_MAKES = ("pentax", "ricoh", "leica", "hasselblad", "dji", "apple", "google",
+                     "samsung", "sigma")
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,16 +125,36 @@ def _best_candidate(buf: bytes, min_w: int) -> tuple[bytes, tuple[int, int]] | N
     return None
 
 
-def extract_embedded_preview(path: Path, min_w: int = 320) -> ExtractedPreview | None:
-    """Largest decodable embedded JPEG at least `min_w` wide, read from the file head only:
-    1.5 MB (2.5 MB for .dng), then 4 MB and 16 MB for the few files that keep it deeper.
+def _strip_leading_exif(data: bytes) -> bytes:
+    """LibRaw prepends a synthetic 1,384-byte Exif APP1 to a thumbnail that carries none.
+    Dropping a leading Exif segment gives back the stream as it sits in the file -- the bytes
+    the head scanner returns, so content-addressed cache keys do not depend on the locator --
+    and leaves no EXIF orientation for a browser to apply on top of the RAW's own flip."""
+    if len(data) > 10 and data[:4] == b"\xff\xd8\xff\xe1" and data[6:10] == b"Exif":
+        end = 4 + struct.unpack(">H", data[4:6])[0]
+        if data[end:end + 1] == b"\xff":
+            return b"\xff\xd8" + data[end:]
+    return data
 
-    Returns None when the head holds no usable preview; the caller then renders one from the
-    half-size decode. For a DNG a frame under 1000 px wide is only returned after the largest
-    read found nothing better, so check `width` before treating it as a full preview."""
-    path = Path(path)
-    is_dng = path.suffix.lower() == ".dng"
-    kind = PreviewSourceKind.DNG_EMBEDDED if is_dng else PreviewSourceKind.RAW_NATIVE
+
+def _libraw_thumb(path: Path, min_w: int) -> tuple[bytes, tuple[int, int]] | None:
+    """The JPEG thumbnail LibRaw locates through the IFDs, when it is usable."""
+    try:
+        with rawpy.imread(str(path)) as raw:
+            thumb = raw.extract_thumb()
+    except Exception:       # not a RAW LibRaw knows, no thumbnail, unreadable: the scanner decides
+        return None
+    if thumb.format != rawpy.ThumbFormat.JPEG:
+        return None
+    data = _strip_leading_exif(bytes(thumb.data))
+    dims = _jpeg_size(data)
+    if not dims or dims[0] < min_w or dims == TILE_DIMS or not _decodes(data, dims):
+        return None
+    return data, dims
+
+
+def _scan_head(path: Path, min_w: int, is_dng: bool,
+               kind: PreviewSourceKind) -> ExtractedPreview | None:
     first = DNG_HEAD_BYTES if is_dng else HEAD_BYTES
     heads = (first, *[h for h in ESCALATED_HEADS if h > first])
     fallback: ExtractedPreview | None = None
@@ -138,3 +172,46 @@ def extract_embedded_preview(path: Path, min_w: int = 320) -> ExtractedPreview |
             if len(buf) < head:      # whole file read
                 break
     return fallback
+
+
+def extract_embedded_preview(path: Path, min_w: int = 320, *,
+                             prefer_libraw_thumb: bool = True) -> ExtractedPreview | None:
+    """Largest decodable embedded JPEG at least `min_w` wide.
+
+    With `prefer_libraw_thumb` LibRaw's extract_thumb() is asked first (head_bytes_read is then
+    0). When LibRaw cannot open the file or its thumbnail is a bitmap, a tile, too narrow or
+    does not decode, the file head is scanned instead: 1.5 MB (2.5 MB for .dng), then 4 MB and
+    16 MB for the few files that keep it deeper.
+
+    Returns None when neither finds a usable preview; the caller then renders one from the
+    half-size decode. For a DNG a frame under 1000 px wide is only returned when nothing wider
+    was found, so check `width` before treating it as a full preview."""
+    path = Path(path)
+    is_dng = path.suffix.lower() == ".dng"
+    kind = PreviewSourceKind.DNG_EMBEDDED if is_dng else PreviewSourceKind.RAW_NATIVE
+    if prefer_libraw_thumb:
+        located = _libraw_thumb(path, min_w)
+        if located is not None:
+            data, (w, h) = located
+            found = ExtractedPreview(data, w, h, 0, kind)
+            if not is_dng or w >= _DNG_FULL_PREVIEW_W:
+                return found
+            scanned = _scan_head(path, min_w, is_dng, kind)
+            return scanned if scanned is not None and scanned.width > w else found
+    return _scan_head(path, min_w, is_dng, kind)
+
+
+def classify_tone_family(ext: str, camera_make: str | None = None,
+                         is_lr_dng: bool | None = None) -> str:
+    """'camera_arw', 'lr_dng' or 'camera_other': whose tone curve rendered the embedded preview.
+
+    `ext` is the extension of the file the preview came from, with or without the dot. A DNG
+    is a Lightroom conversion unless `is_lr_dng` says otherwise or, when that is unknown, its
+    camera make is one that writes DNG natively (Pentax, Leica, ...)."""
+    ext = ext.lower().lstrip(".")
+    if ext == "dng":
+        if is_lr_dng is None:
+            make = (camera_make or "").strip().lower()
+            is_lr_dng = not make.startswith(_NATIVE_DNG_MAKES)
+        return TONE_LR_DNG if is_lr_dng else TONE_CAMERA_OTHER
+    return TONE_CAMERA_ARW if ext in _SONY_RAW_EXTS else TONE_CAMERA_OTHER

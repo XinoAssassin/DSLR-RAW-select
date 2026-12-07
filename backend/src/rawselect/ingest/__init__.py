@@ -12,10 +12,20 @@ from .exiftool import (
     parse_exif_datetime,
     parse_exiftool_json,
 )
-from .preview_extractor import ExtractedPreview, extract_embedded_preview
+from .preview_extractor import (
+    TONE_CAMERA_ARW,
+    TONE_CAMERA_OTHER,
+    TONE_LR_DNG,
+    ExtractedPreview,
+    classify_tone_family,
+    extract_embedded_preview,
+)
 from .scanner import LogicalPhotoGroup, ScannedFile, scan_directory
 
 __all__ = [
+    "TONE_CAMERA_ARW",
+    "TONE_CAMERA_OTHER",
+    "TONE_LR_DNG",
     "ExifToolError",
     "ExifToolNotFound",
     "ExifToolPool",
@@ -24,6 +34,7 @@ __all__ = [
     "ExtractedPreview",
     "LogicalPhotoGroup",
     "ScannedFile",
+    "classify_tone_family",
     "extract_embedded_preview",
     "extract_exif_fallback",
     "find_exiftool",

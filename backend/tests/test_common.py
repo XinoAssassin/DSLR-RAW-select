@@ -235,7 +235,10 @@ def test_rotate_chw_tensor_matches_ndarray(flip):
 
 def test_icc_byte_parity_with_tools():
     assert adobe_rgb_icc() == tools_icc.adobe_rgb_icc()
-    assert srgb_icc() == tools_icc.srgb_icc()
+    # LittleCMS stamps the creation second into the ICC header (24:36) and profile ID (84:100).
+    s1, s2 = srgb_icc(), tools_icc.srgb_icc()
+    assert len(s1) == len(s2)
+    assert s1[:24] == s2[:24] and s1[36:84] == s2[36:84] and s1[100:] == s2[100:]
     p = adobe_rgb_icc()
     assert struct.unpack(">I", p[:4])[0] == len(p) and p[36:40] == b"acsp"
 

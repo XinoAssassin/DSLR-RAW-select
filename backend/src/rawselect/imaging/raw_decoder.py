@@ -10,6 +10,7 @@ apply the flip to these arrays again, and pass orient_flip=0 when handing a rend
 cache_builder.build_three_tier_previews."""
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,28 @@ import rawpy
 
 _GRID = 4       # the auto focus point is the sharpest tile of a _GRID x _GRID grid
 
+# DecodedHalf.diagnostic_source values (photos.diagnostic_source_kind)
+DIAG_LIBRAW_HALF = "libraw_half"
+DIAG_LINEAR_DNG_SCALED_HALF = "linear_dng_scaled_half"
+# A half decode whose long side exceeds this share of the sensor's was not halved: LibRaw
+# ignores half_size on a linear (demosaiced, CFA-less) DNG and returns it 1:1.
+_NOT_HALVED_RATIO = 0.75
+
+HALF_RENDER_LONG_SIDE = 2048    # display-track size of a preview rendered from the half decode
+
+
+class RawDecodeError(RuntimeError):
+    """LibRaw could not decode the file."""
+
+
+class RawCorruptError(RawDecodeError):
+    """The file is truncated, damaged or unreadable (photos.raw_health 'corrupt_raw')."""
+
+
+class RawUnsupportedError(RawDecodeError):
+    """LibRaw does not support the format, e.g. JPEG XL compressed DNG 1.7
+    (photos.raw_health 'unsupported_raw'): never judge focus on a substitute image."""
+
 
 @dataclass(slots=True)
 class DecodedHalf:
@@ -26,16 +49,45 @@ class DecodedHalf:
     width: int
     height: int
     raw_flip: int        # LibRaw sizes.flip that was applied to rgb (0 / 3 / 5 / 6)
+    sensor_width: int = 0    # upright full-size image area per LibRaw sizes; 0 when unknown
+    sensor_height: int = 0
+    diagnostic_source: str = DIAG_LIBRAW_HALF
 
 
-def decode_raw_half(path: Path) -> DecodedHalf:
-    """Half-size sRGB decode (~0.3 s for an A7R3 ARW, ~1.2 s for its Lightroom DNG)."""
-    with rawpy.imread(str(path)) as raw:
-        flip = int(raw.sizes.flip)
-        rgb = raw.postprocess(half_size=True, use_camera_wb=True, no_auto_bright=False,
-                              output_bps=8)
+def decode_raw_half(path: Path | bytes) -> DecodedHalf:
+    """Half-size sRGB decode (~0.3 s for an A7R3 ARW, ~1.2 s for its Lightroom DNG) of a file
+    or of its bytes already read into memory.
+
+    The result is always at half scale: a linear DNG that LibRaw returns 1:1 is scaled by 0.5
+    (diagnostic_source 'linear_dng_scaled_half'), so a 768x768 crop covers the same sensor
+    area on every file. Raises RawUnsupportedError or RawCorruptError when LibRaw fails."""
+    in_memory = isinstance(path, bytes | bytearray | memoryview)
+    name = "<bytes>" if in_memory else Path(path).name
+    try:
+        with rawpy.imread(io.BytesIO(path) if in_memory else str(path)) as raw:
+            flip = int(raw.sizes.flip)
+            sensor_w = int(getattr(raw.sizes, "width", 0) or 0)
+            sensor_h = int(getattr(raw.sizes, "height", 0) or 0)
+            rgb = raw.postprocess(half_size=True, use_camera_wb=True, no_auto_bright=False,
+                                  output_bps=8)
+    except (rawpy.LibRawFileUnsupportedError, rawpy.LibRawNotImplementedError) as e:
+        raise RawUnsupportedError(f"{name}: {e}") from e
+    except (OSError, rawpy.LibRawDataError, rawpy.LibRawIOError) as e:
+        raise RawCorruptError(f"{name}: {e}") from e
+    except rawpy.LibRawError as e:
+        raise RawDecodeError(f"{name}: {e}") from e
+    if flip in (5, 6):                  # LibRaw turned the decode on its side
+        sensor_w, sensor_h = sensor_h, sensor_w
+    source = DIAG_LIBRAW_HALF
+    h, w = rgb.shape[:2]
+    if sensor_w and sensor_h and max(w, h) > _NOT_HALVED_RATIO * max(sensor_w, sensor_h):
+        rgb = cv2.resize(rgb, (max(1, round(w / 2)), max(1, round(h / 2))),
+                         interpolation=cv2.INTER_AREA)
+        source = DIAG_LINEAR_DNG_SCALED_HALF
     rgb = np.ascontiguousarray(rgb)
-    return DecodedHalf(rgb=rgb, width=rgb.shape[1], height=rgb.shape[0], raw_flip=flip)
+    return DecodedHalf(rgb=rgb, width=rgb.shape[1], height=rgb.shape[0], raw_flip=flip,
+                       sensor_width=sensor_w, sensor_height=sensor_h,
+                       diagnostic_source=source)
 
 
 def _check_rgb(half_rgb: np.ndarray) -> None:
@@ -58,7 +110,10 @@ def render_preview_from_half(half_rgb: np.ndarray, long_side: int = 1616,
                              quality: int = 92) -> tuple[bytes, int, int]:
     """(jpeg_bytes, width, height): the half decode scaled down to `long_side`, for photos
     whose only file is a DNG without a usable high-res embedded preview. sRGB, upright, never
-    upscaled."""
+    upscaled.
+
+    The default stays at the M0 1616 px until the worker passes the display-track size
+    (HALF_RENDER_LONG_SIDE, 2048 px) explicitly."""
     _check_rgb(half_rgb)
     h, w = half_rgb.shape[:2]
     scale = long_side / max(w, h)
