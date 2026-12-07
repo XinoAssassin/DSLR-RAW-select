@@ -43,6 +43,10 @@ index.sqlite-*
 *.pth
 *.safetensors
 
+# Frontend build & dependencies
+web/node_modules/
+web/dist/
+
 # Editors / OS
 .vscode/
 .idea/

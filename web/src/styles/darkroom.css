@@ -1,0 +1,128 @@
+@import "tailwindcss";
+
+/* Achromatic charcoal darkroom: no blue / indigo / purple tint anywhere, so the photographer's
+   eye stays adapted to neutral grey while judging Adobe RGB / Display-P3 colour and skin.
+   Chromatic accents carry meaning only (pick, reject, suspect, focus peaking). */
+@theme {
+  /* surfaces */
+  --color-stage: #0e0e0f;
+  --color-panel: #161617;
+  --color-surface: #1c1c1e;
+  --color-control: #242427;
+  --color-control-hover: #2e2e32;
+
+  /* hairlines */
+  --color-hairline: #2a2a2d;
+  --color-hairline-strong: #3a3a3f;
+
+  /* inks */
+  --color-ink-primary: #ededee;
+  --color-ink-secondary: #9a9aa0;
+  --color-ink-muted: #66666d;
+
+  /* optical signal accents (meaning-only) */
+  --color-pick: #22c55e;
+  --color-reject-hard: #e11d48;
+  --color-reject-hard-soft: #f43f5e;
+  --color-reject-dup: #f59e0b;
+  --color-suspect: #eab308;
+  --color-active-ring: #f5f5f7;
+  --color-peaking-red: #ff2a3c;
+  --color-peaking-cyan: #00e5ff;
+
+  /* typography */
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui,
+    -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", ui-monospace, monospace;
+
+  /* geometry: architectural, sharp photo frames */
+  --radius-frame: 2px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background: var(--color-stage);
+    color: var(--color-ink-primary);
+    font-family: var(--font-sans);
+  }
+
+  html {
+    color-scheme: dark;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background: rgb(255 255 255 / 0.2);
+    color: #fff;
+  }
+}
+
+@layer utilities {
+  .darkroom-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-hairline-strong) transparent;
+  }
+
+  .darkroom-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .darkroom-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .darkroom-scroll::-webkit-scrollbar-thumb {
+    background: var(--color-hairline-strong);
+    border-radius: 3px;
+  }
+
+  .darkroom-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--color-ink-muted);
+  }
+
+  .darkroom-scroll::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .exif-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .photo-frame {
+    border-radius: var(--radius-frame);
+    border: 1px solid var(--color-hairline);
+  }
+
+  .sse-pulse {
+    animation: sse-pulse 1.8s ease-in-out infinite;
+  }
+}
+
+/* live SSE indicator: a slow, quiet breath rather than a blink */
+@keyframes sse-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.82);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sse-pulse {
+    animation: none;
+  }
+}
