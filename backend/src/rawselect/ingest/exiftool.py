@@ -17,6 +17,7 @@ import os
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import threading
 from collections.abc import Iterator, Mapping, Sequence
@@ -46,6 +47,9 @@ EXIFTOOL_TAGS = (
     "ImageWidth", "ImageHeight", "ExifImageWidth", "ExifImageHeight",
     "FileType", "Software", "DNGVersion", "OriginalRawFileName",
     "FocusMode", "AFAreaMode", "FocusLocation",
+    "AFImageWidth", "AFImageHeight", "AFAreaXPosition", "AFAreaYPosition",
+    "AFAreaXPositions", "AFAreaYPositions", "AFPointsInFocus",
+    "FocusPixel", "AFPointPosition", "AFPoint",
 )
 _BASE_ARGS = ("-json", "-n", "-a", "-G1", "-q", "-charset", "filename=utf8")
 
@@ -338,7 +342,171 @@ def _pillow_tags(path: Path) -> dict[str, Any]:
         out["GPS:GPSAltitude"] = _plain(gps[6])
         ref = gps.get(5, 0)
         out["GPS:GPSAltitudeRef"] = ref[0] if isinstance(ref, bytes) and ref else _plain(ref)
+    sony_fl = _read_sony_focus_location(path)
+    if sony_fl is not None:
+        out["MakerNotes:FocusLocation"] = sony_fl
     return out
+
+
+def _read_sony_focus_location(path: Path) -> str | None:
+    """Read Sony MakerNote tag 0x2027 (FocusLocation: 'W H X Y') from a TIFF-based ARW without
+    ExifTool. Safe on non-Sony / non-TIFF / truncated files (returns None)."""
+    try:
+        with open(path, "rb") as fp:
+            data = fp.read(524288)
+    except OSError:
+        return None
+    if len(data) < 16 or data[:2] not in (b"II", b"MM"):
+        return None
+    endian = "<" if data[:2] == b"II" else ">"
+    if struct.unpack_from(endian + "H", data, 2)[0] != 42:
+        return None
+
+    def parse_ifd(off: int) -> dict[int, tuple[int, int, int, int]]:
+        if off <= 0 or off + 2 > len(data):
+            return {}
+        n = struct.unpack_from(endian + "H", data, off)[0]
+        if n > 512:
+            return {}
+        entries: dict[int, tuple[int, int, int, int]] = {}
+        for i in range(n):
+            e = off + 2 + i * 12
+            if e + 12 > len(data):
+                break
+            tag, typ, cnt, val = struct.unpack_from(endian + "HHII", data, e)
+            entries[tag] = (typ, cnt, val, e + 8)
+        return entries
+
+    ifd0 = parse_ifd(struct.unpack_from(endian + "I", data, 4)[0])
+    exif_entry = ifd0.get(0x8769)
+    if exif_entry is None:
+        return None
+    exif_ifd = parse_ifd(exif_entry[2])
+    mn_entry = exif_ifd.get(0x927C)
+    if mn_entry is None:
+        return None
+    mn_off = mn_entry[2]
+    if mn_off <= 0 or mn_off + 12 > len(data):
+        return None
+    if data[mn_off:mn_off + 12] == b"SONY DSC \x00\x00\x00":
+        mn_ifd = parse_ifd(mn_off + 12)
+    else:
+        mn_ifd = parse_ifd(mn_off)
+    fl = mn_ifd.get(0x2027)
+    if fl is None:
+        return None
+    _typ, cnt, val, inline = fl
+    if cnt < 4 or cnt > 16:
+        return None
+    off = val if cnt * 2 > 4 else inline
+    if off <= 0 or off + cnt * 2 > len(data):
+        return None
+    vals = struct.unpack_from(endian + f"{cnt}H", data, off)
+    w, h, x, y = vals[0], vals[1], vals[2], vals[3]
+    if w <= 0 or h <= 0 or (x == 0 and y == 0) or x > w or y > h:
+        return None
+    return f"{w} {h} {x} {y}"
+
+
+def _nums(v: Any) -> list[float]:
+    if v is None:
+        return []
+    if isinstance(v, list | tuple):
+        out = [_to_float(x) for x in v]
+        return [x for x in out if x is not None]
+    if isinstance(v, int | float):
+        return [float(v)]
+    parts = re.split(r"[\s,]+", str(v).strip())
+    out = [_to_float(p) for p in parts if p]
+    return [x for x in out if x is not None]
+
+
+def _rotate_norm_point(fx: float, fy: float, orient_flip: int) -> tuple[float, float]:
+    """Rotate a normalised sensor point (0..1, 0..1) into upright display coordinates using the
+    same LibRaw flip convention as common.orientation.rotate_ndarray (0 / 3 / 5 / 6)."""
+    if orient_flip == 3:
+        return 1.0 - fx, 1.0 - fy
+    if orient_flip == 5:
+        return fy, 1.0 - fx
+    if orient_flip == 6:
+        return 1.0 - fy, fx
+    return fx, fy
+
+
+def extract_af_point_norm(raw_tags: Mapping[str, Any] | None, orient_flip: int = 0,
+                          raw_width: int | None = None, raw_height: int | None = None,
+                          ) -> tuple[float, float] | None:
+    """Camera autofocus lock point in upright normalised coordinates (x, y) in [0, 1], or None.
+
+    Supports Sony (FocusLocation), Nikon (AFAreaX/YPosition), Canon (AFAreaX/YPositions +
+    AFPointsInFocus), Fujifilm (FocusPixel) and Panasonic / Olympus (AFPointPosition). Skips
+    explicit manual-focus frames and invalid (0, 0) sentinels."""
+    if not raw_tags:
+        return None
+    idx = _index(raw_tags)
+    fm = (_to_str(_pick(idx, "FocusMode")) or "").lower()
+    if fm in ("mf", "manual", "manual focus"):
+        return None
+
+    pt: tuple[float, float] | None = None
+
+    # 1. Sony FocusLocation: "W H X Y" (sensor pixels, top-left origin)
+    fl = _nums(_pick(idx, "FocusLocation"))
+    if len(fl) >= 4 and fl[0] > 0 and fl[1] > 0:
+        fx, fy = fl[2] / fl[0], fl[3] / fl[1]
+        if 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0 and (fl[2] > 0 or fl[3] > 0):
+            pt = (fx, fy)
+
+    # 2. Nikon: AFImageWidth, AFImageHeight, AFAreaXPosition, AFAreaYPosition
+    if pt is None:
+        aw = _to_float(_pick(idx, "AFImageWidth"))
+        ah = _to_float(_pick(idx, "AFImageHeight"))
+        ax = _to_float(_pick(idx, "AFAreaXPosition"))
+        ay = _to_float(_pick(idx, "AFAreaYPosition"))
+        if aw and ah and aw > 0 and ah > 0 and ax is not None and ay is not None:
+            fx, fy = ax / aw, ay / ah
+            if 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0 and (ax > 0 or ay > 0):
+                pt = (fx, fy)
+
+    # 3. Canon: AFImageWidth/Height + AFAreaX/YPositions (centre-origin, y-up) + AFPointsInFocus
+    if pt is None:
+        aw = _to_float(_pick(idx, "AFImageWidth"))
+        ah = _to_float(_pick(idx, "AFImageHeight"))
+        xs = _nums(_pick(idx, "AFAreaXPositions"))
+        ys = _nums(_pick(idx, "AFAreaYPositions"))
+        active = [int(round(i)) for i in _nums(_pick(idx, "AFPointsInFocus"))]
+        if aw and ah and aw > 0 and ah > 0 and xs and len(xs) == len(ys) and active:
+            pts = [(0.5 + xs[i] / aw, 0.5 - ys[i] / ah)
+                   for i in active if 0 <= i < len(xs)]
+            if pts:
+                fx = sum(p[0] for p in pts) / len(pts)
+                fy = sum(p[1] for p in pts) / len(pts)
+                if 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0:
+                    pt = (fx, fy)
+
+    # 4. Fujifilm: FocusPixel "X Y" (sensor pixels)
+    if pt is None:
+        fp = _nums(_pick(idx, "FocusPixel"))
+        w = (raw_width or _to_int(_pick(idx, "ExifImageWidth"))
+             or _to_int(_pick(idx, "ImageWidth")))
+        h = (raw_height or _to_int(_pick(idx, "ExifImageHeight"))
+             or _to_int(_pick(idx, "ImageHeight")))
+        if len(fp) >= 2 and w and h and w > 0 and h > 0:
+            fx, fy = fp[0] / w, fp[1] / h
+            if 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0 and (fp[0] > 0 or fp[1] > 0):
+                pt = (fx, fy)
+
+    # 5. Panasonic / Olympus: AFPointPosition "0.52 0.41" (already normalised 0..1)
+    if pt is None:
+        ap = _nums(_pick(idx, "AFPointPosition"))
+        if (len(ap) >= 2 and 0.0 <= ap[0] <= 1.0 and 0.0 <= ap[1] <= 1.0
+                and (ap[0] > 0 or ap[1] > 0)):
+            pt = (ap[0], ap[1])
+
+    if pt is None:
+        return None
+    rx, ry = _rotate_norm_point(pt[0], pt[1], int(orient_flip or 0))
+    return (min(max(rx, 0.0), 1.0), min(max(ry, 0.0), 1.0))
 
 
 def extract_exif_fallback(path: Path) -> ExtractedExif:

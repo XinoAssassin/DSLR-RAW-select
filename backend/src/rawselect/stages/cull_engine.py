@@ -47,6 +47,8 @@ SOLO_ARNIQA_HARD, SOLO_TOPIQ_HARD, SOLO_LIQE_HARD = 0.32, 0.30, 1.8
 SOLO_ARNIQA_SOFT = 0.44
 SOLO_SHUTTER, SOLO_ANISO, SOLO_ARNIQA_SLOW = 1.5, 0.55, 0.52
 MOTION_ANISO, MOTION_ANISO_SLOW, MOTION_SHUTTER = 0.52, 0.45, 1.2
+MOTION_MIN_SHUTTER = 0.35   # faster than ~1/(3*f) (e.g. 1/2000s @ 40mm) is edges, not shake
+BLUR_RATIO_TOPIQ_CONFIRM = 0.05   # raw crop Laplacian drop needs TOPIQ confirmation on bokeh
 
 BLINK_CLOSED, BLINK_OPEN, BLINK_SOLO = 0.60, 0.30, 0.80
 EXPO_BOTH, EXPO_ONE, FACE_CLIP = 0.7, 1.0, 0.10
@@ -216,8 +218,12 @@ def scene_category(scene: list[CullFrameInput]) -> tuple[str, bool]:
 # --------------------------------------------------------------------------- rules
 
 def _blur_tag(f: CullFrameInput) -> str:
-    a, s = f.directional_anisotropy, f.safe_shutter_ratio or 0.0
-    if a is not None and (a >= MOTION_ANISO or (a >= MOTION_ANISO_SLOW and s >= MOTION_SHUTTER)):
+    a, s = f.directional_anisotropy, f.safe_shutter_ratio
+    if a is None:
+        return "misfocus_subject"
+    if s is not None and s < MOTION_MIN_SHUTTER:
+        return "misfocus_subject"
+    if a >= MOTION_ANISO or (a >= MOTION_ANISO_SLOW and (s or 0.0) >= MOTION_SHUTTER):
         return "motion_blur"
     return "misfocus_subject"
 
@@ -249,11 +255,14 @@ def _focus_flags(f: CullFrameInput, sibs: list[CullFrameInput]) -> list[tuple[st
         gap = max(tops) - f.topiq_crop if tops and f.topiq_crop is not None else None
         ratio = (math.exp(f.subject_mask_sharpness - max(subs))
                  if subs and f.subject_mask_sharpness is not None else None)
+        # Raw crop Laplacian variance drops when a crop contains more sky/bokeh than its sibling
+        # even if the subject is sharp; require TOPIQ confirmation when TOPIQ is available.
+        lap_confirmed = gap is None or gap >= BLUR_RATIO_TOPIQ_CONFIRM
         if (gap is not None and gap >= BLUR_TOPIQ_HARD) or \
-                (ratio is not None and ratio <= BLUR_RATIO_HARD):
+                (ratio is not None and ratio <= BLUR_RATIO_HARD and lap_confirmed):
             out.append(("hard", tag))
         elif (gap is not None and gap >= BLUR_TOPIQ_SOFT) or \
-                (ratio is not None and ratio <= BLUR_RATIO_SOFT):
+                (ratio is not None and ratio <= BLUR_RATIO_SOFT and lap_confirmed):
             out.append(("suspect", tag))
     # standalone severe blur: absolute, so it also catches a burst that is shaky throughout
     ar, tq, lq = f.arniqa_crop, f.topiq_crop, f.liqe_score

@@ -217,6 +217,12 @@ def test_saliency_summary_centroid_and_grid_normalisation():
     sal[1, 35] = 1e6
     cx, cy = saliency_summary(sal)[0]
     assert cx < 0.35 and cy > 0.65
+    # bimodal map: peak lands on one of the two subjects, not in the empty space between them
+    bimodal = np.full((37, 37), 0.01, np.float32)
+    bimodal[15:22, 2:9] = 0.9
+    bimodal[15:22, 28:35] = 1.0
+    cx, cy = saliency_summary(bimodal)[0]
+    assert cx > 0.70 and 0.35 < cy < 0.65
     with pytest.raises(ValueError):
         saliency_summary(np.ones(5, np.float32))
 

@@ -159,7 +159,7 @@ class FakeLibRaw:
         return DecodedHalf(half, half.shape[1], half.shape[0], raw_flip=0,
                            sensor_width=half.shape[1] * 2, sensor_height=half.shape[0] * 2)
 
-    def detect_faces(self, rgb, g, yunet_path, landmarker_path=None):
+    def detect_faces(self, rgb, g, yunet_path, landmarker_path=None, *, af_point_norm=None):
         if tuple(rgb[0, 0, 1:]) != (201, 202):
             return []
         return [DetectedFaceDiagnostic(**{k: getattr(f, k) for k in f.__slots__})

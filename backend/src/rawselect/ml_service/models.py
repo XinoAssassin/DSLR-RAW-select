@@ -102,14 +102,15 @@ def _vec(t: Any) -> list[float]:
 
 def saliency_summary(sal: np.ndarray, grid: int = SALIENCY_GRID,
                      ) -> tuple[list[float], list[float]]:
-    """Patch saliency map (any HxW) -> (centroid, grid x grid mask), as in M1-B analyze().
+    """Patch saliency map (any HxW) -> (focal_peak, grid x grid mask).
 
     The map is clipped at its 98th percentile and smoothed (register-less DINOv2 parks a few
-    outlier tokens in the background). centroid = [cx, cy] in 0..1 of the oriented frame: the
-    saliency-weighted centre of the top-30% patches. The mask is the smoothed map area-resized to
-    grid x grid and min-max scaled to 0..1, row-major; the worker thresholds it at its own 70th
-    percentile to get the foreground for dino_roi_lap_p90. A flat map gives the frame centre and
-    an all-zero mask."""
+    outlier tokens in the background). focal_peak = [cx, cy] in 0..1 of the oriented frame:
+    the local weighted peak of a crop-scale smoothed map (never the global mean of a bimodal
+    mask, which lands in empty air between two subjects or under an arch). The mask is the
+    smoothed map area-resized to grid x grid and min-max scaled to 0..1, row-major; the worker
+    thresholds it at its own 70th percentile to get the foreground for dino_roi_lap_p90. A flat
+    map gives the frame centre and an all-zero mask."""
     import cv2
     s = np.asarray(sal, np.float32)
     if s.ndim != 2 or s.size == 0:
@@ -117,19 +118,27 @@ def saliency_summary(sal: np.ndarray, grid: int = SALIENCY_GRID,
     s = np.minimum(s, np.percentile(s, 98))
     s = cv2.GaussianBlur(s, (0, 0), 1.0)
     gh, gw = s.shape
-    mask = s >= np.percentile(s, 70)
-    w = np.where(mask, s, 0.0)
-    if float(w.sum()) <= 1e-12:
-        centroid = [0.5, 0.5]
-    else:
-        ys, xs = np.mgrid[0:gh, 0:gw]
-        cx = float(((xs + 0.5) * w).sum() / w.sum()) / gw
-        cy = float(((ys + 0.5) * w).sum() / w.sum()) / gh
-        centroid = [round(min(max(cx, 0.0), 1.0), 5), round(min(max(cy, 0.0), 1.0), 5)]
     small = cv2.resize(s, (grid, grid), interpolation=cv2.INTER_AREA)
     lo, hi = float(small.min()), float(small.max())
     flat = hi - lo <= 1e-6 * max(abs(hi), 1e-12)
-    small = np.zeros_like(small) if flat else (small - lo) / (hi - lo)
+    if flat:
+        return [0.5, 0.5], [0.0] * (grid * grid)
+    small = (small - lo) / (hi - lo)
+    # Peak-mode localisation at ~768 px crop footprint scale (~18% of image short side)
+    peak_sigma = max(1.5, min(gh, gw) * 0.08)
+    s_peak = cv2.GaussianBlur(s, (0, 0), peak_sigma)
+    py, px = np.unravel_index(int(np.argmax(s_peak)), s_peak.shape)
+    rad = max(1, min(gh, gw) // 16)
+    y0, y1 = max(0, py - rad), min(gh, py + rad + 1)
+    x0, x1 = max(0, px - rad), min(gw, px + rad + 1)
+    patch = np.maximum(s_peak[y0:y1, x0:x1] - float(s_peak.min()), 0.0)
+    if float(patch.sum()) <= 1e-12:
+        centroid = [round((px + 0.5) / gw, 5), round((py + 0.5) / gh, 5)]
+    else:
+        ys, xs = np.mgrid[y0:y1, x0:x1]
+        cx = float(((xs + 0.5) * patch).sum() / patch.sum()) / gw
+        cy = float(((ys + 0.5) * patch).sum() / patch.sum()) / gh
+        centroid = [round(min(max(cx, 0.0), 1.0), 5), round(min(max(cy, 0.0), 1.0), 5)]
     return centroid, [round(float(v), 4) for v in small.ravel()]
 
 

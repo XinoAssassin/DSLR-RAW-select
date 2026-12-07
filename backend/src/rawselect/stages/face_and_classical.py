@@ -33,8 +33,10 @@ LANDMARKER_NAMES = ("face_landmarker.task",)
 REPO_TMP = Path(__file__).resolve().parents[4] / "tmp"
 
 FACE_DET_LONG = 1920       # YuNet input long side (the half decode is ~3984 px on the A7R3)
-FACE_DET_SCORE = 0.6       # YuNet confidence floor (EXP 5 face scans)
-CROP_FACE_SCORE = 0.6      # a face at least this confident centres the 1:1 crop
+FACE_DET_SCORE = 0.75      # YuNet confidence floor (blocks <0.75 wall/fence/ear hallucinations)
+CROP_FACE_SCORE = 0.80     # matches cull_engine.FACE_SCORE: verified face for 1:1 focus crop
+FACE_STORE_MIN_WIDTH = 0.025   # drop sub-2.5% distant/noise detections unless det >= 0.90
+CROP_FACE_MIN_WIDTH = 0.035    # minimum face width ratio to claim the 1:1 focus crop
 LM_MIN_WIDTH_RATIO = 0.047  # face width / image short side; 250 px on the 42 MP frame (EXP 5d)
 LM_WORK = 384              # fixed working width of the crop fed to FaceLandmarker
 LM_MARGIN = 1.1            # crop half-width = 1.1 x max(face w, h), i.e. a fixed 2.2x crop
@@ -233,11 +235,42 @@ def _landmark_face(rgb: np.ndarray, face: DetectedFaceDiagnostic, landmarker) ->
         face.head_pitch = abs(math.degrees(math.atan2(r[2, 1], r[2, 2])))
 
 
+def _face_matches_af(face: DetectedFaceDiagnostic,
+                     af_point_norm: tuple[float, float] | None) -> float | None:
+    """Normalised distance from af_point_norm to face centre if the AF point lies on / near this
+    face (within max(0.12, 1.5 * max(fw, fh))), else None."""
+    if af_point_norm is None:
+        return None
+    bx, by, bw, bh = face.bbox_norm
+    cx, cy = bx + bw / 2.0, by + bh / 2.0
+    dist = math.hypot(af_point_norm[0] - cx, af_point_norm[1] - cy)
+    tol = max(0.12, 1.5 * max(bw, bh))
+    return dist if dist <= tol else None
+
+
+def _face_rank_key(face: DetectedFaceDiagnostic,
+                   af_point_norm: tuple[float, float] | None) -> tuple[int, float]:
+    """Higher is better: AF-matched verified face first, then verified faces weighted by area and
+    mild centre preference, then remaining detections."""
+    verified = face.det_score >= CROP_FACE_SCORE and face.width_ratio >= CROP_FACE_MIN_WIDTH
+    if verified:
+        af_dist = _face_matches_af(face, af_point_norm)
+        if af_dist is not None:
+            return (3, -af_dist)
+    bx, by, bw, bh = face.bbox_norm
+    cx, cy = bx + bw / 2.0, by + bh / 2.0
+    center_w = math.exp(-0.5 * (((cx - 0.5) / 0.5) ** 2 + ((cy - 0.5) / 0.5) ** 2))
+    area_score = (bw * bh) * (0.65 + 0.35 * center_w)
+    return (2 if verified else 1, area_score)
+
+
 def detect_faces(rgb: np.ndarray, g: np.ndarray, yunet_path: Path | None,
-                 landmarker_path: Path | None = None) -> list[DetectedFaceDiagnostic]:
-    """YuNet faces on the half decode, largest box first (index 0 = main face), with eye-patch
-    / face sharpness and a grey thumbnail. Landmarks only for a main face >= 4.7% of the short
-    side; [] when the YuNet model is not available."""
+                 landmarker_path: Path | None = None, *,
+                 af_point_norm: tuple[float, float] | None = None,
+                 ) -> list[DetectedFaceDiagnostic]:
+    """YuNet faces on the half decode, ranked with AF-point match first then verified area +
+    centre weight (index 0 = main face), with eye-patch / face sharpness and a grey thumbnail.
+    Landmarks only for a main face >= 4.7% of the short side; [] when YuNet is unavailable."""
     if yunet_path is None:
         return []
     h, w = rgb.shape[:2]
@@ -247,16 +280,19 @@ def detect_faces(rgb: np.ndarray, g: np.ndarray, yunet_path: Path | None,
     _, rows = _yunet(yunet_path, (dw, dh)).detect(cv2.cvtColor(small, cv2.COLOR_RGB2BGR))
     if rows is None or not len(rows):
         return []
-    rows = sorted(rows, key=lambda r: -float(r[2] * r[3]))
     short = float(min(w, h))
-    faces = []
-    for k, r in enumerate(rows):
+    faces: list[DetectedFaceDiagnostic] = []
+    for r in rows:
         fx, fy, fw, fh = (float(v) / ds for v in r[:4])
+        det_score = float(r[14])
+        width_ratio = fw / short
+        if width_ratio < FACE_STORE_MIN_WIDTH and det_score < 0.90:
+            continue
         ex = (float(r[4]) + float(r[6])) / 2 / ds
         ey = (float(r[5]) + float(r[7])) / 2 / ds
         face = DetectedFaceDiagnostic(
-            face_idx=k, bbox_norm=(fx / w, fy / h, fw / w, fh / h), det_score=float(r[14]),
-            width_ratio=fw / short, eye_center_xy_norm=(ex / w, ey / h))
+            face_idx=0, bbox_norm=(fx / w, fy / h, fw / w, fh / h), det_score=det_score,
+            width_ratio=width_ratio, eye_center_xy_norm=(ex / w, ey / h))
         x0, y0 = max(0, int(fx)), max(0, int(fy))
         x1, y1 = min(w, int(fx + fw)), min(h, int(fy + fh))
         if x1 - x0 >= 8 and y1 - y0 >= 8:
@@ -274,6 +310,11 @@ def detect_faces(rgb: np.ndarray, g: np.ndarray, yunet_path: Path | None,
         if eyes:
             face.eye_sharpness_max, face.eye_sharpness_min = max(eyes), min(eyes)
         faces.append(face)
+    if not faces:
+        return []
+    faces.sort(key=lambda f: _face_rank_key(f, af_point_norm), reverse=True)
+    for k, f in enumerate(faces):
+        f.face_idx = k
     if landmarker_path is not None and faces[0].width_ratio >= LM_MIN_WIDTH_RATIO:
         _landmark_face(rgb, faces[0], _landmarker(landmarker_path))
     return faces
@@ -308,9 +349,80 @@ def _saliency_split(lap: np.ndarray, grid: list[float]) -> tuple[float, float] |
     return float(np.percentile(lap_b[inside], 90)), float(np.percentile(lap_b[outside], 90))
 
 
+def _sharpness_grid(lap: np.ndarray, n: int = 16) -> np.ndarray:
+    """n x n normalised local sharpness map from the half decode's Laplacian energy."""
+    blk = np.log1p(cv2.resize(lap * lap, (n, n), interpolation=cv2.INTER_AREA))
+    lo, hi = float(np.percentile(blk, 15)), float(np.percentile(blk, 99))
+    if hi - lo <= 1e-6:
+        return np.zeros((n, n), np.float32)
+    norm = np.clip((blk - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
+    return cv2.GaussianBlur(norm, (0, 0), 0.8)
+
+
+def _sample_grid(grid_2d: np.ndarray, pt: tuple[float, float]) -> float:
+    n = grid_2d.shape[0]
+    ix = min(n - 1, max(0, int(pt[0] * n)))
+    iy = min(n - 1, max(0, int(pt[1] * n)))
+    return float(grid_2d[iy, ix])
+
+
+def _focus_weighted_saliency_peak(sharp_grid: np.ndarray,
+                                  sal_grid: list[float]) -> tuple[float, float] | None:
+    """Peak mode of (saliency x local sharpness x mild centre prior) on the n x n grid.
+
+    Never lands in empty space between two subjects or inside a bridge arch, and prefers the
+    in-focus salient subject (e.g. sharp foreground pigeon over blurred background landmark)
+    while keeping a prominent blurry subject above irrelevant sharp background texture."""
+    arr = np.asarray(sal_grid, np.float32)
+    n = int(round(math.sqrt(arr.size)))
+    if n * n != arr.size or n < 2:
+        return None
+    s_raw = arr.reshape(n, n)
+    if float(s_raw.max() - s_raw.min()) <= 1e-6:
+        return None
+    s_smooth = cv2.GaussianBlur(s_raw, (0, 0), 0.8)
+    s_max = float(s_smooth.max())
+    if s_max > 1e-6:
+        s_smooth = s_smooth / s_max
+    f_grid = (sharp_grid if sharp_grid.shape == (n, n)
+              else cv2.resize(sharp_grid, (n, n), interpolation=cv2.INTER_AREA))
+    ys, xs = np.mgrid[0:n, 0:n]
+    cx_g, cy_g = (xs + 0.5) / n, (ys + 0.5) / n
+    center_prior = np.exp(-0.5 * (((cx_g - 0.5) / 0.5) ** 2 + ((cy_g - 0.5) / 0.5) ** 2))
+    combined = (0.15 + 0.85 * s_smooth) * (0.40 + 0.60 * f_grid) * (0.80 + 0.20 * center_prior)
+    py, px = np.unravel_index(int(np.argmax(combined)), combined.shape)
+    y0, y1 = max(0, py - 1), min(n, py + 2)
+    x0, x1 = max(0, px - 1), min(n, px + 2)
+    patch = np.maximum(combined[y0:y1, x0:x1] - float(combined.min()), 0.0)
+    if float(patch.sum()) <= 1e-12:
+        return ((px + 0.5) / n, (py + 0.5) / n)
+    ly, lx = np.mgrid[y0:y1, x0:x1]
+    cx = float(((lx + 0.5) * patch).sum() / patch.sum()) / n
+    cy = float(((ly + 0.5) * patch).sum() / patch.sum()) / n
+    return (min(max(cx, 0.0), 1.0), min(max(cy, 0.0), 1.0))
+
+
+def _af_looks_recomposed(af_pt: tuple[float, float], sharp_grid: np.ndarray,
+                         sal_grid: list[float] | None) -> bool:
+    """True when a dead-centre AF point sits on an unfocused, non-salient patch (AF-S centre lock
+    followed by focus-and-recompose onto empty sky or background)."""
+    if math.hypot(af_pt[0] - 0.5, af_pt[1] - 0.5) > 0.04:
+        return False
+    if float(sharp_grid.max()) <= 0.1 or _sample_grid(sharp_grid, af_pt) >= 0.20:
+        return False
+    if not sal_grid:
+        return True
+    arr = np.asarray(sal_grid, np.float32)
+    n = int(round(math.sqrt(arr.size)))
+    if n * n != arr.size or n < 2 or float(arr.max()) <= 1e-6:
+        return True
+    return _sample_grid(arr.reshape(n, n), af_pt) < 0.25
+
+
 def analyze_half_diagnostic(half_rgb: np.ndarray, *,
                             dino_saliency_centroid: tuple[float, float] | None = None,
                             dino_saliency_grid_16x16: list[float] | None = None,
+                            af_point_norm: tuple[float, float] | None = None,
                             shutter_s: float | None = None,
                             focal_35mm: float | None = None,
                             focal_mm: float | None = None,
@@ -318,23 +430,47 @@ def analyze_half_diagnostic(half_rgb: np.ndarray, *,
                             landmarker_path: Path | None = None,
                             crop_size: int = 768) -> HalfDiagnosticResult:
     """Faces, the 1:1 diagnostic crop and the classical sharpness / blur metrics of one upright
-    half decode (HxWx3 uint8 RGB). The saliency centroid / grid are in the frame's own
-    normalised coordinates (the preview is the full frame, so they transfer as fractions)."""
+    half decode (HxWx3 uint8 RGB). Focus crop priority:
+
+    1. face_af        verified face (>= 0.80, >= 3.5% width) matching the camera AF point
+    2. af_point       camera AF lock point (skipped if dead-centre & empty focus-and-recompose)
+    3. face           verified face when AF point is absent or tripped by focus-and-recompose
+    4. saliency_focus peak of (DINOv2 saliency x local half-decode sharpness)
+    5. saliency       DINOv2 saliency peak when only the point (no 16x16 grid) is given
+    6. sharpest_tile  local variance fallback when neither face, AF point nor saliency exists"""
     if half_rgb.ndim != 3 or half_rgb.shape[2] != 3 or half_rgb.dtype != np.uint8:
         raise ValueError(f"expected HxWx3 uint8 RGB, got {half_rgb.shape} {half_rgb.dtype}")
     g = cv2.cvtColor(half_rgb, cv2.COLOR_RGB2GRAY)
-    faces = detect_faces(half_rgb, g, find_model_file(YUNET_NAMES, yunet_path),
-                         find_model_file(LANDMARKER_NAMES, landmarker_path))
-
-    if faces and faces[0].det_score >= CROP_FACE_SCORE:
-        center, source = faces[0].eye_center_xy_norm, "face"
-    elif dino_saliency_centroid is not None:
-        center, source = dino_saliency_centroid, "saliency"
+    lap = cv2.Laplacian(g, cv2.CV_32F)
+    sharp_grid = _sharpness_grid(lap)
+    yunet = find_model_file(YUNET_NAMES, yunet_path)
+    landmarker = find_model_file(LANDMARKER_NAMES, landmarker_path)
+    if af_point_norm is not None:
+        faces = detect_faces(half_rgb, g, yunet, landmarker, af_point_norm=af_point_norm)
     else:
-        center, source = None, "sharpest_tile"
+        faces = detect_faces(half_rgb, g, yunet, landmarker)
+    verified = [f for f in faces if f.det_score >= CROP_FACE_SCORE
+                and f.width_ratio >= CROP_FACE_MIN_WIDTH]
+
+    center: tuple[float, float] | None = None
+    source = "sharpest_tile"
+    if verified and af_point_norm is not None \
+            and _face_matches_af(verified[0], af_point_norm) is not None:
+        center, source = verified[0].eye_center_xy_norm, "face_af"
+    elif af_point_norm is not None \
+            and not _af_looks_recomposed(af_point_norm, sharp_grid, dino_saliency_grid_16x16):
+        center, source = af_point_norm, "af_point"
+    elif verified:
+        center, source = verified[0].eye_center_xy_norm, "face"
+    else:
+        sf = (_focus_weighted_saliency_peak(sharp_grid, dino_saliency_grid_16x16)
+              if dino_saliency_grid_16x16 else None)
+        if sf is not None:
+            center, source = sf, "saliency_focus"
+        elif dino_saliency_centroid is not None:
+            center, source = dino_saliency_centroid, "saliency"
     crop_jpeg, box = crop_focus_patch_1to1(half_rgb, center, crop_size)
 
-    lap = cv2.Laplacian(g, cv2.CV_32F)
     tmax, tmed, tcx, tcy = _tiles(lap)
     x0, y0 = box["cx"] - box["w"] // 2, box["cy"] - box["h"] // 2
     cg = g[y0:y0 + box["h"], x0:x0 + box["w"]]

@@ -71,6 +71,7 @@ from ..ingest import (
     ExtractedPreview,
     LogicalPhotoGroup,
     classify_tone_family,
+    extract_af_point_norm,
     extract_embedded_preview,
     extract_exif_fallback,
     scan_directory,
@@ -321,6 +322,7 @@ class _DiagItem:
     needs_half_display: bool = False
     saliency_centroid: tuple[float, float] | None = None
     saliency_grid: list[float] | None = None
+    af_point_norm: tuple[float, float] | None = None
 
 
 @dataclass(slots=True)
@@ -596,6 +598,11 @@ class IngestAndCacheJobRunner:
                 raise exif
             self.store.save_exif(pid, exif)
             summary["exif_saved"] += 1
+            af_pt = extract_af_point_norm(exif.raw_tags, exif.orient_flip,
+                                          exif.raw_width, exif.raw_height)
+            if af_pt is not None:
+                self.store.save_quality_metrics(
+                    pid, {"af_point_norm": [round(af_pt[0], 5), round(af_pt[1], 5)]})
             if plan.should_regenerate_preview:
                 # no half decode while an embedded preview exists: a cull job renders the
                 # display preview from the half decode it makes anyway (decode once)
@@ -760,10 +767,11 @@ class IngestAndCacheJobRunner:
             if not due:
                 continue
             exif = photo.get("exif") or {}
-            sal = saliency.get(jp.photo_id)
-            if sal is None:
-                sal = self.store.get_quality_metrics(jp.photo_id) or {}
-            centroid = sal.get("saliency_centroid")
+            stored_qm = self.store.get_quality_metrics(jp.photo_id) or {}
+            sal = saliency.get(jp.photo_id) or stored_qm
+            centroid = sal.get("saliency_centroid") or stored_qm.get("saliency_centroid")
+            sal_grid = sal.get("saliency_grid_16x16") or stored_qm.get("saliency_grid_16x16")
+            af_pt = stored_qm.get("af_point_norm")
             items.append(_DiagItem(
                 photo_id=jp.photo_id, shoot=photo["shoot"], abs_path=jp.abs_path,
                 rel_path=jp.rel_path, shutter_s=exif.get("shutter_s"),
@@ -771,7 +779,9 @@ class IngestAndCacheJobRunner:
                 model_preview_key=photo.get("model_preview_key"),
                 needs_half_display=self._needs_half_display(jp, photo),
                 saliency_centroid=tuple(centroid) if centroid else None,
-                saliency_grid=sal.get("saliency_grid_16x16")))
+                saliency_grid=sal_grid,
+                af_point_norm=(float(af_pt[0]), float(af_pt[1]))
+                if isinstance(af_pt, list | tuple) and len(af_pt) >= 2 else None))
         return items
 
     def _diagnostic_pass(self, job_photos: list[_JobPhoto], photos: dict[int, dict | None],
@@ -840,7 +850,8 @@ class IngestAndCacheJobRunner:
             previews_dir = Path(self.settings.previews_dir)
             res = analyze_half_diagnostic(
                 decoded.rgb, dino_saliency_centroid=item.saliency_centroid,
-                dino_saliency_grid_16x16=item.saliency_grid, shutter_s=item.shutter_s,
+                dino_saliency_grid_16x16=item.saliency_grid,
+                af_point_norm=item.af_point_norm, shutter_s=item.shutter_s,
                 focal_35mm=item.focal_35mm, focal_mm=item.focal_mm,
                 yunet_path=yunet, landmarker_path=landmarker)
             crop_key = store_focus_crop(res.crop_jpeg, previews_dir)

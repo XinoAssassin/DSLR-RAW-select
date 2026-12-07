@@ -118,12 +118,19 @@ def test_crop_centres_on_saliency_then_face(monkeypatch):
     for r in range(4, 8):
         for c in range(2, 6):
             grid[r * 16 + c] = 1.0
+    # With a 16x16 saliency grid -> focus-weighted saliency peak inside the hot patch
     res = analyze_half_diagnostic(img, dino_saliency_centroid=(0.25, 0.35),
                                   dino_saliency_grid_16x16=grid,
                                   yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
+    assert res.crop_center_source == "saliency_focus"
+    assert abs(res.crop_box["cx"] - 750) < 200 and abs(res.crop_box["cy"] - 750) < 200
+    assert res.dino_roi_lap_p90 is not None and res.subject_bg_sharpness_ratio > 0
+
+    # With centroid only (no 16x16 grid) -> plain saliency
+    res = analyze_half_diagnostic(img, dino_saliency_centroid=(0.25, 0.35),
+                                  yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
     assert res.crop_center_source == "saliency"
     assert (res.crop_box["cx"], res.crop_box["cy"]) == (750, 700)
-    assert res.dino_roi_lap_p90 is not None and res.subject_bg_sharpness_ratio > 0
 
     face = DetectedFaceDiagnostic(0, (0.70, 0.60, 0.10, 0.15), 0.9, 0.15, (0.75, 0.66))
     monkeypatch.setattr(fac, "detect_faces", lambda *a, **k: [face])
@@ -131,10 +138,112 @@ def test_crop_centres_on_saliency_then_face(monkeypatch):
                                   yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
     assert res.crop_center_source == "face"
     assert (res.crop_box["cx"], res.crop_box["cy"]) == (2250, 1320)
-    face.det_score = 0.4                       # not confident: saliency wins again
+    # Low-confidence hallucination (< 0.80) must NOT hijack the focus crop
+    face.det_score = 0.72
     res = analyze_half_diagnostic(img, dino_saliency_centroid=(0.25, 0.35),
                                   yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
     assert res.crop_center_source == "saliency"
+    # Tiny distant face (< 3.5% width_ratio) must NOT hijack the focus crop either
+    face.det_score, face.width_ratio = 0.92, 0.015
+    res = analyze_half_diagnostic(img, dino_saliency_centroid=(0.25, 0.35),
+                                  yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
+    assert res.crop_center_source == "saliency"
+
+
+def test_crop_priority_af_point_face_af_and_bimodal_saliency(monkeypatch):
+    h, w = 2000, 3000
+    # Bimodal scene: left half blurred landmark, right side sharp foreground subject (pigeon)
+    img = np.full((h, w, 3), 110, np.uint8)
+    img[700:1300, 300:900] = cv2.GaussianBlur(textured(600, 600, seed=10), (0, 0), 9.0)
+    img[700:1300, 2000:2600] = textured(600, 600, seed=11)
+    grid = [0.05] * 256
+    for r in range(6, 10):
+        for c in range(2, 5):
+            grid[r * 16 + c] = 1.0          # blurred background landmark
+        for c in range(11, 14):
+            grid[r * 16 + c] = 0.85         # sharp foreground pigeon
+
+    # Without AF point: saliency_focus must land on the SHARP right subject, never empty centre
+    res = analyze_half_diagnostic(img, dino_saliency_grid_16x16=grid,
+                                  yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
+    assert res.crop_center_source == "saliency_focus"
+    assert res.crop_box["cx"] > 1900
+
+    # With non-centre AF point (no face): camera AF point wins directly
+    res = analyze_half_diagnostic(img, dino_saliency_grid_16x16=grid,
+                                  af_point_norm=(0.75, 0.50),
+                                  yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
+    assert res.crop_center_source == "af_point"
+    assert abs(res.crop_box["cx"] - 2250) < 5 and abs(res.crop_box["cy"] - 1000) < 5
+
+    # Dead-centre AF point on flat empty sky -> focus-and-recompose guard falls back to sharp peak
+    res = analyze_half_diagnostic(img, dino_saliency_grid_16x16=grid,
+                                  af_point_norm=(0.50, 0.50),
+                                  yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
+    assert res.crop_center_source == "saliency_focus"
+    assert res.crop_box["cx"] > 1900
+
+    # Small crowd face far from AF point: AF point wins over tiny corner bystander
+    small_corner = DetectedFaceDiagnostic(0, (0.85, 0.80, 0.04, 0.06), 0.88, 0.05, (0.87, 0.83))
+    monkeypatch.setattr(fac, "detect_faces", lambda *a, **k: [small_corner])
+    res = analyze_half_diagnostic(img, dino_saliency_grid_16x16=grid,
+                                  af_point_norm=(0.20, 0.50),
+                                  yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
+    assert res.crop_center_source == "af_point"
+
+    # Even a larger side bystander face far from a valid non-centre AF point must NOT hijack AF
+    side_bystander = DetectedFaceDiagnostic(
+        0, (0.82, 0.35, 0.12, 0.16), 0.93, 0.12, (0.88, 0.42))
+    monkeypatch.setattr(fac, "detect_faces", lambda *a, **k: [side_bystander])
+    res = analyze_half_diagnostic(img, dino_saliency_grid_16x16=grid,
+                                  af_point_norm=(0.20, 0.50),
+                                  yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
+    assert res.crop_center_source == "af_point"
+
+    # Verified face matching AF point -> face_af wins
+    af_face = DetectedFaceDiagnostic(0, (0.70, 0.42, 0.08, 0.12), 0.90, 0.10, (0.74, 0.47))
+    monkeypatch.setattr(fac, "detect_faces", lambda *a, **k: [af_face])
+    res = analyze_half_diagnostic(img, af_point_norm=(0.73, 0.48),
+                                  yunet_path=NO_MODEL, landmarker_path=NO_MODEL)
+    assert res.crop_center_source == "face_af"
+    assert abs(res.crop_box["cx"] - int(0.74 * w)) < 5
+
+
+def test_extract_af_point_norm_multibrand_and_rotations():
+    from rawselect.ingest import extract_af_point_norm
+
+    # Sony FocusLocation across all four LibRaw orient_flip rotations
+    sony = {"MakerNotes:FocusLocation": "7952 5304 5964 1326"}     # (0.75, 0.25) sensor
+    assert extract_af_point_norm(sony, orient_flip=0) == pytest.approx((0.75, 0.25))
+    assert extract_af_point_norm(sony, orient_flip=3) == pytest.approx((0.25, 0.75))
+    assert extract_af_point_norm(sony, orient_flip=5) == pytest.approx((0.25, 0.25))
+    assert extract_af_point_norm(sony, orient_flip=6) == pytest.approx((0.75, 0.75))
+
+    # Manual focus skips stale AF location
+    assert extract_af_point_norm({**sony, "MakerNotes:FocusMode": "MF"}, orient_flip=0) is None
+    # Invalid (0, 0) sentinel ignored
+    assert extract_af_point_norm({"MakerNotes:FocusLocation": "7952 5304 0 0"}) is None
+
+    # Nikon
+    nikon = {"MakerNotes:AFImageWidth": 6000, "MakerNotes:AFImageHeight": 4000,
+             "MakerNotes:AFAreaXPosition": 1800, "MakerNotes:AFAreaYPosition": 2400}
+    assert extract_af_point_norm(nikon) == pytest.approx((0.30, 0.60))
+
+    # Canon (centre-origin, y-up)
+    canon = {"MakerNotes:AFImageWidth": 6000, "MakerNotes:AFImageHeight": 4000,
+             "MakerNotes:AFAreaXPositions": "-600 1200",
+             "MakerNotes:AFAreaYPositions": "400 -800",
+             "MakerNotes:AFPointsInFocus": "1"}
+    assert extract_af_point_norm(canon) == pytest.approx((0.70, 0.70))
+
+    # Fujifilm
+    fuji = {"MakerNotes:FocusPixel": "2000 1000"}
+    assert extract_af_point_norm(
+        fuji, raw_width=4000, raw_height=4000) == pytest.approx((0.5, 0.25))
+
+    # Panasonic / Olympus
+    pana = {"MakerNotes:AFPointPosition": "0.62 0.38"}
+    assert extract_af_point_norm(pana) == pytest.approx((0.62, 0.38))
 
 
 def test_preview_exposure_inner_face_clip():
@@ -263,6 +372,19 @@ def test_standalone_severe_directional_blur():
     d = by_id(cull_shoot(frames))
     assert d[1].reasons == ["motion_blur"] and d[1].tier is CullTier.REVIEW_SUSPECT
     assert d[2].tier is CullTier.KEEP
+
+    # ultra-fast shutter (1/5000s @ 40mm) with straight architectural lines is NEVER motion_blur
+    fast = [frame(1, 0, 0, cat="landscape", arniqa_crop=0.25, topiq_crop=0.25,
+                  directional_anisotropy=0.75, safe_shutter_ratio=0.008)]
+    assert cull_shoot(fast)[0].reasons == ["misfocus_subject"]
+
+    # sharp subject over bokeh: lower crop Laplacian variance than a textured sibling must NOT
+    # trip reject_hard when topiq_crop confirms the crop is equally sharp
+    bokeh_pair = [
+        frame(1, 0, 0, cat="landscape", topiq_crop=0.80, subject_mask_sharpness=7.5),
+        frame(2, 1, 5, cat="landscape", topiq_crop=0.82, subject_mask_sharpness=5.0),
+    ]
+    assert by_id(cull_shoot(bokeh_pair))[2].tier is CullTier.KEEP
 
 
 def test_relative_blur_in_documentary_scene():
