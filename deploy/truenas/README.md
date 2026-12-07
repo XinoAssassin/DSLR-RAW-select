@@ -70,6 +70,12 @@ docker compose logs -f rawselect-worker
 Start order is enforced by health checks: postgres + valkey → ml → worker; server needs only
 postgres + valkey. The ml health check allows 120 s for the first start.
 
+The server / worker image builds from the repo root (`build.context: ../..`): a
+`node:22-alpine` stage runs `pnpm run build` on `web/` and the runtime stage copies
+`web/dist` to `/app/web/dist` (`RAWSELECT_WEB_DIST_DIR`). The repo-root `.dockerignore` keeps
+the venv, `node_modules`, `tools/`, `experiments/` and photos out of the build context. The ml
+image still builds from `backend/` alone.
+
 Smoke checks:
 
 ```bash
@@ -79,7 +85,8 @@ docker exec rawselect-ml nvidia-smi
 docker exec rawselect-worker touch /media/dslr/.rw-test   # must FAIL: read-only file system
 ```
 
-Web UI: `http://192.168.2.33:8780`.
+Web UI: `http://192.168.2.33:8780` (the Darkroom SPA); the zero-JS M0 control page stays at
+`http://192.168.2.33:8780/control`.
 
 Update after `git pull`:
 
