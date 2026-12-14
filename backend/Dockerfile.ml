@@ -6,10 +6,18 @@
 # Build context is backend/ (deploy/truenas/docker-compose.yml: build.context ../../backend).
 FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04
 
+# Optional APT mirror hostname (e.g. mirrors.tuna.tsinghua.edu.cn) for hosts where
+# archive.ubuntu.com drops connections. Ubuntu 24.04 stores sources in ubuntu.sources.
+ARG UBUNTU_MIRROR=""
+
 # Ubuntu 24.04 ships Python 3.12 as python3.12.
 # libgomp1 / libglib2.0-0: runtime libs for the rawpy and opencv-python-headless wheels.
 # curl: compose healthcheck.
-RUN apt-get -o Acquire::ForceIPv4=true update \
+RUN if [ -n "${UBUNTU_MIRROR}" ]; then \
+        sed -i -E "s|https?://(archive\|security)\.ubuntu\.com|http://${UBUNTU_MIRROR}|g" \
+            /etc/apt/sources.list.d/ubuntu.sources; \
+    fi \
+    && apt-get -o Acquire::ForceIPv4=true update \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
         python3.12 \
         libgomp1 \
