@@ -103,8 +103,10 @@ services:
     environment:
       <<: *db-env
       RAWSELECT_ML_SERVICE_URL: ${ML_SERVICE_URL:-http://rawselect-ml:8001}
-      RAWSELECT_RAW_DECODE_WORKERS: ${RAW_DECODE_WORKERS:-6}
-      RAWSELECT_EXIFTOOL_POOL_SIZE: ${EXIFTOOL_POOL_SIZE:-4}
+      # 0 = auto-tune to the container's CPUs / RAM (cgroup limits included)
+      RAWSELECT_RAW_DECODE_WORKERS: ${RAW_DECODE_WORKERS:-0}
+      RAWSELECT_EXIFTOOL_POOL_SIZE: ${EXIFTOOL_POOL_SIZE:-0}
+      RAWSELECT_PREFETCH_QUEUE: ${PREFETCH_QUEUE:-0}
     volumes:
       - ${DSLR_HOST_PATH}:/media/dslr:ro
       - ${HIGHSPEED_ROOT}/thumbs:/cache/thumbs
@@ -132,6 +134,7 @@ services:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       RAWSELECT_GPU_MEMORY_FRACTION: ${GPU_MEMORY_FRACTION:-0.80}
+      RAWSELECT_ML_RESIDENCY_MODE: ${ML_RESIDENCY_MODE:-auto}
     volumes:
       - ${HIGHSPEED_ROOT}/models:/cache/models
       - ${HIGHSPEED_ROOT}/previews:/cache/previews:ro

@@ -229,8 +229,22 @@ def test_env_example_covers_compose_variables() -> None:
     used = set(re.findall(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*)", _read(COMPOSE)))
     assert used <= defined, used - defined
     for key in ("POSTGRES_PASSWORD", "DSLR_HOST_PATH", "HIGHSPEED_ROOT", "SERVER_PORT",
-                "ML_PORT", "RAW_DECODE_WORKERS", "EXIFTOOL_POOL_SIZE", "GPU_MEMORY_FRACTION"):
+                "ML_PORT", "RAW_DECODE_WORKERS", "EXIFTOOL_POOL_SIZE", "PREFETCH_QUEUE",
+                "GPU_MEMORY_FRACTION", "ML_RESIDENCY_MODE"):
         assert key in defined
+
+
+def test_hardware_tuning_defaults_to_auto(services: dict) -> None:
+    """Worker concurrency and ML residency auto-tune unless the .env pins them."""
+    worker, ml = _env(services["rawselect-worker"]), _env(services["rawselect-ml"])
+    assert worker["RAWSELECT_RAW_DECODE_WORKERS"] == "${RAW_DECODE_WORKERS:-0}"
+    assert worker["RAWSELECT_EXIFTOOL_POOL_SIZE"] == "${EXIFTOOL_POOL_SIZE:-0}"
+    assert worker["RAWSELECT_PREFETCH_QUEUE"] == "${PREFETCH_QUEUE:-0}"
+    assert ml["RAWSELECT_ML_RESIDENCY_MODE"] == "${ML_RESIDENCY_MODE:-auto}"
+    assert "RAWSELECT_ML_RESIDENCY_MODE" not in worker
+    env = dict(re.findall(r"^([A-Z][A-Z0-9_]*)=(.*)$", _read(DEPLOY / ".env.example"), re.M))
+    assert env["RAW_DECODE_WORKERS"] == env["EXIFTOOL_POOL_SIZE"] == env["PREFETCH_QUEUE"] == "0"
+    assert env["ML_RESIDENCY_MODE"] == "auto"
 
 
 def test_github_workflows_cover_ci_and_ghcr_builds() -> None:
