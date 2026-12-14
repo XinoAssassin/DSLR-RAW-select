@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <radialGradient id="housing" cx="35%" cy="28%" r="75%">
+      <stop offset="0%" stop-color="#232327" />
+      <stop offset="65%" stop-color="#141416" />
+      <stop offset="100%" stop-color="#0b0b0c" />
+    </radialGradient>
+    <radialGradient id="glass" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#1a1a1d" />
+      <stop offset="100%" stop-color="#0c0c0d" />
+    </radialGradient>
+    <clipPath id="barrel">
+      <circle cx="32" cy="32" r="20.5" />
+    </clipPath>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="13" fill="url(#housing)" stroke="#343438" stroke-width="1.5" />
+  <circle cx="32" cy="32" r="20.5" fill="url(#glass)" />
+  <g stroke="#ededee" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round">
+    <g clip-path="url(#barrel)">
+      <polygon points="32.00,23.00 39.79,27.50 39.79,36.50 32.00,41.00 24.21,36.50 24.21,27.50" />
+      <line x1="32.00" y1="23.00" x2="44.52" y2="15.77" />
+      <line x1="39.79" y1="27.50" x2="52.32" y2="34.73" />
+      <line x1="39.79" y1="36.50" x2="39.79" y2="50.96" />
+      <line x1="32.00" y1="41.00" x2="19.48" y2="48.23" />
+      <line x1="24.21" y1="36.50" x2="11.68" y2="29.27" />
+      <line x1="24.21" y1="27.50" x2="24.21" y2="13.04" />
+    </g>
+    <circle cx="32" cy="32" r="20.5" />
+  </g>
+  <circle cx="32" cy="32" r="2.7" fill="#e11d48" />
+  <circle cx="31.45" cy="31.45" r="0.85" fill="#ff708a" />
+</svg>

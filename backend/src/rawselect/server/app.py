@@ -346,6 +346,10 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
     def favicon_svg() -> FileResponse:
         return _favicon("favicon.svg")
 
+    @app.get("/apple-touch-icon.png", include_in_schema=False)
+    def apple_touch_icon() -> FileResponse:
+        return _favicon("apple-touch-icon.png")
+
     # -- jobs ------------------------------------------------------------------------
 
     @app.post("/api/v1/jobs/scan", status_code=202)
