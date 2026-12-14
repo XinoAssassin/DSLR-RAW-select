@@ -380,6 +380,42 @@ def test_manager_failed_load_leaves_nothing_resident():
         GpuModelManager(memory_fraction=1.5)
 
 
+def test_manager_co_resident_wide_models_and_heavy_eviction():
+    refs: dict[str, weakref.ref] = {}
+    mgr = GpuModelManager(
+        device="cpu",
+        co_resident_groups=(frozenset({"dinov2_s", "siglip2_b16"}),),
+    )
+
+    def loader(key: str):
+        def load(device: str):
+            m = _Model(key, device)
+            refs[key] = weakref.ref(m)
+            return m
+        return load
+
+    d = mgr.acquire("dinov2_s", loader("dinov2_s"))
+    s = mgr.acquire("siglip2_b16", loader("siglip2_b16"))
+    assert mgr.resident_models == ("dinov2_s", "siglip2_b16")
+    assert mgr.active_model == "siglip2_b16"
+    assert mgr.load_count == 2 and mgr.unload_count == 0
+    # Alternating calls reuse both resident models with zero reloads
+    assert mgr.acquire("dinov2_s", loader("dinov2_s")) is d
+    assert mgr.acquire("siglip2_b16", loader("siglip2_b16")) is s
+    assert mgr.load_count == 2 and mgr.unload_count == 0
+
+    del d, s
+    # Heavy model outside the group evicts BOTH before loading
+    c = mgr.acquire("crop_blur_iqa", loader("crop_blur_iqa"))
+    assert c.key == "crop_blur_iqa"
+    assert mgr.resident_models == ("crop_blur_iqa",)
+    assert refs["dinov2_s"]() is None and refs["siglip2_b16"]() is None
+    assert mgr.load_count == 3 and mgr.unload_count == 2
+    del c
+    assert mgr.unload_all() == "crop_blur_iqa"
+    assert mgr.resident_models == () and mgr.active_model is None
+
+
 @needs_cuda
 def test_manager_releases_vram_before_loading_the_next_model_on_cuda():
     mgr = GpuModelManager(memory_fraction=0.80, device="cuda")

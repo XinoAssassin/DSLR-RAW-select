@@ -17,7 +17,7 @@ import os
 import platform
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -143,11 +143,13 @@ def _apply_alloc_conf() -> None:
 
 
 class GpuModelManager:
-    """Keeps at most one model resident. acquire() frees the current model (drop the reference,
-    gc, empty the CUDA cache) before calling the loader of the next one, so two models never
-    share the card -- not even for the duration of a load."""
+    """Manages GPU model residency. By default keeps at most one model resident, freeing the
+    current model before loading the next. Optional `co_resident_groups` lets small models that
+    fit comfortably together (e.g. dinov2_s 99 MiB + siglip2_b16 748 MiB) stay resident side by
+    side while still evicting them before a heavy model like crop_blur_iqa loads."""
 
-    def __init__(self, memory_fraction: float = 0.80, device: str | None = None) -> None:
+    def __init__(self, memory_fraction: float = 0.80, device: str | None = None, *,
+                 co_resident_groups: Sequence[Collection[str]] = ()) -> None:
         if not 0.0 < memory_fraction <= 1.0:
             raise ValueError(f"memory_fraction must be in (0, 1], got {memory_fraction}")
         _apply_alloc_conf()
@@ -155,14 +157,18 @@ class GpuModelManager:
         self._requested_device = device
         self._device: str | None = None
         self._lock = threading.RLock()
-        self._model: Any = None
+        self._models: dict[str, Any] = {}
         self._model_key: str | None = None
+        self._co_resident_groups: tuple[frozenset[str], ...] = tuple(
+            frozenset(g) for g in co_resident_groups if g)
         self.load_count = 0
         self.unload_count = 0
 
     @property
     def device(self) -> str:
         """'cuda:N' or 'cpu'; initialising CUDA (and the VRAM cap) on first use."""
+        if self._device is not None:
+            return self._device
         with self._lock:
             if self._device is None:
                 self._device = self._init_device()
@@ -186,15 +192,26 @@ class GpuModelManager:
     def active_model(self) -> str | None:
         return self._model_key
 
+    @property
+    def resident_models(self) -> tuple[str, ...]:
+        return tuple(self._models)
+
+    def _can_coexist(self, a: str, b: str) -> bool:
+        return a == b or any(a in g and b in g for g in self._co_resident_groups)
+
     def acquire(self, model_key: str, loader: Callable[[str], Any]) -> Any:
-        """The model for model_key, loading it with loader(device) if it is not the resident
-        one. Whatever was resident before is released first."""
+        """The model for model_key, loading it with loader(device) if not already resident.
+        Any resident models that cannot coexist with model_key are freed first."""
         with self._lock:
-            if self._model_key == model_key and self._model is not None:
-                return self._model
-            self._release()
+            if model_key in self._models:
+                self._model_key = model_key
+                return self._models[model_key]
+            evict = [k for k in self._models if not self._can_coexist(k, model_key)]
+            if evict:
+                self._release_keys(evict)
             model = loader(self.device)
-            self._model, self._model_key = model, model_key
+            self._models[model_key] = model
+            self._model_key = model_key
             self.load_count += 1
             return model
 
@@ -205,21 +222,29 @@ class GpuModelManager:
         with self._lock:
             yield self.acquire(model_key, loader)
 
-    def _release(self) -> str | None:
-        key = self._model_key
-        if self._model is None and key is None:
+    def _release_keys(self, keys: Sequence[str]) -> str | None:
+        prev_active = self._model_key
+        removed = 0
+        for k in list(keys):
+            if k in self._models:
+                del self._models[k]
+                removed += 1
+                self.unload_count += 1
+        if not removed:
             return None
-        self._model = None
-        self._model_key = None
+        if self._model_key not in self._models:
+            self._model_key = next(reversed(self._models), None)
         gc.collect()
         if self._device is not None and self._device.startswith("cuda"):
             import torch
             torch.cuda.empty_cache()
-        self.unload_count += 1
-        return key
+        return prev_active
+
+    def _release(self) -> str | None:
+        return self._release_keys(list(self._models))
 
     def unload_all(self) -> str | None:
-        """Free the resident model; returns its key (None if nothing was loaded)."""
+        """Free all resident models; returns the last active key (None if nothing was loaded)."""
         with self._lock:
             return self._release()
 

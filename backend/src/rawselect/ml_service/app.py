@@ -184,14 +184,22 @@ def _fit_long_side(h: int, w: int, long_side: int) -> tuple[int, int]:
     return max(1, round(h * s)), max(1, round(w * s))
 
 
+WIDE_CO_RESIDENT_GROUPS = (frozenset({"dinov2_s", "siglip2_b16"}),)
+
+
 def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager | None = None,
                   allow_inline_jpeg: bool = False,
                   handlers: dict[str, InferenceHandler] | None = None,
                   register_builtins: bool = True) -> FastAPI:
     """register_builtins adds dinov2_s, siglip2_b16 and crop_blur_iqa (models.py) as the
-    lowest-precedence handlers; nothing is loaded until the first request for one."""
+    lowest-precedence handlers; nothing is loaded until the first request for one. The default
+    manager keeps dinov2_s (99 MiB) and siglip2_b16 (748 MiB) co-resident so wide-pass batches
+    and live semantic search never thrash, and evicts both before crop_blur_iqa loads."""
     settings = settings or get_settings()
-    manager = manager or GpuModelManager(memory_fraction=settings.gpu_memory_fraction)
+    manager = manager or GpuModelManager(
+        memory_fraction=settings.gpu_memory_fraction,
+        co_resident_groups=WIDE_CO_RESIDENT_GROUPS,
+    )
     rt = MlRuntime(settings=settings, manager=manager, allow_inline_jpeg=allow_inline_jpeg,
                    handlers=dict(handlers or {}))
     if register_builtins:
@@ -224,8 +232,8 @@ def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager 
 
     @app.get("/status")
     def status() -> dict[str, Any]:
-        return {**manager.status(), "models": rt.model_keys(),
-                "builtin_models": rt.builtin_model_keys()}
+        return {**manager.status(), "resident_models": list(manager.resident_models),
+                "models": rt.model_keys(), "builtin_models": rt.builtin_model_keys()}
 
     @app.post("/unload")
     def unload() -> dict[str, Any]:
