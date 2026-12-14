@@ -19,9 +19,14 @@ class Settings(BaseSettings):
     models_dir: Path = Path("/cache/models")
     trash_dirname: str = "_trash"
     web_dist_dir: Path | None = None  # the built web SPA (web/dist); None = M0 control page
-    exiftool_pool_size: int = 2
-    raw_decode_workers: int = 4
+    # worker concurrency: 0 = auto-tune to the host / cgroup CPUs and RAM (common.hardware),
+    # > 0 = explicit override
+    exiftool_pool_size: int = 0
+    raw_decode_workers: int = 0
+    prefetch_queue: int = 0           # RAW files read ahead of the half-decode pool
     gpu_memory_fraction: float = 0.80
+    # rawselect-ml model residency: auto (by GPU VRAM) | single | wide_co_resident | all_resident
+    ml_residency_mode: str = "auto"
     iqa_max_long_side: int = 1024     # transformer IQA on 8K inputs tried to allocate 39 GB
     prefer_nvjpeg: bool = True
     log_level: str = "INFO"

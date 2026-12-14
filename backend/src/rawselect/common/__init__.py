@@ -1,8 +1,16 @@
-"""Shared foundation: settings, UTF-8 logging, path keys, enums, orientation, ICC and colour."""
+"""Shared foundation: settings, hardware detection, UTF-8 logging, path keys, enums, orientation,
+ICC and colour."""
 from __future__ import annotations
 
 from .colorspace import adobergb_to_srgb_bgr, adobergb_to_srgb_rgb, detect_raw_colorspace
 from .config import Settings, get_settings
+from .hardware import (
+    WorkerHardwareProfile,
+    detect_available_memory_gib,
+    detect_effective_cpus,
+    recommend_worker_profile,
+    resolve_worker_profile,
+)
 from .icc import adobe_rgb_icc, icc_for, inject_jpeg_icc, srgb_icc
 from .log import configure_console_utf8, setup_logging
 from .orientation import exif_to_flip, rotate_chw_tensor, rotate_ndarray
@@ -37,10 +45,13 @@ __all__ = [
     "PreviewSourceKind",
     "Settings",
     "StageStatus",
+    "WorkerHardwareProfile",
     "adobe_rgb_icc",
     "adobergb_to_srgb_bgr",
     "adobergb_to_srgb_rgb",
     "configure_console_utf8",
+    "detect_available_memory_gib",
+    "detect_effective_cpus",
     "detect_raw_colorspace",
     "exif_to_flip",
     "get_settings",
@@ -49,6 +60,8 @@ __all__ = [
     "inject_jpeg_icc",
     "is_inside_trash",
     "normalize_rel_dir",
+    "recommend_worker_profile",
+    "resolve_worker_profile",
     "rotate_chw_tensor",
     "rotate_ndarray",
     "setup_logging",
