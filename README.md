@@ -1,54 +1,75 @@
-# DSLR-RAW-select
+# DSLR-RAW-select (`rawselect`)
 
-Screen DSLR (Sony A7R3) RAW libraries with CV / IQA / embedding / VLM models.
+AI-assisted DSLR RAW screening, focus inspection, and asset management system designed to run on a NAS with GPU acceleration.
 
-**Read [`HANDOVER.md`](HANDOVER.md) first** — every measurement taken so far, the full experiment
-log, the environment gotchas, and the next steps.
+> Built to catch **misfocused eyes/subjects over sharp bokeh**, **shutter-speed motion blur**, **closed eyes**, and **near-duplicate burst frames** across Sony ARW, Nikon NEF, Canon CR2/CR3, Fujifilm RAF, Panasonic RW2, and Lightroom/camera DNG libraries — without ever writing back to your RAW files or `.lrcat` catalog.
 
-## Documents
+---
 
-| File | Contents |
+## Key Capabilities
+
+- **3-Track Pixel Architecture** ([`docs/architecture.md`](docs/architecture.md)):
+  - **Display Track**: Upright previews in original Adobe RGB (1998) or sRGB with lossless ICC profile preservation (`<= 2048 px`); tiny Lightroom DNG previews automatically upgraded from LibRaw half-res decode.
+  - **Model & Exposure Track**: `>= 640 px` embedded previews (so auto-brightened RAW decodes never fake exposure comparisons).
+  - **Diagnostic Track**: Sequential-read `rawpy` `half_size` decode feeding `768×768` 1:1 subject/eye crops centered by **camera AF focus point (`FocusLocation` / `AFArea`) -> verified YuNet face -> focus-weighted DINOv2 saliency peak**.
+- **GPU Screening & Search (`rawselect-ml`)**:
+  - **DINOv2-S (`vit_small_patch14_dinov2.lvd142m`)** + **SigLIP 2 (`google/siglip2-base-patch16-384`)** co-resident in ~850 MiB VRAM for instant burst clustering, scene routing (`portrait` / `documentary` / `landscape`), and **bilingual Chinese / English natural-language search** (`< 50 ms`).
+  - **TOPIQ-NR + ARNIQA + LIQE-mix** strictly on `768×768` 1:1 subject crops + 2D FFT directional anisotropy for motion blur vs. bokeh separation.
+- **Darkroom Light Table Web UI (`web/`)**:
+  - Neutral charcoal achromatic interface (Capture One / Leica style, zero color cast), virtualized Grid (`G`), ICC-managed Loupe (`L`), 2-up / 4-up synchronized 1:1 Eye Compare (`C`), real-time Canvas 2D Focus Peaking (`E`), and Lightroom keyboard shortcuts (`P`/`X`/`U`/`0–5`/`Z`/`K`/`/`).
+- **Non-Destructive Dual-Track Cleanup**:
+  - Un-cataloged shoots: atomic `os.replace` soft-move into `<media_root>/_trash/` with instant undo/restore (zero `unlink`/`rmtree`).
+  - Lightroom-cataloged shoots: pull queued rejects (`X`) into Lightroom Classic via [`lrplugin/RawSelectBridge.lrplugin`](lrplugin/RawSelectBridge.lrplugin/README.md).
+
+---
+
+## Deployment Options
+
+### 1. TrueNAS SCALE Custom App ("Install via YAML", Prebuilt GHCR Images)
+
+GitHub Actions (`.github/workflows/docker.yml`) builds and publishes two multi-stage images to `ghcr.io`:
+- `ghcr.io/phnjs/rawselect-cpu:latest` — FastAPI server + bundled Darkroom Web SPA + CPU worker (`ExifTool`, `rawpy`, `OpenCV`, `MediaPipe`)
+- `ghcr.io/phnjs/rawselect-ml:latest` — Stateless CUDA 12.8 PyTorch inference service
+
+See [`deploy/truenas/README.md`](deploy/truenas/README.md) for dataset setup and deploying the prebuilt GHCR images via **TrueNAS Apps → Discover Apps → Install via YAML** (PostgreSQL migrations apply automatically at startup).
+
+### 2. Source Build via Docker Compose
+
+```bash
+cd deploy/truenas
+cp .env.example .env    # set POSTGRES_PASSWORD and dataset host paths
+docker compose build
+docker compose up -d
+```
+
+---
+
+## Repository Layout
+
+| Path | Description |
 |---|---|
-| [`HANDOVER.md`](HANDOVER.md) | Full findings, experiment log, revised architecture, next steps. **Start here.** |
-| [`ENVIRONMENT.md`](ENVIRONMENT.md) | Verified hardware, pinned versions, install commands, known traps. |
-| [`AGENTS.md`](AGENTS.md) | Conventions for working in this repo (UTF-8, cache hygiene, data locations). |
-| [`requirements.txt`](requirements.txt) | Python deps, with the cu128 caveat spelled out. |
+| [`backend/`](backend/) | Core engine (`rawselect` Python 3.12 package, FastAPI server, worker, ML service, 417+ pytest suite) |
+| [`web/`](web/) | React 19 + TypeScript + Vite + Tailwind v4 Darkroom Web SPA |
+| [`deploy/truenas/`](deploy/truenas/README.md) | 5-container TrueNAS SCALE compose (`docker-compose.yml` + `.env.example` + ZFS guide) |
+| [`lrplugin/`](lrplugin/RawSelectBridge.lrplugin/README.md) | Optional Lightroom Classic Lua 5.1 reject-flag sync plugin |
+| [`docs/`](docs/architecture.md) | Master architecture ([`architecture.md`](docs/architecture.md)) & empirical M1 benchmarks ([`benchmarks.md`](docs/benchmarks.md)) |
+| [`tools/`](tools/README.md) | Legacy standalone workstation scripts (retained read-only for reference; see [`HANDOVER.md`](HANDOVER.md)) |
 
-## Layout
+---
 
-| Path | Contents |
-|---|---|
-| `tools/rawscreener.py` | The pipeline, stages S0–S8 (catalog → header previews → cache → CV → embeddings/bursts → IQA → half-size re-read). S8 XMP is dormant: ARW-only shots, dry run by default; the viewer's lists replaced it. |
-| `tools/features.py` | Per-frame component scores (IQA, half-size focus incl. eye patches, faces, gaze/pose, people). |
-| `tools/cull.py` | **The screening step**: scenes, near-duplicate groups, focus/eyes checks, model stars, suggested deletes. |
-| `tools/category.py` | Portrait / documentary / landscape per scene (CLIP zero-shot); routes how `cull.py` treats a frame. |
-| `tools/viewer.py` | Browser viewer for review: model stars + your own marks (kept in the index only), 1:1 zoom, colour-managed. |
-| `tools/qc.py` | Focus / exposure flags for portrait shoots (same face vs siblings; exposure on the camera preview), shown in the viewer. |
-| `tools/personal.py` | Personal score learned from viewer marks; shown only once it beats the model score on the test set. |
-| `tools/iccprofiles.py` | Handmade Adobe RGB / sRGB ICC profiles for the viewer (Windows ships none that works). |
-| `tools/weak_labels.py` | Free "the user chose this" labels from the Lightroom catalog and exports, any year. |
-| `tools/activelearn.py` | Pairwise labelling loop and the learned taste ranker (**shelved**: did not beat single IQA scores). |
-| `tools/README.md` | Usage for all of the above. |
-| `experiments/`, `results/` | Measurement scripts and their outputs — kept on disk, **not versioned**. |
-| `tmp/` | Scratch (gitignored). |
+## Local Development
 
-The repo root is also a Python venv (`Scripts\python.exe`) — the interpreter for everything.
+```bash
+# Backend tests & lint
+cd backend
+uv sync --group dev --extra ml
+uv run --no-sync ruff check --config pyproject.toml . ../benchmarks
+uv run --no-sync pytest tests -q
 
-## Status (2026-10-14)
-
-The pipeline is built and runs end to end, and the daily workflow is `cull.py` → `category.py` →
-`cull.py` → `viewer.py` (see `tools/README.md`). The tool does **rapid initial screening**, not
-precise ranking: every scene is a portrait (full cull: near-duplicate groups, suggested deletes,
-stars), or documentary / landscape (only out-of-focus frames are marked). Learning the user's
-taste is shelved — on a random test set the learned ranker did not beat a single IQA score, and
-off-the-shelf aesthetics scores were at chance. See `HANDOVER.md` §7–8.
-
-The single most important technical result:
-
-> The embedded RAW preview (1616×1080, read from a ~1.5 MB header) is good for **ranking and
-> grouping** photos (IQA ρ 0.75–0.92 vs a full decode, burst grouping AUC 0.978), but it is **blind to
-> slight misfocus** (no response below ~2 full-res px of blur) and **shifts absolute scores**,
-> most of all on Lightroom-DNG previews (BRISQUE 1.84× on DNG, 1.05× on ARW).
-
-Hence the architecture: **cheap preview pass over everything, real `rawpy` decode only for the
-shortlist.** This inverts the intuitive "decode everything at small size" approach.
+# Web Darkroom UI
+cd web
+pnpm install --frozen-lockfile
+pnpm run dev        # proxies /api to http://127.0.0.1:8780
+pnpm run test
+pnpm run build
+```
