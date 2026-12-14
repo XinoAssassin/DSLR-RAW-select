@@ -23,6 +23,8 @@ RUN if [ -n "${UBUNTU_MIRROR}" ]; then \
         libgomp1 \
         libglib2.0-0 \
         libgl1 \
+        libegl1 \
+        libgles2 \
         curl \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
