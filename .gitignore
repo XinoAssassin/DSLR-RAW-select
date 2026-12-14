@@ -58,5 +58,9 @@ desktop.ini
 # Claude Code local settings
 .claude/settings.local.json
 
+# Local deployment secrets / host-specific manifests
+deploy/truenas/.env
+deploy/truenas/custom-app.yml
+
 # subagent worktrees
 .claude/worktrees/
