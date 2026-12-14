@@ -3,7 +3,7 @@
 No database, no /media/dslr: inputs are preview keys relative to the shared, read-only
 /cache/previews (settings.previews_dir), or inline base64 JPEGs when the app is created with
 allow_inline_jpeg=True (tests). Model handlers plug in through register_inference_handler and
-are served at POST /v1/infer/{model_key}, one resident model at a time via GpuModelManager;
+are served at POST /v1/infer/{model_key}, kept resident by GpuModelManager per VRAM tier;
 text-capable ones (siglip2_b16) also at POST /v1/embed-text. The production handlers live in
 models.py and are registered on app creation unless register_builtins=False.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -24,13 +25,19 @@ from pydantic import BaseModel, Field
 from rawselect.common import Settings, get_settings, normalize_rel_dir
 
 from .gpu_manager import (
+    ALL_RESIDENT_GROUP,
+    WIDE_CO_RESIDENT_GROUP,
     GpuModelManager,
     JpegDecodeError,
     cap_long_side_for_iqa,
     decode_jpegs_gpu,
+    detect_gpu_vram_gib,
     lanczos4_resize_gpu,
     probe_compute_environment,
+    select_ml_residency_policy,
 )
+
+log = logging.getLogger(__name__)
 
 MAX_BATCH = 256
 
@@ -184,7 +191,19 @@ def _fit_long_side(h: int, w: int, long_side: int) -> tuple[int, int]:
     return max(1, round(h * s)), max(1, round(w * s))
 
 
-WIDE_CO_RESIDENT_GROUPS = (frozenset({"dinov2_s", "siglip2_b16"}),)
+WIDE_CO_RESIDENT_GROUPS = (WIDE_CO_RESIDENT_GROUP,)      # kept for older imports
+
+
+def _infer_residency_tier(manager: GpuModelManager) -> str:
+    """The tier a caller-built manager's co_resident_groups amount to, else "custom"."""
+    groups = set(manager.co_resident_groups)
+    if not groups:
+        return "single"
+    if groups == {WIDE_CO_RESIDENT_GROUP}:
+        return "wide_co_resident"
+    if groups == {ALL_RESIDENT_GROUP}:
+        return "all_resident"
+    return "custom"
 
 
 def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager | None = None,
@@ -192,14 +211,28 @@ def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager 
                   handlers: dict[str, InferenceHandler] | None = None,
                   register_builtins: bool = True) -> FastAPI:
     """register_builtins adds dinov2_s, siglip2_b16 and crop_blur_iqa (models.py) as the
-    lowest-precedence handlers; nothing is loaded until the first request for one. The default
-    manager keeps dinov2_s (99 MiB) and siglip2_b16 (748 MiB) co-resident so wide-pass batches
-    and live semantic search never thrash, and evicts both before crop_blur_iqa loads."""
+    lowest-precedence handlers; nothing is loaded until the first request for one.
+
+    The default manager's residency follows settings.ml_residency_mode; "auto" picks by total
+    VRAM (select_ml_residency_policy): under 6 GiB one model at a time; under 14 GiB dinov2_s
+    (99 MiB) and siglip2_b16 (748 MiB) co-resident so wide-pass batches and live semantic
+    search never thrash, both evicted before crop_blur_iqa (~4.2 GiB) loads; from 14 GiB all
+    three stay loaded. A caller-built manager keeps its own groups; /status reports the tier
+    they amount to."""
     settings = settings or get_settings()
-    manager = manager or GpuModelManager(
-        memory_fraction=settings.gpu_memory_fraction,
-        co_resident_groups=WIDE_CO_RESIDENT_GROUPS,
-    )
+    if manager is None:
+        vram_total_gib = detect_gpu_vram_gib()
+        residency_tier, groups = select_ml_residency_policy(vram_total_gib,
+                                                            settings.ml_residency_mode)
+        manager = GpuModelManager(memory_fraction=settings.gpu_memory_fraction,
+                                  co_resident_groups=groups)
+        log.info("rawselect-ml: GPU VRAM %s, residency tier %s (ml_residency_mode=%s)",
+                 "n/a" if vram_total_gib is None else f"{vram_total_gib:.2f} GiB",
+                 residency_tier, settings.ml_residency_mode)
+    else:
+        requested = manager._requested_device
+        vram_total_gib = detect_gpu_vram_gib(requested) if requested != "cpu" else None
+        residency_tier = _infer_residency_tier(manager)
     rt = MlRuntime(settings=settings, manager=manager, allow_inline_jpeg=allow_inline_jpeg,
                    handlers=dict(handlers or {}))
     if register_builtins:
@@ -233,7 +266,8 @@ def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager 
     @app.get("/status")
     def status() -> dict[str, Any]:
         return {**manager.status(), "resident_models": list(manager.resident_models),
-                "models": rt.model_keys(), "builtin_models": rt.builtin_model_keys()}
+                "models": rt.model_keys(), "builtin_models": rt.builtin_model_keys(),
+                "residency_tier": residency_tier, "vram_total_gib": vram_total_gib}
 
     @app.post("/unload")
     def unload() -> dict[str, Any]:

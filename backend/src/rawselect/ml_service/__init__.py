@@ -14,14 +14,19 @@ from .app import (
 )
 from .client import MlServiceClient, MlServiceError
 from .gpu_manager import (
+    ALL_RESIDENT_GROUP,
     BACKEND_CPU,
     BACKEND_NVJPEG,
+    ML_RESIDENCY_MODES,
+    WIDE_CO_RESIDENT_GROUP,
     GpuModelManager,
     JpegDecodeError,
     cap_long_side_for_iqa,
     decode_jpegs_gpu,
+    detect_gpu_vram_gib,
     lanczos4_resize_gpu,
     probe_compute_environment,
+    select_ml_residency_policy,
 )
 from .models import (
     BUILTIN_MODEL_KEYS,
@@ -39,6 +44,7 @@ from .models import (
 )
 
 __all__ = [
+    "ALL_RESIDENT_GROUP",
     "BACKEND_CPU",
     "BACKEND_NVJPEG",
     "BUILTIN_MODEL_KEYS",
@@ -53,21 +59,25 @@ __all__ = [
     "JpegDecodeError",
     "MlRuntime",
     "MlServiceClient",
+    "ML_RESIDENCY_MODES",
     "MlServiceError",
     "PORTRAIT_AWARE_PROMPTS",
     "SCENE_CATEGORIES",
     "SIGLIP2_B16",
+    "WIDE_CO_RESIDENT_GROUP",
     "builtin_handlers",
     "cap_long_side_for_iqa",
     "create_ml_app",
     "crop_blur_iqa_handler",
     "decode_jpegs_gpu",
+    "detect_gpu_vram_gib",
     "dinov2_handler",
     "lanczos4_resize_gpu",
     "probe_compute_environment",
     "register_builtin_models",
     "register_inference_handler",
     "saliency_summary",
+    "select_ml_residency_policy",
     "siglip2_handler",
     "unregister_inference_handler",
 ]

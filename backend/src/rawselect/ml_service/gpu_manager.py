@@ -1,7 +1,9 @@
 """GPU residency and imaging primitives for rawselect-ml (docs/architecture.md §4).
 
 Guardrails carried over from tools/ and HANDOVER.md §1 / §8.12:
-- one model resident at a time, freed before the next loads (8 GB RTX 3060 Ti in production);
+- models that cannot coexist are freed before the next loads; which ones may coexist is a
+  residency tier picked from total VRAM (select_ml_residency_policy: one at a time under
+  6 GiB, the wide pair on an 8 GB RTX 3060 Ti, everything from 14 GiB);
 - a per-process VRAM cap, so a mistake raises instead of spilling into system RAM;
 - transformer IQA inputs capped at 1024 px long side (MUSIQ on 8K tried to allocate 39 GB);
 - nvJPEG pixels differ from libjpeg-turbo (0.19 levels mean, max 41 at chroma edges), so every
@@ -142,6 +144,60 @@ def _apply_alloc_conf() -> None:
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = f"{cur},{_ALLOC_CONF}" if cur else _ALLOC_CONF
 
 
+ML_RESIDENCY_MODES = ("auto", "single", "wide_co_resident", "all_resident")
+# dinov2_s (~99 MiB) + siglip2_b16 (~748 MiB): ~838 MiB reserved together
+WIDE_CO_RESIDENT_GROUP = frozenset({"dinov2_s", "siglip2_b16"})
+# ... plus crop_blur_iqa (TOPIQ + ARNIQA + LIQE, peaks ~4.2 GiB)
+ALL_RESIDENT_GROUP = frozenset({"dinov2_s", "siglip2_b16", "crop_blur_iqa"})
+_SINGLE_BELOW_GIB = 6.0             # below this not even the wide pair stays beside crop IQA
+_ALL_RESIDENT_FROM_GIB = 14.0       # 16-24 GB cards keep everything loaded
+
+
+def detect_gpu_vram_gib(device: str | None = None) -> float | None:
+    """Total VRAM of `device` (default: the first CUDA device) in GiB, or None on the CPU or
+    when CUDA is unavailable."""
+    if device is not None and device.strip().lower() == "cpu":
+        return None
+    try:
+        _apply_alloc_conf()             # this may initialise CUDA: before any allocation
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        dev = torch.device(device or "cuda")
+        if dev.type != "cuda":
+            return None
+        idx = 0 if dev.index is None else dev.index
+        vram_gib = torch.cuda.get_device_properties(idx).total_memory / (2**30)
+        return round(vram_gib, 2)
+    except Exception:
+        return None
+
+
+def select_ml_residency_policy(vram_gib: float | None, mode: str = "auto",
+                               ) -> tuple[str, tuple[frozenset[str], ...]]:
+    """(tier, co_resident_groups for GpuModelManager). "auto" picks by total VRAM: under 6 GiB
+    one model at a time, under 14 GiB the wide pair co-resident, else all three; unknown VRAM
+    (CPU) gets the wide pair, which costs nothing in system RAM worth saving."""
+    mode = mode.strip().lower()
+    if mode not in ML_RESIDENCY_MODES:
+        raise ValueError(f"unknown ml_residency_mode {mode!r}; expected one of "
+                         f"{', '.join(ML_RESIDENCY_MODES)}")
+    if mode == "auto":
+        if vram_gib is None:
+            mode = "wide_co_resident"
+        elif vram_gib < _SINGLE_BELOW_GIB:
+            mode = "single"
+        elif vram_gib < _ALL_RESIDENT_FROM_GIB:
+            mode = "wide_co_resident"
+        else:
+            mode = "all_resident"
+    if mode == "single":
+        return "single", ()
+    if mode == "wide_co_resident":
+        return "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,)
+    return "all_resident", (ALL_RESIDENT_GROUP,)
+
+
 class GpuModelManager:
     """Manages GPU model residency. By default keeps at most one model resident, freeing the
     current model before loading the next. Optional `co_resident_groups` lets small models that
@@ -195,6 +251,10 @@ class GpuModelManager:
     @property
     def resident_models(self) -> tuple[str, ...]:
         return tuple(self._models)
+
+    @property
+    def co_resident_groups(self) -> tuple[frozenset[str], ...]:
+        return self._co_resident_groups
 
     def _can_coexist(self, a: str, b: str) -> bool:
         return a == b or any(a in g and b in g for g in self._co_resident_groups)
