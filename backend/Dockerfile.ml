@@ -9,8 +9,8 @@ FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04
 # Ubuntu 24.04 ships Python 3.12 as python3.12.
 # libgomp1 / libglib2.0-0: runtime libs for the rawpy and opencv-python-headless wheels.
 # curl: compose healthcheck.
-RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::ForceIPv4=true update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
         python3.12 \
         libgomp1 \
         libglib2.0-0 \
