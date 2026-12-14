@@ -97,21 +97,26 @@ def _segments(head: bytes) -> list[bytes]:
     return out
 
 
-def _decodes(seg: bytes, dims: tuple[int, int]) -> bool:
-    """True when cv2 decodes the segment to exactly the size its SOF announces. The preview
-    carries no orientation of its own; the flag keeps cv2 from applying a stray EXIF one."""
+def _decode_checked(seg: bytes, dims: tuple[int, int]) -> np.ndarray | None:
+    """Decoded BGR image when cv2 decodes the segment to exactly the size its SOF announces,
+    else None. The preview carries no orientation of its own; the flag keeps cv2 from applying
+    a stray EXIF one."""
     w, h = dims
     if w < 16 or h < 16 or w > 12000 or h > 12000:
-        return False
+        return None
     try:
         img = cv2.imdecode(np.frombuffer(seg, np.uint8),
                            cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
     except cv2.error:
-        return False
-    return img is not None and img.shape[1] == w and img.shape[0] == h
+        return None
+    return img if img is not None and img.shape[1] == w and img.shape[0] == h else None
 
 
-def _best_candidate(buf: bytes, min_w: int) -> tuple[bytes, tuple[int, int]] | None:
+def _decodes(seg: bytes, dims: tuple[int, int]) -> bool:
+    return _decode_checked(seg, dims) is not None
+
+
+def _best_candidate(buf: bytes, min_w: int) -> tuple[bytes, tuple[int, int], np.ndarray] | None:
     """Largest decodable embedded JPEG at least min_w wide that is not a tile."""
     segs = _segments(buf)
     sizes = [_jpeg_size(s) for s in segs]
@@ -120,8 +125,9 @@ def _best_candidate(buf: bytes, min_w: int) -> tuple[bytes, tuple[int, int]] | N
     for seg, d in sorted(zip(segs, sizes, strict=True), key=lambda t: len(t[0]), reverse=True):
         if not d or d[0] < min_w or d in tiles:
             continue
-        if _decodes(seg, d):
-            return seg, d
+        img = _decode_checked(seg, d)
+        if img is not None:
+            return seg, d, img
     return None
 
 
@@ -137,7 +143,7 @@ def _strip_leading_exif(data: bytes) -> bytes:
     return data
 
 
-def _libraw_thumb(path: Path, min_w: int) -> tuple[bytes, tuple[int, int]] | None:
+def _libraw_thumb(path: Path, min_w: int) -> tuple[bytes, tuple[int, int], np.ndarray] | None:
     """The JPEG thumbnail LibRaw locates through the IFDs, when it is usable."""
     try:
         with rawpy.imread(str(path)) as raw:
@@ -148,30 +154,53 @@ def _libraw_thumb(path: Path, min_w: int) -> tuple[bytes, tuple[int, int]] | Non
         return None
     data = _strip_leading_exif(bytes(thumb.data))
     dims = _jpeg_size(data)
-    if not dims or dims[0] < min_w or dims == TILE_DIMS or not _decodes(data, dims):
+    if not dims or dims[0] < min_w or dims == TILE_DIMS:
         return None
-    return data, dims
+    img = _decode_checked(data, dims)
+    if img is None:
+        return None
+    return data, dims, img
 
 
 def _scan_head(path: Path, min_w: int, is_dng: bool,
-               kind: PreviewSourceKind) -> ExtractedPreview | None:
+               kind: PreviewSourceKind) -> tuple[ExtractedPreview, np.ndarray] | None:
     first = DNG_HEAD_BYTES if is_dng else HEAD_BYTES
     heads = (first, *[h for h in ESCALATED_HEADS if h > first])
-    fallback: ExtractedPreview | None = None
+    fallback: tuple[ExtractedPreview, np.ndarray] | None = None
     buf = b""
     with open(path, "rb") as fh:
         for hi, head in enumerate(heads):
             buf += fh.read(head - len(buf))
             best = _best_candidate(buf, min_w)
             if best is not None:
-                seg, (w, h) = best
-                got = ExtractedPreview(seg, w, h, len(buf), kind)
+                seg, (w, h), img = best
+                got = (ExtractedPreview(seg, w, h, len(buf), kind), img)
                 if w >= _DNG_FULL_PREVIEW_W or hi == len(heads) - 1 or not is_dng:
                     return got
                 fallback = fallback or got
             if len(buf) < head:      # whole file read
                 break
     return fallback
+
+
+def extract_embedded_preview_decoded(
+    path: Path, min_w: int = 320, *, prefer_libraw_thumb: bool = True,
+) -> tuple[ExtractedPreview, np.ndarray] | None:
+    """Like extract_embedded_preview(), but also returns the BGR image already decoded during
+    validation so ingest does not re-decode a 42 MP Lightroom DNG preview multiple times."""
+    path = Path(path)
+    is_dng = path.suffix.lower() == ".dng"
+    kind = PreviewSourceKind.DNG_EMBEDDED if is_dng else PreviewSourceKind.RAW_NATIVE
+    if prefer_libraw_thumb:
+        located = _libraw_thumb(path, min_w)
+        if located is not None:
+            data, (w, h), img = located
+            found = (ExtractedPreview(data, w, h, 0, kind), img)
+            if not is_dng or w >= _DNG_FULL_PREVIEW_W:
+                return found
+            scanned = _scan_head(path, min_w, is_dng, kind)
+            return scanned if scanned is not None and scanned[0].width > w else found
+    return _scan_head(path, min_w, is_dng, kind)
 
 
 def extract_embedded_preview(path: Path, min_w: int = 320, *,
@@ -186,19 +215,9 @@ def extract_embedded_preview(path: Path, min_w: int = 320, *,
     Returns None when neither finds a usable preview; the caller then renders one from the
     half-size decode. For a DNG a frame under 1000 px wide is only returned when nothing wider
     was found, so check `width` before treating it as a full preview."""
-    path = Path(path)
-    is_dng = path.suffix.lower() == ".dng"
-    kind = PreviewSourceKind.DNG_EMBEDDED if is_dng else PreviewSourceKind.RAW_NATIVE
-    if prefer_libraw_thumb:
-        located = _libraw_thumb(path, min_w)
-        if located is not None:
-            data, (w, h) = located
-            found = ExtractedPreview(data, w, h, 0, kind)
-            if not is_dng or w >= _DNG_FULL_PREVIEW_W:
-                return found
-            scanned = _scan_head(path, min_w, is_dng, kind)
-            return scanned if scanned is not None and scanned.width > w else found
-    return _scan_head(path, min_w, is_dng, kind)
+    got = extract_embedded_preview_decoded(path, min_w=min_w,
+                                           prefer_libraw_thumb=prefer_libraw_thumb)
+    return got[0] if got is not None else None
 
 
 def classify_tone_family(ext: str, camera_make: str | None = None,

@@ -20,6 +20,7 @@ from .preview_extractor import (
     ExtractedPreview,
     classify_tone_family,
     extract_embedded_preview,
+    extract_embedded_preview_decoded,
 )
 from .scanner import LogicalPhotoGroup, ScannedFile, scan_directory
 
@@ -38,6 +39,7 @@ __all__ = [
     "classify_tone_family",
     "extract_af_point_norm",
     "extract_embedded_preview",
+    "extract_embedded_preview_decoded",
     "extract_exif_fallback",
     "find_exiftool",
     "parse_exif_datetime",

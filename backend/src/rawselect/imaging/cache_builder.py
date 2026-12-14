@@ -63,7 +63,19 @@ def _atomic_write(root: Path, rel_key: str, data: bytes) -> None:
     try:
         with open(tmp, "wb") as fh:
             fh.write(data)
-        os.replace(tmp, dest)
+        try:
+            os.replace(tmp, dest)
+        except PermissionError:
+            # Windows raises WinError 5 when two threads race os.replace() onto the same
+            # content-addressed key; if the winner already landed the bytes, drop our temp file.
+            try:
+                if dest.stat().st_size == len(data):
+                    with contextlib.suppress(OSError):
+                        tmp.unlink()
+                    return
+            except OSError:
+                pass
+            raise
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -105,7 +117,8 @@ def build_three_tier_previews(preview_jpeg: bytes, orient_flip: int,
                               colorspace: PreviewColorSpace, source_kind: PreviewSourceKind,
                               thumbs_dir: Path, previews_dir: Path,
                               thumb_long_side: int = 360,
-                              max_display_long_side: int = DISPLAY_MAX_LONG_SIDE
+                              max_display_long_side: int = DISPLAY_MAX_LONG_SIDE,
+                              *, decoded_bgr: np.ndarray | None = None,
                               ) -> BuiltPreviewArtifacts:
     """Write the upright original-colour preview, its sRGB copy and the grid thumbnail.
 
@@ -115,11 +128,14 @@ def build_three_tier_previews(preview_jpeg: bytes, orient_flip: int,
     Lightroom DNG) is scaled down to it. With flip 0 and no scaling the original JPEG stream is
     kept bit for bit and only gains the ICC segment; otherwise it is re-encoded.
 
+    Pass `decoded_bgr` when the caller already decoded `preview_jpeg` (with IMREAD_COLOR |
+    IMREAD_IGNORE_ORIENTATION) to avoid re-decoding large embedded JPEGs.
+
     For an sRGB source the sRGB copy *is* the original: both keys name the same file. The
     thumbnail is always sRGB and untagged."""
     colorspace = PreviewColorSpace(colorspace)
-    bgr = _decode_jpeg(preview_jpeg, "preview_jpeg")
-    upright = _cap_long_side(rotate_ndarray(bgr, orient_flip), max_display_long_side)
+    bgr = decoded_bgr if decoded_bgr is not None else _decode_jpeg(preview_jpeg, "preview_jpeg")
+    upright = rotate_ndarray(_cap_long_side(bgr, max_display_long_side), orient_flip)
     jpeg_params = [cv2.IMWRITE_JPEG_QUALITY, PREVIEW_JPEG_QUALITY]
 
     orig_jpeg = preview_jpeg if upright is bgr else _encode(".jpg", upright, jpeg_params)
@@ -143,22 +159,38 @@ def build_three_tier_previews(preview_jpeg: bytes, orient_flip: int,
         source_kind=source_kind)
 
 
+def prepare_model_srgb_bgr(bgr: np.ndarray, orient_flip: int, colorspace: PreviewColorSpace,
+                           max_long_side: int = MODEL_MAX_LONG_SIDE) -> np.ndarray:
+    """Upright sRGB BGR copy of a decoded embedded preview, capped at `max_long_side`.
+
+    Shared by the model-track JPEG writer and the preview exposure analyser so ingest scales,
+    rotates and colour-converts an embedded preview once instead of twice."""
+    upright = rotate_ndarray(_cap_long_side(bgr, max_long_side), orient_flip)
+    if PreviewColorSpace(colorspace) is PreviewColorSpace.ADOBE_RGB:
+        upright = adobergb_to_srgb_bgr(upright)
+    return upright
+
+
+def store_model_preview_bgr(upright_srgb_bgr: np.ndarray, previews_dir: Path) -> str:
+    """Encode an upright sRGB BGR model-track image and write it to `previews_dir`."""
+    jpeg = _encode(".jpg", upright_srgb_bgr, [cv2.IMWRITE_JPEG_QUALITY, PREVIEW_JPEG_QUALITY])
+    return _store(previews_dir, inject_jpeg_icc(jpeg, PreviewColorSpace.SRGB), "_msrgb", "jpg")
+
+
 def build_model_preview_from_embedded(preview_jpeg: bytes, orient_flip: int,
                                       colorspace: PreviewColorSpace, previews_dir: Path,
-                                      max_long_side: int = MODEL_MAX_LONG_SIDE) -> str | None:
+                                      max_long_side: int = MODEL_MAX_LONG_SIDE,
+                                      *, decoded_bgr: np.ndarray | None = None) -> str | None:
     """Write the model-track input, an upright sRGB copy of the embedded preview capped at
     `max_long_side`, and return its key; None when the preview's long side is under
     MODEL_MIN_EMBEDDED_LONG_SIDE. Never pass a half render here: the embedding models must see
     the camera / Lightroom tone of the embedded preview on every photo."""
     colorspace = PreviewColorSpace(colorspace)
-    bgr = _decode_jpeg(preview_jpeg, "preview_jpeg")
+    bgr = decoded_bgr if decoded_bgr is not None else _decode_jpeg(preview_jpeg, "preview_jpeg")
     if max(bgr.shape[:2]) < MODEL_MIN_EMBEDDED_LONG_SIDE:
         return None
-    upright = rotate_ndarray(_cap_long_side(bgr, max_long_side), orient_flip)
-    if colorspace is PreviewColorSpace.ADOBE_RGB:
-        upright = adobergb_to_srgb_bgr(upright)
-    jpeg = _encode(".jpg", upright, [cv2.IMWRITE_JPEG_QUALITY, PREVIEW_JPEG_QUALITY])
-    return _store(previews_dir, inject_jpeg_icc(jpeg, PreviewColorSpace.SRGB), "_msrgb", "jpg")
+    upright = prepare_model_srgb_bgr(bgr, orient_flip, colorspace, max_long_side=max_long_side)
+    return store_model_preview_bgr(upright, previews_dir)
 
 
 def store_focus_crop(crop_jpeg: bytes, previews_dir: Path) -> str:

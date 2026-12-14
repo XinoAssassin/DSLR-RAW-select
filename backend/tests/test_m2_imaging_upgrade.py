@@ -47,6 +47,7 @@ from rawselect.ingest import (
     TONE_LR_DNG,
     classify_tone_family,
     extract_embedded_preview,
+    extract_embedded_preview_decoded,
 )
 
 KEY_RE = r"^[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{64}%s$"
@@ -490,3 +491,26 @@ def test_model_preview_converts_adobe_rgb_to_srgb(tmp_path: Path):
     assert np.abs(px_a - want_a).max() <= 3
     assert np.abs(px_s - decoded[350, 350].astype(int)).max() <= 3
     assert np.abs(px_a - px_s).max() > 5
+
+
+def test_decoded_preview_reuse_matches_single_pass_bit_for_bit(tmp_path: Path):
+    """extract_embedded_preview_decoded + decoded_bgr= produces identical cache keys to
+    re-decoding from JPEG bytes, while avoiding redundant full-res cv2.imdecode calls."""
+    preview = _jpeg(3000, 2000, seed=11, quality=85)
+    path = _touch(tmp_path / "_NJS0099.dng", b"II*\0" + preview + b"\0" * 64)
+    got = extract_embedded_preview_decoded(path)
+    assert got is not None
+    meta, bgr = got
+    assert meta == extract_embedded_preview(path)
+    assert bgr.shape == (2000, 3000, 3)
+
+    t1, p1 = tmp_path / "t1", tmp_path / "p1"
+    t2, p2 = tmp_path / "t2", tmp_path / "p2"
+    for flip, cs in ((0, PreviewColorSpace.SRGB), (6, PreviewColorSpace.ADOBE_RGB)):
+        a = build_three_tier_previews(meta.jpeg_bytes, flip, cs, meta.source_kind, t1, p1)
+        b = build_three_tier_previews(meta.jpeg_bytes, flip, cs, meta.source_kind, t2, p2,
+                                      decoded_bgr=bgr)
+        assert a == b
+        ma = build_model_preview_from_embedded(meta.jpeg_bytes, flip, cs, p1)
+        mb = build_model_preview_from_embedded(meta.jpeg_bytes, flip, cs, p2, decoded_bgr=bgr)
+        assert ma == mb

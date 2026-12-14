@@ -8,7 +8,9 @@ from .cache_builder import (
     BuiltPreviewArtifacts,
     build_model_preview_from_embedded,
     build_three_tier_previews,
+    prepare_model_srgb_bgr,
     store_focus_crop,
+    store_model_preview_bgr,
 )
 from .raw_decoder import (
     DIAG_LIBRAW_HALF,
@@ -39,6 +41,8 @@ __all__ = [
     "build_three_tier_previews",
     "crop_focus_patch_1to1",
     "decode_raw_half",
+    "prepare_model_srgb_bgr",
     "render_preview_from_half",
     "store_focus_crop",
+    "store_model_preview_bgr",
 ]
