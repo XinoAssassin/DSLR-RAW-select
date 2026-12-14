@@ -28,8 +28,8 @@ AI-assisted DSLR RAW screening, focus inspection, and asset management system de
 ### 1. TrueNAS SCALE Custom App ("Install via YAML", Prebuilt GHCR Images)
 
 GitHub Actions (`.github/workflows/docker.yml`) builds and publishes two multi-stage images to `ghcr.io`:
-- `ghcr.io/phnjs/rawselect-cpu:latest` — FastAPI server + bundled Darkroom Web SPA + CPU worker (`ExifTool`, `rawpy`, `OpenCV`, `MediaPipe`)
-- `ghcr.io/phnjs/rawselect-ml:latest` — Stateless CUDA 12.8 PyTorch inference service
+- `ghcr.io/xinoassassin/rawselect-cpu:latest` — FastAPI server + bundled Darkroom Web SPA + CPU worker (`ExifTool`, `rawpy`, `OpenCV`, `MediaPipe`)
+- `ghcr.io/xinoassassin/rawselect-ml:latest` — Stateless CUDA 12.8 PyTorch inference service
 
 See [`deploy/truenas/README.md`](deploy/truenas/README.md) for dataset setup and deploying the prebuilt GHCR images via **TrueNAS Apps → Discover Apps → Install via YAML** (PostgreSQL migrations apply automatically at startup).
 
