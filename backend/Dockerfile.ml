@@ -14,6 +14,7 @@ RUN apt-get update \
         python3.12 \
         libgomp1 \
         libglib2.0-0 \
+        libgl1 \
         curl \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*

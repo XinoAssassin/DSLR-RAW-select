@@ -15,6 +15,7 @@ dependencies = [
     "numpy>=2.2,<3",
     "scipy>=1.15",
     "opencv-python-headless>=5.0.0",
+    "mediapipe>=1.1.0",
     "onnxruntime>=1.20",
     "psycopg[binary,pool]>=3.2",
     "pgvector>=0.3.6",
@@ -32,7 +33,6 @@ ml = [
     "timm>=1.0.30",
     "transformers>=5.0",
     "accelerate>=1.10",
-    "mediapipe>=1.1.0",
     "sentencepiece>=0.2.0",
     "scikit-learn>=1.6",
 ]

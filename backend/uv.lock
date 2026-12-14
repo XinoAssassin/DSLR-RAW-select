@@ -1544,6 +1544,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "mediapipe" },
     { name = "numpy" },
     { name = "onnxruntime" },
     { name = "opencv-python-headless" },
@@ -1565,7 +1566,6 @@ dependencies = [
 [package.optional-dependencies]
 ml = [
     { name = "accelerate" },
-    { name = "mediapipe" },
     { name = "pyiqa" },
     { name = "scikit-learn" },
     { name = "sentencepiece" },
@@ -1585,7 +1585,7 @@ requires-dist = [
     { name = "accelerate", marker = "extra == 'ml'", specifier = ">=1.10" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.28" },
-    { name = "mediapipe", marker = "extra == 'ml'", specifier = ">=1.1.0" },
+    { name = "mediapipe", specifier = ">=1.1.0" },
     { name = "numpy", specifier = ">=2.2,<3" },
     { name = "onnxruntime", specifier = ">=1.20" },
     { name = "opencv-python-headless", specifier = ">=5.0.0" },
