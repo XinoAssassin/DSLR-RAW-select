@@ -16,6 +16,11 @@ adds the LibRaw half_size diagnostic track. Pixel tracks are kept apart (§5.2b)
   streams in file order instead of seeking between workers) and decoded by a thread pool
   (LibRaw and OpenCV release the GIL). Each decode is used once for everything cut from it.
 
+Pool sizes, the ExifTool process count and the prefetch depth come from the host / cgroup CPUs
+and RAM (common.hardware.resolve_worker_profile; RAWSELECT_* > 0 overrides). The ingest and
+diagnostic pools live as long as the runner, so the per-thread YuNet / MediaPipe detectors stay
+warm from one job to the next.
+
 The store is synchronous and the broker asynchronous. The runner drives the broker from its own
 event loop on a private thread, so run_scan_job can be called from plain code, a thread pool or
 a test, and a Valkey client stays on the one loop it was created on.
@@ -32,7 +37,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Coroutine, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
@@ -42,6 +47,7 @@ import numpy as np
 from PIL import Image
 
 from ..common.config import Settings
+from ..common.hardware import resolve_worker_profile
 from ..common.paths import normalize_rel_dir
 from ..common.types import PreviewColorSpace, PreviewSourceKind
 from ..db.repos import (
@@ -107,7 +113,7 @@ HALF_RENDER_BELOW_PX = DISPLAY_MIN_EMBEDDED_LONG_SIDE
 M0_HALF_RENDER_LONG_SIDE = 1616
 INGEST_CHUNK = 64               # groups reconciled, then EXIF'd in one ExifTool batch
 PROGRESS_INTERVAL_S = 0.5       # at most this often to the job row and the event stream
-PREFETCH_QUEUE = 6              # RAW files read ahead of the decode pool (~80 MB each)
+PREFETCH_QUEUE = 6              # default read-ahead; the runner uses hw_profile.prefetch_queue
 ML_BATCH = 32                   # previews per rawselect-ml request
 IQA_BATCH = 16                  # 768 px crops per crop_blur_iqa request
 
@@ -375,7 +381,7 @@ def _ml_items(result: dict[str, Any], n: int) -> list[dict[str, Any]]:
 
 class IngestAndCacheJobRunner:
     """Runs scan jobs against a store and a broker. Use as a context manager, or call close():
-    it owns an ExifTool pool and an event-loop thread.
+    it owns an ExifTool pool, the ingest and half-decode thread pools and an event-loop thread.
 
     `exif_pool` replaces the ExifToolPool built from settings (tests pass a fake). `ml_client`
     reaches rawselect-ml; without it the ML wide pass and the crop IQA are skipped, and a
@@ -395,8 +401,11 @@ class IngestAndCacheJobRunner:
                                else StageRegistry(store.stage_state_store()))
         self.half_render_long_side = half_render_long_side or (
             HALF_RENDER_LONG_SIDE if ml_client is not None else M0_HALF_RENDER_LONG_SIDE)
+        self.hw_profile = resolve_worker_profile(settings)
         self._exif_pool = exif_pool
         self._owns_exif_pool = exif_pool is None
+        self._ingest_pool: ThreadPoolExecutor | None = None
+        self._diag_pool: ThreadPoolExecutor | None = None
         self._loop = _LoopThread()
 
     # -- plumbing ----------------------------------------------------------------
@@ -408,6 +417,10 @@ class IngestAndCacheJobRunner:
         self.close()
 
     def close(self) -> None:
+        for pool in (self._ingest_pool, self._diag_pool):
+            if pool is not None:
+                pool.shutdown(wait=True)
+        self._ingest_pool = self._diag_pool = None
         if self._owns_exif_pool and self._exif_pool is not None:
             self._exif_pool.close()
             self._exif_pool = None
@@ -426,8 +439,27 @@ class IngestAndCacheJobRunner:
 
     def _exif(self) -> _ExifSource:
         if self._exif_pool is None:
-            self._exif_pool = ExifToolPool(size=max(1, self.settings.exiftool_pool_size))
+            self._exif_pool = ExifToolPool(size=max(1, self.hw_profile.exiftool_pool_size))
         return self._exif_pool
+
+    def _get_ingest_pool(self) -> ThreadPoolExecutor | None:
+        """The preview-building pool, kept across jobs; None with a single decode worker."""
+        if self.hw_profile.raw_decode_workers <= 1:
+            return None
+        if self._ingest_pool is None:
+            self._ingest_pool = ThreadPoolExecutor(
+                max_workers=self.hw_profile.raw_decode_workers,
+                thread_name_prefix="rawselect-ingest")
+        return self._ingest_pool
+
+    def _get_diag_pool(self) -> ThreadPoolExecutor:
+        """The half-decode pool, kept across jobs so each thread's YuNet / FaceLandmarker
+        (stages.face_and_classical, thread-local) is loaded once per worker, not per job."""
+        if self._diag_pool is None:
+            self._diag_pool = ThreadPoolExecutor(
+                max_workers=max(1, self.hw_profile.raw_decode_workers),
+                thread_name_prefix="rawselect-half")
+        return self._diag_pool
 
     def _model_file(self, names: tuple[str, ...]) -> Path | None:
         """A face model in settings.models_dir, else wherever find_model_file looks."""
@@ -526,58 +558,55 @@ class IngestAndCacheJobRunner:
         total = len(groups)
         progress("ingest", 0, total, force=True)
         job_photos: list[_JobPhoto] = []
-        workers = max(1, min(int(self.settings.raw_decode_workers), INGEST_CHUNK))
-        pool = (ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rawselect-ingest")
-                if workers > 1 and total > 1 else None)
-        try:
-            done = 0
-            for start in range(0, total, INGEST_CHUNK):
-                chunk = groups[start:start + INGEST_CHUNK]
-                work: list[tuple[_JobPhoto, LogicalPhotoReconcilePlan, Path]] = []
-                skipped_in_chunk = 0
-                for group in chunk:
-                    pid, plan = self.store.reconcile_scanned_group(group)
-                    if pid is None:
-                        skipped_in_chunk += 1
-                        continue
-                    summary["photos_created"] += plan.creates_photo
-                    summary["photos_changed"] += plan.has_file_changes and not plan.creates_photo
-                    pixel = plan.preferred_pixel_file
-                    jp = _JobPhoto(pid, None, None)
-                    job_photos.append(jp)
-                    if pixel is None:
-                        skipped_in_chunk += 1
-                        continue
-                    jp.abs_path, jp.rel_path = _abs_path(group, pixel.rel_path), pixel.rel_path
-                    pixel_changed = any(f.rel_path == pixel.rel_path
-                                        for f in (*plan.new_files, *plan.changed_files))
-                    jp.pixel_changed = plan.creates_photo or pixel_changed
-                    if plan.creates_photo or plan.should_regenerate_preview or pixel_changed:
-                        work.append((jp, plan, jp.abs_path))
-                    else:
-                        skipped_in_chunk += 1
-                done += skipped_in_chunk
-                exifs = self._extract_exif([path for _, _, path in work])
-                preview_futs: dict[int, Future[_Tracks]] = {}
-                if pool is not None:
-                    need_preview = [
-                        (i, path, exif)
-                        for i, ((_, plan, path), exif) in enumerate(zip(work, exifs, strict=True))
-                        if not isinstance(exif, Exception) and plan.should_regenerate_preview
-                    ]
-                    if len(need_preview) > 1:
-                        for i, path, exif in need_preview:
-                            preview_futs[i] = pool.submit(
-                                self._build_tracks, path, exif, defer_half=True)
+        pool = self._get_ingest_pool() if total > 1 else None
+        done = 0
+        for start in range(0, total, INGEST_CHUNK):
+            chunk = groups[start:start + INGEST_CHUNK]
+            work: list[tuple[_JobPhoto, LogicalPhotoReconcilePlan, Path]] = []
+            skipped_in_chunk = 0
+            for group in chunk:
+                pid, plan = self.store.reconcile_scanned_group(group)
+                if pid is None:
+                    skipped_in_chunk += 1
+                    continue
+                summary["photos_created"] += plan.creates_photo
+                summary["photos_changed"] += plan.has_file_changes and not plan.creates_photo
+                pixel = plan.preferred_pixel_file
+                jp = _JobPhoto(pid, None, None)
+                job_photos.append(jp)
+                if pixel is None:
+                    skipped_in_chunk += 1
+                    continue
+                jp.abs_path, jp.rel_path = _abs_path(group, pixel.rel_path), pixel.rel_path
+                pixel_changed = any(f.rel_path == pixel.rel_path
+                                    for f in (*plan.new_files, *plan.changed_files))
+                jp.pixel_changed = plan.creates_photo or pixel_changed
+                if plan.creates_photo or plan.should_regenerate_preview or pixel_changed:
+                    work.append((jp, plan, jp.abs_path))
+                else:
+                    skipped_in_chunk += 1
+            done += skipped_in_chunk
+            exifs = self._extract_exif([path for _, _, path in work])
+            preview_futs: dict[int, Future[_Tracks]] = {}
+            if pool is not None:
+                need_preview = [
+                    (i, path, exif)
+                    for i, ((_, plan, path), exif) in enumerate(zip(work, exifs, strict=True))
+                    if not isinstance(exif, Exception) and plan.should_regenerate_preview
+                ]
+                if len(need_preview) > 1:
+                    for i, path, exif in need_preview:
+                        preview_futs[i] = pool.submit(
+                            self._build_tracks, path, exif, defer_half=True)
+            try:
                 for i, ((jp, plan, path), exif) in enumerate(zip(work, exifs, strict=True)):
                     self._ingest_photo(jp, plan, path, exif, summary,
                                        tracks_future=preview_futs.get(i))
                     done += 1
                     progress("ingest", min(done, total), total)
-                progress("ingest", min(start + len(chunk), total), total)
-        finally:
-            if pool is not None:
-                pool.shutdown(wait=True)
+            finally:            # the pool outlives the job: no build may run on past its chunk
+                wait(preview_futs.values())
+            progress("ingest", min(start + len(chunk), total), total)
         progress("ingest", total, total, force=True)
         return job_photos
 
@@ -804,7 +833,8 @@ class IngestAndCacheJobRunner:
                          saliency: dict[int, dict[str, Any]], summary: dict,
                          progress: _Progress, retry_failed: bool) -> list[int]:
         """Half decode + diagnostics of every photo due, files read in rel_path order by one
-        SequentialRawPrefetcher thread and decoded by settings.raw_decode_workers threads.
+        SequentialRawPrefetcher thread (hw_profile.prefetch_queue files ahead) and decoded by
+        up to hw_profile.raw_decode_workers threads of the runner's reusable half-decode pool.
         Results are written from this thread. Returns the photo ids diagnosed ok."""
         items = self._diag_items(job_photos, photos, saliency, retry_failed)
         diag = summary["diagnostic"]
@@ -815,16 +845,18 @@ class IngestAndCacheJobRunner:
         yunet, landmarker = self._model_file(YUNET_NAMES), self._model_file(LANDMARKER_NAMES)
         results: queue.Queue[_DiagOutcome] = queue.Queue()
         ok_ids: list[int] = []
-        workers = max(1, min(int(self.settings.raw_decode_workers), total))
+        workers = max(1, min(self.hw_profile.raw_decode_workers, total))
 
         def consume(prefetcher: SequentialRawPrefetcher[_DiagItem]) -> None:
             for item, data in prefetcher:
                 results.put(self._diagnose_one(item, data, yunet, landmarker))
 
-        with ThreadPoolExecutor(max_workers=workers,
-                                thread_name_prefix="rawselect-half") as pool:
+        pool = self._get_diag_pool()
+        futures: list[Future[None]] = []
+        try:
             with SequentialRawPrefetcher(items, lambda it: it.abs_path,
-                                         sort_key=lambda it: it.rel_path) as prefetcher:
+                                         sort_key=lambda it: it.rel_path,
+                                         maxsize=self.hw_profile.prefetch_queue) as prefetcher:
                 futures = [pool.submit(consume, prefetcher) for _ in range(workers)]
                 done = 0
                 while done < total:
@@ -838,10 +870,15 @@ class IngestAndCacheJobRunner:
                     if self._persist_diag(outcome, summary):
                         ok_ids.append(outcome.item.photo_id)
                     progress("diagnose", done, total)
-                for f in futures:
-                    if f.exception() is not None:
-                        log.error("half-decode consumer died: %s", f.exception())
                 diag["bytes_read"] += prefetcher.bytes_read
+        finally:
+            # the prefetcher is closed, so every consumer returns; the pool lives on, but no
+            # consumer of this job may outlive it
+            for f in futures:
+                try:
+                    f.result()
+                except Exception as e:
+                    log.error("half-decode consumer died: %s", e)
         progress("diagnose", total, total, force=True,
                  message=f"diagnose: {diag['ok']}/{total} ok")
         return ok_ids
@@ -1098,6 +1135,11 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
         ml_client = MlServiceClient(settings.ml_service_url)
     runner = IngestAndCacheJobRunner(settings, store, broker, stage_registry,
                                      ml_client=ml_client)
+    hw = runner.hw_profile
+    log.info("worker: hardware profile: %d effective CPUs, %s RAM -> %d decode workers, "
+             "%d ExifTool processes, prefetch %d", hw.effective_cpus,
+             "unknown" if hw.memory_gib is None else f"{hw.memory_gib:.1f} GiB",
+             hw.raw_decode_workers, hw.exiftool_pool_size, hw.prefetch_queue)
     handled = 0
     idle_since = time.monotonic()
     log.info("worker: waiting for jobs (media_root=%s)", settings.media_root)

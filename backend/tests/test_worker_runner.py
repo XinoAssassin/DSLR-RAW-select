@@ -504,3 +504,62 @@ def test_parallel_ingest_builds_tracks_concurrently_and_isolates_errors(
     assert summary["errors"][0]["rel_path"].endswith("_NJS0099.ARW")
     assert store_tids == {main_tid}
     assert any(tid != main_tid for tid in worker_tids)
+
+
+def test_worker_pools_are_reused_across_cull_jobs_and_shut_down_on_close(
+    settings, store, broker, monkeypatch
+):
+    """The half-decode pool outlives a job, so the thread-local YuNet / FaceLandmarker of each
+    of its threads stays warm for the next shoot; runner.close() joins it."""
+    import threading
+    import time
+
+    from rawselect.imaging import RawCorruptError
+
+    shoots = ("2025-05-17", "2025-05-18")
+    for n, shoot in enumerate(shoots):
+        for i in range(4):
+            _write_raw(settings.media_root / "2025" / shoot / f"_NJS01{i:02d}.ARW", 1616, 1080,
+                       seed=10 * n + i)
+
+    def corrupt(_data):
+        raise RawCorruptError("synthetic")
+
+    monkeypatch.setattr(runner_mod, "decode_raw_half", corrupt)
+    settings = settings.model_copy(update={"raw_decode_workers": 2})
+    diag_tids: list[set[int]] = []
+    diag_pools, ingest_pools, pool_threads = [], [], []
+
+    with IngestAndCacheJobRunner(settings, store, broker, exif_pool=_FakeExif()) as runner:
+        assert runner.hw_profile.raw_decode_workers == 2
+        orig = runner._diagnose_one
+
+        def spy(item, data, yunet, landmarker):
+            diag_tids[-1].add(threading.get_ident())
+            # a real decode takes a while: without this the first consumer drains all four
+            # files before the second is submitted and the pool only grows to 2 in job 2
+            time.sleep(0.05)
+            return orig(item, data, yunet, landmarker)
+
+        monkeypatch.setattr(runner, "_diagnose_one", spy)
+        for shoot in shoots:
+            diag_tids.append(set())
+            rel = f"2025/{shoot}"
+            summary = runner.run_scan_job(store.create_job("scan", rel)["id"], rel)
+            assert summary["status"] == "done", summary
+            assert summary["previews_built"] == 4
+            assert summary["diagnostic"]["ran"] == summary["diagnostic"]["corrupt_raw"] == 4
+            diag_pools.append(runner._diag_pool)
+            ingest_pools.append(runner._ingest_pool)
+            pool_threads.append({t.ident for t in runner._diag_pool._threads})
+        pool = runner._diag_pool
+
+    assert diag_pools[0] is not None and diag_pools[0] is diag_pools[1]
+    assert ingest_pools[0] is not None and ingest_pools[0] is ingest_pools[1]
+    assert pool_threads[0] == pool_threads[1] and len(pool_threads[0]) == 2
+    assert diag_tids[0] and diag_tids[1]
+    assert diag_tids[0] | diag_tids[1] <= pool_threads[0]          # job 2 ran on job 1's threads
+    assert threading.get_ident() not in pool_threads[0]
+    assert runner._diag_pool is None and runner._ingest_pool is None
+    assert not any(t.is_alive() for t in pool._threads)
+    assert not any(t.is_alive() for t in ingest_pools[0]._threads)
