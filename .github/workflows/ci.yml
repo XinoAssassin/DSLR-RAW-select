@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main, refactor/engine]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (ruff + pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native imaging/ExifTool libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libimage-exiftool-perl \
+            libgomp1 \
+            libglib2.0-0 \
+            libgl1 \
+            libegl1 \
+            libgles2
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Install Python 3.12 & dependencies
+        working-directory: backend
+        run: |
+          uv python install 3.12
+          uv sync --frozen --group dev --extra ml
+
+      - name: Lint with ruff
+        working-directory: backend
+        run: uv run --no-sync ruff check --config pyproject.toml . ../benchmarks
+
+      - name: Run unit & integration tests
+        working-directory: backend
+        run: uv run --no-sync pytest tests -q
+
+  web:
+    name: Web Darkroom (tsc + vitest + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.14.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        working-directory: web
+        run: pnpm run typecheck
+
+      - name: Run Vitest suite
+        working-directory: web
+        run: pnpm run test
+
+      - name: Build production SPA bundle
+        working-directory: web
+        run: pnpm run build
