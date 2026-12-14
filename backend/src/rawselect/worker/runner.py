@@ -1068,8 +1068,11 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
     owns_store, owns_broker = store is None, broker is None
     owns_ml = ml_client is None and owns_store and bool(settings.ml_service_url)
     if store is None:
-        from ..db import create_pool
+        from ..db import create_pool, migrate_database
         from .store import PostgresM0Store
+        applied = migrate_database(settings.db_url)
+        if applied:
+            log.info("worker: applied %d migration(s): %s", len(applied), ", ".join(applied))
         store = PostgresM0Store(create_pool(settings.db_url), owns_pool=True)
     if broker is None:
         from ..queue import ValkeyJobBroker

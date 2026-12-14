@@ -367,3 +367,52 @@ def test_without_store_or_broker_the_app_waits_for_its_lifespan(settings):
     client = TestClient(app)                   # no `with`: the lifespan never runs
     assert client.get("/api/v1/health").status_code == 200
     assert client.get("/api/v1/shoots").status_code == 503
+
+
+def test_server_and_worker_auto_migrate_before_create_pool(settings, monkeypatch):
+    import rawselect.db as db_mod
+    from rawselect.queue import InMemoryJobBroker
+    from rawselect.worker import store as store_mod
+    from rawselect.worker.runner import run_worker_loop
+
+    calls: list[str] = []
+
+    class _DummyPool:
+        def close(self) -> None:
+            calls.append("pool_close")
+
+    class _DummyPgStore:
+        def __init__(self, pool, owns_pool: bool = False) -> None:
+            self._pool = pool
+            self._owns_pool = owns_pool
+
+        def stage_state_store(self):
+            return InMemoryM0Store().stage_state_store()
+
+        def close(self) -> None:
+            calls.append("store_close")
+            if self._owns_pool:
+                self._pool.close()
+
+    def fake_migrate(db_url: str) -> list[str]:
+        calls.append(f"migrate:{db_url}")
+        return ["0001_init"]
+
+    def fake_create_pool(db_url: str):
+        calls.append(f"pool:{db_url}")
+        return _DummyPool()
+
+    monkeypatch.setattr(db_mod, "migrate_database", fake_migrate)
+    monkeypatch.setattr(db_mod, "create_pool", fake_create_pool)
+    monkeypatch.setattr(store_mod, "PostgresM0Store", _DummyPgStore)
+
+    app = create_server_app(settings, broker=InMemoryJobBroker())
+    with TestClient(app) as c:
+        assert c.get("/api/v1/health").status_code == 200
+    assert calls[:2] == [f"migrate:{settings.db_url}", f"pool:{settings.db_url}"]
+
+    calls.clear()
+    settings.ml_service_url = ""
+    assert run_worker_loop(settings, store=None, broker=InMemoryJobBroker(),
+                           poll_timeout_s=0.01, idle_timeout_s=0.02) == 0
+    assert calls[:2] == [f"migrate:{settings.db_url}", f"pool:{settings.db_url}"]

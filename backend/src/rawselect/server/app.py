@@ -269,8 +269,11 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
         owned_broker: JobBroker | None = None
         owned_ml: MlServiceClient | None = None
         if app.state.store is None:
-            from ..db import create_pool
+            from ..db import create_pool, migrate_database
             from ..worker.store import PostgresM0Store
+            applied = await run_in_threadpool(migrate_database, settings.db_url)
+            if applied:
+                log.info("server: applied %d migration(s): %s", len(applied), ", ".join(applied))
             owned_store = PostgresM0Store(create_pool(settings.db_url), owns_pool=True)
             app.state.store = owned_store
             if app.state.ml_client is None and settings.ml_service_url:
