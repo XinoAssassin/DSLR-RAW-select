@@ -231,3 +231,19 @@ def test_env_example_covers_compose_variables() -> None:
     for key in ("POSTGRES_PASSWORD", "DSLR_HOST_PATH", "HIGHSPEED_ROOT", "SERVER_PORT",
                 "ML_PORT", "RAW_DECODE_WORKERS", "EXIFTOOL_POOL_SIZE", "GPU_MEMORY_FRACTION"):
         assert key in defined
+
+
+def test_github_workflows_cover_ci_and_ghcr_builds() -> None:
+    wf_dir = REPO / ".github" / "workflows"
+    ci = yaml.safe_load(_read(wf_dir / "ci.yml"))
+    docker_wf = yaml.safe_load(_read(wf_dir / "docker.yml"))
+    assert set(ci["jobs"]) == {"backend", "web"}
+    build_job = docker_wf["jobs"]["build"]
+    assert build_job["permissions"]["packages"] == "write"
+    includes = build_job["strategy"]["matrix"]["include"]
+    by_name = {item["name"]: item for item in includes}
+    assert set(by_name) == {"cpu", "ml"}
+    assert by_name["cpu"]["dockerfile"] == "backend/Dockerfile.cpu"
+    assert by_name["cpu"]["context"] == "."
+    assert by_name["ml"]["dockerfile"] == "backend/Dockerfile.ml"
+    assert by_name["ml"]["context"] == "backend"
