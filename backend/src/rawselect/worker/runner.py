@@ -32,7 +32,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Coroutine, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
@@ -41,9 +41,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from ..common.colorspace import adobergb_to_srgb_bgr
 from ..common.config import Settings
-from ..common.orientation import rotate_ndarray
 from ..common.paths import normalize_rel_dir
 from ..common.types import PreviewColorSpace, PreviewSourceKind
 from ..db.repos import (
@@ -55,15 +53,17 @@ from ..db.repos import (
 from ..imaging import (
     DISPLAY_MIN_EMBEDDED_LONG_SIDE,
     HALF_RENDER_LONG_SIDE,
+    MODEL_MIN_EMBEDDED_LONG_SIDE,
     BuiltPreviewArtifacts,
     RawCorruptError,
     RawDecodeError,
     RawUnsupportedError,
-    build_model_preview_from_embedded,
     build_three_tier_previews,
     decode_raw_half,
+    prepare_model_srgb_bgr,
     render_preview_from_half,
     store_focus_crop,
+    store_model_preview_bgr,
 )
 from ..ingest import (
     ExifToolPool,
@@ -72,7 +72,7 @@ from ..ingest import (
     LogicalPhotoGroup,
     classify_tone_family,
     extract_af_point_norm,
-    extract_embedded_preview,
+    extract_embedded_preview_decoded,
     extract_exif_fallback,
     scan_directory,
 )
@@ -350,23 +350,6 @@ def _new_summary(job_id: str, target: str, mode: str = JOB_MODE_CULL) -> dict[st
             "cull": {}, "duration_s": 0.0}
 
 
-def _upright_srgb_rgb(jpeg: bytes, flip: int, colorspace: PreviewColorSpace,
-                      max_long_side: int = 1024) -> np.ndarray | None:
-    """The embedded preview as upright sRGB RGB, at most max_long_side: exposure input."""
-    bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8),
-                       cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
-    if bgr is None:
-        return None
-    scale = max_long_side / max(bgr.shape[:2])
-    if scale < 1.0:
-        bgr = cv2.resize(bgr, (max(1, round(bgr.shape[1] * scale)),
-                               max(1, round(bgr.shape[0] * scale))), interpolation=cv2.INTER_AREA)
-    bgr = rotate_ndarray(bgr, flip)
-    if PreviewColorSpace(colorspace) is PreviewColorSpace.ADOBE_RGB:
-        bgr = adobergb_to_srgb_bgr(bgr)
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-
-
 def _read_rgb(path: Path) -> np.ndarray | None:
     bgr = cv2.imdecode(np.fromfile(str(path), np.uint8),
                        cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
@@ -543,30 +526,58 @@ class IngestAndCacheJobRunner:
         total = len(groups)
         progress("ingest", 0, total, force=True)
         job_photos: list[_JobPhoto] = []
-        for start in range(0, total, INGEST_CHUNK):
-            chunk = groups[start:start + INGEST_CHUNK]
-            work: list[tuple[_JobPhoto, LogicalPhotoReconcilePlan, Path]] = []
-            for group in chunk:
-                pid, plan = self.store.reconcile_scanned_group(group)
-                if pid is None:
-                    continue
-                summary["photos_created"] += plan.creates_photo
-                summary["photos_changed"] += plan.has_file_changes and not plan.creates_photo
-                pixel = plan.preferred_pixel_file
-                jp = _JobPhoto(pid, None, None)
-                job_photos.append(jp)
-                if pixel is None:
-                    continue
-                jp.abs_path, jp.rel_path = _abs_path(group, pixel.rel_path), pixel.rel_path
-                pixel_changed = any(f.rel_path == pixel.rel_path
-                                    for f in (*plan.new_files, *plan.changed_files))
-                jp.pixel_changed = plan.creates_photo or pixel_changed
-                if plan.creates_photo or plan.should_regenerate_preview or pixel_changed:
-                    work.append((jp, plan, jp.abs_path))
-            exifs = self._extract_exif([path for _, _, path in work])
-            for (jp, plan, path), exif in zip(work, exifs, strict=True):
-                self._ingest_photo(jp, plan, path, exif, summary)
-            progress("ingest", min(start + len(chunk), total), total)
+        workers = max(1, min(int(self.settings.raw_decode_workers), INGEST_CHUNK))
+        pool = (ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rawselect-ingest")
+                if workers > 1 and total > 1 else None)
+        try:
+            done = 0
+            for start in range(0, total, INGEST_CHUNK):
+                chunk = groups[start:start + INGEST_CHUNK]
+                work: list[tuple[_JobPhoto, LogicalPhotoReconcilePlan, Path]] = []
+                skipped_in_chunk = 0
+                for group in chunk:
+                    pid, plan = self.store.reconcile_scanned_group(group)
+                    if pid is None:
+                        skipped_in_chunk += 1
+                        continue
+                    summary["photos_created"] += plan.creates_photo
+                    summary["photos_changed"] += plan.has_file_changes and not plan.creates_photo
+                    pixel = plan.preferred_pixel_file
+                    jp = _JobPhoto(pid, None, None)
+                    job_photos.append(jp)
+                    if pixel is None:
+                        skipped_in_chunk += 1
+                        continue
+                    jp.abs_path, jp.rel_path = _abs_path(group, pixel.rel_path), pixel.rel_path
+                    pixel_changed = any(f.rel_path == pixel.rel_path
+                                        for f in (*plan.new_files, *plan.changed_files))
+                    jp.pixel_changed = plan.creates_photo or pixel_changed
+                    if plan.creates_photo or plan.should_regenerate_preview or pixel_changed:
+                        work.append((jp, plan, jp.abs_path))
+                    else:
+                        skipped_in_chunk += 1
+                done += skipped_in_chunk
+                exifs = self._extract_exif([path for _, _, path in work])
+                preview_futs: dict[int, Future[_Tracks]] = {}
+                if pool is not None:
+                    need_preview = [
+                        (i, path, exif)
+                        for i, ((_, plan, path), exif) in enumerate(zip(work, exifs, strict=True))
+                        if not isinstance(exif, Exception) and plan.should_regenerate_preview
+                    ]
+                    if len(need_preview) > 1:
+                        for i, path, exif in need_preview:
+                            preview_futs[i] = pool.submit(
+                                self._build_tracks, path, exif, defer_half=True)
+                for i, ((jp, plan, path), exif) in enumerate(zip(work, exifs, strict=True)):
+                    self._ingest_photo(jp, plan, path, exif, summary,
+                                       tracks_future=preview_futs.get(i))
+                    done += 1
+                    progress("ingest", min(done, total), total)
+                progress("ingest", min(start + len(chunk), total), total)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
         progress("ingest", total, total, force=True)
         return job_photos
 
@@ -591,7 +602,8 @@ class IngestAndCacheJobRunner:
         return out
 
     def _ingest_photo(self, jp: _JobPhoto, plan: LogicalPhotoReconcilePlan, path: Path,
-                      exif: ExtractedExif | Exception, summary: dict) -> None:
+                      exif: ExtractedExif | Exception, summary: dict, *,
+                      tracks_future: Future[_Tracks] | None = None) -> None:
         pid = jp.photo_id
         try:
             if isinstance(exif, Exception):
@@ -606,7 +618,8 @@ class IngestAndCacheJobRunner:
             if plan.should_regenerate_preview:
                 # no half decode while an embedded preview exists: a cull job renders the
                 # display preview from the half decode it makes anyway (decode once)
-                tracks = self._build_tracks(path, exif, defer_half=True)
+                tracks = (tracks_future.result() if tracks_future is not None
+                          else self._build_tracks(path, exif, defer_half=True))
                 if self.store.save_preview_artifacts(pid, tracks.artifacts):
                     summary["previews_built"] += 1
                     summary["previews_half_rendered"] += (
@@ -644,22 +657,24 @@ class IngestAndCacheJobRunner:
         """Display artifacts plus the model / exposure track of the embedded preview. With
         defer_half, a small embedded preview is kept for display (the cull pass replaces it)
         and the half decode only runs when there is no embedded preview at all."""
-        preview: ExtractedPreview | None = extract_embedded_preview(path)
+        extracted = extract_embedded_preview_decoded(path)
+        preview: ExtractedPreview | None = extracted[0] if extracted is not None else None
+        bgr: np.ndarray | None = extracted[1] if extracted is not None else None
         flip, cs = exif.orient_flip, exif.colorspace
         out_model: str | None = None
         tone = exposure = long_side = None
-        if preview is not None:
+        if preview is not None and bgr is not None:
             long_side = max(preview.width, preview.height)
-            out_model = build_model_preview_from_embedded(
-                preview.jpeg_bytes, flip, cs, Path(self.settings.previews_dir))
             tone = classify_tone_family(path.suffix, exif.camera_make)
-            rgb = _upright_srgb_rgb(preview.jpeg_bytes, flip, cs)
-            if rgb is not None:
-                e = analyze_preview_exposure(rgb)
-                exposure = {"mean_prev": e.mean_prev, "clip_hi_prev": e.clip_hi_prev,
-                            "clip_lo_prev": e.clip_lo_prev}
+            model_bgr = prepare_model_srgb_bgr(bgr, flip, cs)
+            if long_side >= MODEL_MIN_EMBEDDED_LONG_SIDE:
+                out_model = store_model_preview_bgr(model_bgr, Path(self.settings.previews_dir))
+            e = analyze_preview_exposure(cv2.cvtColor(model_bgr, cv2.COLOR_BGR2RGB))
+            exposure = {"mean_prev": e.mean_prev, "clip_hi_prev": e.clip_hi_prev,
+                        "clip_lo_prev": e.clip_lo_prev}
         artifacts = None
-        if preview is None or (long_side < HALF_RENDER_BELOW_PX and not defer_half):
+        if preview is None or (long_side is not None and long_side < HALF_RENDER_BELOW_PX
+                               and not defer_half):
             try:
                 half = decode_raw_half(path)
                 jpeg, _, _ = render_preview_from_half(half.rgb, self.half_render_long_side)
@@ -676,7 +691,8 @@ class IngestAndCacheJobRunner:
             assert preview is not None
             artifacts = build_three_tier_previews(
                 preview.jpeg_bytes, flip, cs, preview.source_kind,
-                Path(self.settings.thumbs_dir), Path(self.settings.previews_dir))
+                Path(self.settings.thumbs_dir), Path(self.settings.previews_dir),
+                decoded_bgr=bgr)
         return _Tracks(artifacts=artifacts, model_preview_key=out_model,
                        model_source_kind=(preview.source_kind.value
                                           if out_model is not None and preview else None),

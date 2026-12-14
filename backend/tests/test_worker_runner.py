@@ -456,3 +456,51 @@ def test_worker_import_does_not_load_torch():
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                          encoding="utf-8", timeout=120)
     assert res.returncode == 0, res.stderr
+
+
+def test_parallel_ingest_builds_tracks_concurrently_and_isolates_errors(
+    settings, store, broker, monkeypatch
+):
+    """_ingest runs _build_tracks across worker threads when raw_decode_workers > 1 while keeping
+    all store writes on the main thread and isolating per-photo errors."""
+    import threading
+
+    day = settings.media_root / REL_DIR
+    for i in range(6):
+        _write_raw(day / f"_NJS00{i:02d}.ARW", 800, 600)
+    # One broken file with no embedded preview and corrupt RAW body
+    bad = day / "_NJS0099.ARW"
+    bad.write_bytes(b"II*\0not-a-raw-file")
+
+    settings = settings.model_copy(update={"raw_decode_workers": 4})
+    main_tid = threading.get_ident()
+    worker_tids: set[int] = set()
+    store_tids: set[int] = set()
+    lock = threading.Lock()
+
+    orig_save = store.save_preview_artifacts
+
+    def spy_save(*args, **kwargs):
+        store_tids.add(threading.get_ident())
+        return orig_save(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_preview_artifacts", spy_save)
+
+    with IngestAndCacheJobRunner(settings, store, broker, exif_pool=_FakeExif()) as runner:
+        orig_build = runner._build_tracks
+
+        def spy_build(path, exif, *, defer_half):
+            with lock:
+                worker_tids.add(threading.get_ident())
+            return orig_build(path, exif, defer_half=defer_half)
+
+        monkeypatch.setattr(runner, "_build_tracks", spy_build)
+        job = store.create_job("scan", REL_DIR)
+        summary = runner.run_scan_job(job["id"], REL_DIR, mode="ingest_only")
+
+    assert summary["status"] == "done"
+    assert summary["previews_built"] == 6
+    assert len(summary["errors"]) == 1
+    assert summary["errors"][0]["rel_path"].endswith("_NJS0099.ARW")
+    assert store_tids == {main_tid}
+    assert any(tid != main_tid for tid in worker_tids)
