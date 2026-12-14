@@ -1084,7 +1084,14 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
     log.info("worker: waiting for jobs (media_root=%s)", settings.media_root)
     try:
         while max_jobs is None or handled < max_jobs:
-            job = runner.run_async(broker.dequeue(timeout=poll_timeout_s))
+            try:
+                job = runner.run_async(broker.dequeue(timeout=poll_timeout_s))
+            except Exception as e:
+                log.warning("worker: dequeue failed (%s); retrying in 2s", e)
+                if idle_timeout_s is not None and time.monotonic() - idle_since >= idle_timeout_s:
+                    break
+                time.sleep(2.0)
+                continue
             if job is None:
                 if idle_timeout_s is not None and time.monotonic() - idle_since >= idle_timeout_s:
                     break

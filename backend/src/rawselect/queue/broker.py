@@ -291,7 +291,15 @@ class ValkeyJobBroker:
                  events_channel: str = JOBS_EVENTS_CHANNEL) -> None:
         if client is None:
             import redis.asyncio as aioredis
-            client = aioredis.Redis.from_url(valkey_url, decode_responses=True)
+            # redis-py 8.x sets a 5 s default socket_timeout, which races with blocking BLPOP
+            # and pubsub keepalive waits (15 s). Blocking commands enforce their own timeouts.
+            client = aioredis.Redis.from_url(
+                valkey_url,
+                decode_responses=True,
+                socket_timeout=None,
+                socket_connect_timeout=5.0,
+                health_check_interval=30,
+            )
         self.valkey_url = valkey_url
         self._client = client
         self._queue_key = queue_key
