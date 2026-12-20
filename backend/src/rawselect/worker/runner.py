@@ -187,6 +187,7 @@ class _Progress:
         self._runner = runner
         self._job_id = job_id
         self._last = 0.0
+        self.context = ""               # '[2/14] 2024/2024-07-11' while a job walks its shoots
 
     def __call__(self, stage: str, done: int, total: int, *, force: bool = False,
                  message: str = "") -> None:
@@ -194,6 +195,8 @@ class _Progress:
         if not force and now - self._last < PROGRESS_INTERVAL_S:
             return
         self._last = now
+        if self.context:
+            message = f"{self.context}: {message}" if message else self.context
         self._runner.store.update_job_progress(self._job_id, stage_current=stage,
                                                done_count=done, total_count=total)
         self._runner.publish(JobEvent(self._job_id, EventStatus.RUNNING, stage, done, total,
@@ -508,13 +511,18 @@ class IngestAndCacheJobRunner:
             return {"job_id": job.job_id, "status": "failed", "error": err}
         return self.run_scan_job(job.job_id, target,
                                  retry_failed=bool(params.get("retry_failed", False)),
-                                 mode=mode)
+                                 mode=mode, recursive=bool(params.get("recursive", True)))
 
     def run_scan_job(self, job_id: Any, target_rel_dir: str | None = None,
-                     retry_failed: bool = False, *, mode: str = JOB_MODE_CULL) -> dict:
-        """Scan media_root (or one directory under it), bring the store up to date, run the
-        mode's passes and the registered stages. Per-photo failures are counted and the job
-        still completes; anything else marks the job failed. Returns a summary dict."""
+                     retry_failed: bool = False, *, mode: str = JOB_MODE_CULL,
+                     recursive: bool = True) -> dict:
+        """Scan media_root (or one directory under it; with recursive=False not its
+        subdirectories), bring the store up to date, run the mode's passes and the registered
+        stages. A scan that spans several directories is processed one directory (shoot) at a
+        time, ingest through cull, so the first shoots are usable while the later ones are
+        still to come; the registered stages run once at the end over every photo. Per-photo
+        failures are counted and the job still completes; anything else marks the job failed.
+        Returns a summary dict."""
         job_id = str(job_id)
         t0 = time.perf_counter()
         summary = _new_summary(job_id, target_rel_dir or "", mode)
@@ -528,22 +536,25 @@ class IngestAndCacheJobRunner:
             progress("scan", 0, 0, force=True, message=f"scanning {target or '/'} ({mode})")
 
             groups = scan_directory(Path(self.settings.media_root), target or None,
-                                    self.settings.trash_dirname)
+                                    self.settings.trash_dirname, recursive=recursive)
             seen = {f.rel_path for g in groups
                     for f in (*g.raw_files, *g.dng_files, *g.companion_files)}
             summary["groups"] = len(groups)
-            summary["missing_marked"] = self.store.mark_missing_under(target, seen)
+            summary["missing_marked"] = self.store.mark_missing_under(target, seen,
+                                                                      recursive=recursive)
 
-            job_photos = self._ingest(groups, summary, progress)
-            photo_ids = [jp.photo_id for jp in job_photos]
-            saliency = self._ml_wide_pass(job_photos, summary, progress)
-            if mode == JOB_MODE_CULL:
-                photos = {jp.photo_id: self.store.get_photo(jp.photo_id) for jp in job_photos}
-                diagnosed = self._diagnostic_pass(job_photos, photos, saliency, summary,
-                                                  progress, retry_failed)
-                self._crop_iqa_pass(job_photos, photos, diagnosed, summary, progress)
-                shoots = sorted({p["shoot"] for p in photos.values() if p is not None})
-                self._cull_pass(shoots, summary, progress)
+            by_dir: dict[str, list[LogicalPhotoGroup]] = {}
+            for g in groups:                # scan order: rel_dir, then stem
+                by_dir.setdefault(g.rel_dir, []).append(g)
+            if len(by_dir) <= 1:
+                photo_ids = self._process_groups(groups, mode, summary, progress, retry_failed)
+            else:
+                photo_ids = []
+                for idx, (rel_dir, dir_groups) in enumerate(by_dir.items(), 1):
+                    progress.context = f"[{idx}/{len(by_dir)}] {rel_dir or '/'}"
+                    photo_ids += self._process_groups(dir_groups, mode, summary, progress,
+                                                      retry_failed)
+                progress.context = ""
             self._run_stages(job_id, photo_ids, summary, progress, retry_failed)
 
             summary["status"] = "done"
@@ -555,6 +566,21 @@ class IngestAndCacheJobRunner:
         except Exception as e:
             self._fail_job(job_id, summary, e, t0)
         return summary
+
+    def _process_groups(self, groups: list[LogicalPhotoGroup], mode: str, summary: dict,
+                        progress: _Progress, retry_failed: bool) -> list[int]:
+        """Ingest -> ML wide pass -> (cull mode) half diagnostics, crop IQA and cull of the
+        shoots touched. Returns the photo ids, for the registered stages."""
+        job_photos = self._ingest(groups, summary, progress)
+        saliency = self._ml_wide_pass(job_photos, summary, progress)
+        if mode == JOB_MODE_CULL:
+            photos = {jp.photo_id: self.store.get_photo(jp.photo_id) for jp in job_photos}
+            diagnosed = self._diagnostic_pass(job_photos, photos, saliency, summary,
+                                              progress, retry_failed)
+            self._crop_iqa_pass(job_photos, photos, diagnosed, summary, progress)
+            shoots = sorted({p["shoot"] for p in photos.values() if p is not None})
+            self._cull_pass(shoots, summary, progress)
+        return [jp.photo_id for jp in job_photos]
 
     def _fail_job(self, job_id: str, summary: dict, e: Exception, t0: float) -> None:
         log.exception("job %s failed", job_id)
@@ -965,7 +991,7 @@ class IngestAndCacheJobRunner:
                 except Exception as e:
                     log.error("half-decode consumer died: %s", e)
         progress("diagnose", total, total, force=True,
-                 message=f"diagnose: {diag['ok']}/{total} ok")
+                 message=f"diagnose: {len(ok_ids)}/{total} ok")
         return ok_ids
 
     def _diagnose_one(self, item: _DiagItem, data: bytes | Exception,

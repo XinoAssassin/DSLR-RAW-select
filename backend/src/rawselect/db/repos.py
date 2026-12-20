@@ -500,17 +500,21 @@ class PhotoRepository(_Repo):
         self._exec("UPDATE photos SET updated_at = now() WHERE id = %s", (photo_id,))
         return photo_id
 
-    def mark_missing_under(self, target_rel_dir: str, seen_rel_paths: Iterable[str]) -> int:
+    def mark_missing_under(self, target_rel_dir: str, seen_rel_paths: Iterable[str], *,
+                           recursive: bool = True) -> int:
         """After a scan of target_rel_dir ('' = the whole library): flag every tracked file in
         that subtree the scan did not see. Catches photos whose files are all gone, which the
-        scanner no longer reports and reconcile() therefore never visits."""
+        scanner no longer reports and reconcile() therefore never visits. With
+        recursive=False (a scan that did not descend) only target_rel_dir itself is touched."""
         return self._exec(
             """UPDATE photo_files f SET is_present = FALSE, updated_at = now()
                FROM photos p
                WHERE p.id = f.photo_id AND f.is_present AND f.trash_orig_rel_path IS NULL
-                 AND (%s::text = '' OR p.rel_dir = %s OR starts_with(p.rel_dir, %s::text || '/'))
-                 AND NOT (f.rel_path = ANY(%s::text[]))""",
-            (target_rel_dir, target_rel_dir, target_rel_dir, list(seen_rel_paths)))
+                 AND (p.rel_dir = %(t)s::text
+                      OR (%(rec)s::boolean AND (%(t)s::text = ''
+                                       OR starts_with(p.rel_dir, %(t)s::text || '/'))))
+                 AND NOT (f.rel_path = ANY(%(seen)s::text[]))""",
+            {"t": target_rel_dir, "rec": bool(recursive), "seen": list(seen_rel_paths)})
 
     # -- derived data ------------------------------------------------------------
 
@@ -694,6 +698,19 @@ class JobRepository(_Repo):
     def get(self, job_id: uuid.UUID | str) -> JobRow | None:
         return _from_row(JobRow, self._one(
             f"SELECT {_JOB_COLS} FROM jobs WHERE id = %s", (job_id,)))
+
+    def cancel_if_queued(self, job_id: uuid.UUID | str) -> JobRow | None:
+        """queued -> cancelled in one statement; None when the job is not queued."""
+        return _from_row(JobRow, self._one(
+            f"""UPDATE jobs SET status = 'cancelled', finished_at = now()
+                WHERE id = %s AND status = 'queued' RETURNING {_JOB_COLS}""", (job_id,)))
+
+    def cancel_all_queued(self) -> list[uuid.UUID]:
+        """Every queued job -> cancelled; their ids, oldest first."""
+        rows = self._all(
+            """UPDATE jobs SET status = 'cancelled', finished_at = now()
+               WHERE status = 'queued' RETURNING id, created_at""")
+        return [r["id"] for r in sorted(rows, key=lambda r: r["created_at"])]
 
     def list_recent(self, limit: int = 50, status: str | None = None) -> list[JobRow]:
         rows = self._all(

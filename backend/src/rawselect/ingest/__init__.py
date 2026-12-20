@@ -22,12 +22,26 @@ from .preview_extractor import (
     extract_embedded_preview,
     extract_embedded_preview_decoded,
 )
-from .scanner import LogicalPhotoGroup, ScannedFile, scan_directory
+from .scanner import (
+    OTHER_YEAR,
+    SCAN_ORDERS,
+    DiscoveredShootDir,
+    LogicalPhotoGroup,
+    ScannedFile,
+    discover_shoot_dirs,
+    infer_folder_year,
+    is_year_bucket,
+    order_shoot_dirs,
+    scan_directory,
+)
 
 __all__ = [
+    "OTHER_YEAR",
+    "SCAN_ORDERS",
     "TONE_CAMERA_ARW",
     "TONE_CAMERA_OTHER",
     "TONE_LR_DNG",
+    "DiscoveredShootDir",
     "ExifToolError",
     "ExifToolNotFound",
     "ExifToolPool",
@@ -37,11 +51,15 @@ __all__ = [
     "LogicalPhotoGroup",
     "ScannedFile",
     "classify_tone_family",
+    "discover_shoot_dirs",
     "extract_af_point_norm",
     "extract_embedded_preview",
     "extract_embedded_preview_decoded",
     "extract_exif_fallback",
     "find_exiftool",
+    "infer_folder_year",
+    "is_year_bucket",
+    "order_shoot_dirs",
     "parse_exif_datetime",
     "parse_exiftool_json",
     "scan_directory",

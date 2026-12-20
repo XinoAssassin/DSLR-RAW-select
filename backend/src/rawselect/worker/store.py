@@ -123,6 +123,11 @@ def _group_records(group: LogicalPhotoGroup) -> list[ScannedFileRecord]:
             for f in (*group.raw_files, *group.dng_files, *group.companion_files)]
 
 
+def _under(rel_dir: str, prefix: str) -> bool:
+    """rel_dir lies strictly below prefix ('' = the media root)."""
+    return rel_dir != prefix and (not prefix or rel_dir.startswith(prefix + "/"))
+
+
 def _in_library(f: Mapping[str, Any]) -> bool:
     """Present at its place in the library (not gone, not in the trash)."""
     return bool(f["is_present"]) and f.get("trash_orig_rel_path") is None
@@ -303,15 +308,20 @@ class M0Store(Protocol):
     def create_job(self, job_type: str, target_dir: str | None = None, *,
                    job_id: str | None = None, mode: str = JOB_MODE_CULL) -> dict: ...
     def get_job(self, job_id: Any) -> dict | None: ...
-    def list_jobs(self, limit: int = 50) -> list[dict]: ...
+    def list_jobs(self, limit: int = 50, *, status: str | None = None) -> list[dict]: ...
     def update_job_progress(self, job_id: Any, *, status: str | None = None,
                             stage_current: str | None = None, done_count: int | None = None,
                             total_count: int | None = None, error: str | None = None) -> None: ...
+    def cancel_job(self, job_id: Any) -> dict: ...
+    def cancel_queued_jobs(self) -> list[str]: ...
 
     # photos and ingest
     def reconcile_scanned_group(
         self, group: LogicalPhotoGroup) -> tuple[int, LogicalPhotoReconcilePlan]: ...
-    def mark_missing_under(self, target_rel_dir: str | None, seen_rel_paths: set[str]) -> int: ...
+    def mark_missing_under(self, target_rel_dir: str | None, seen_rel_paths: set[str], *,
+                           recursive: bool = True) -> int: ...
+    def folder_progress_counts(
+        self, rel_dir_prefix: str | None = None) -> dict[str, dict[str, int]]: ...
     def save_exif(self, photo_id: int, exif: ExtractedExif) -> None: ...
     def save_preview_artifacts(self, photo_id: int, artifacts: BuiltPreviewArtifacts) -> bool: ...
     def save_focus_crop(self, photo_id: int, crop_key: str, crop_box: dict) -> None: ...
@@ -468,9 +478,30 @@ class PostgresM0Store:
             row = JobRepository(conn).get(jid)
         return self._job_view(row) if row else None
 
-    def list_jobs(self, limit: int = 50) -> list[dict]:
+    def list_jobs(self, limit: int = 50, *, status: str | None = None) -> list[dict]:
+        st = normalize_job_status(status) if status is not None else None
         with self._pool.connection() as conn:
-            return [self._job_view(r) for r in JobRepository(conn).list_recent(limit)]
+            return [self._job_view(r) for r in JobRepository(conn).list_recent(limit, st)]
+
+    def cancel_job(self, job_id: Any) -> dict:
+        """queued -> cancelled. KeyError when there is no such job, ValueError when it is not
+        queued (a running job is not interrupted)."""
+        jid = _as_uuid(job_id)
+        if jid is None:
+            raise KeyError(f"no job {job_id}")
+        with self._pool.connection() as conn:
+            jobs = JobRepository(conn)
+            row = jobs.cancel_if_queued(jid)
+            if row is not None:
+                return self._job_view(row)
+            existing = jobs.get(jid)
+        if existing is None:
+            raise KeyError(f"no job {job_id}")
+        raise ValueError(f"job {job_id} is {existing.status}, only a queued job can be cancelled")
+
+    def cancel_queued_jobs(self) -> list[str]:
+        with self._pool.connection() as conn:
+            return [str(i) for i in JobRepository(conn).cancel_all_queued()]
 
     def update_job_progress(self, job_id: Any, *, status: str | None = None,
                             stage_current: str | None = None, done_count: int | None = None,
@@ -504,10 +535,31 @@ class PostgresM0Store:
                 _group_records(group), rel_dir=group.rel_dir, stem=group.stem,
                 shoot=group.shoot)
 
-    def mark_missing_under(self, target_rel_dir: str | None, seen_rel_paths: set[str]) -> int:
+    def mark_missing_under(self, target_rel_dir: str | None, seen_rel_paths: set[str], *,
+                           recursive: bool = True) -> int:
         with self._pool.connection() as conn:
             return PhotoRepository(conn).mark_missing_under(
-                normalize_rel_dir(target_rel_dir or ""), seen_rel_paths)
+                normalize_rel_dir(target_rel_dir or ""), seen_rel_paths, recursive=recursive)
+
+    def folder_progress_counts(
+            self, rel_dir_prefix: str | None = None) -> dict[str, dict[str, int]]:
+        """{rel_dir: {indexed_count, culled_count}} of the photos not in the trash, under
+        rel_dir_prefix (itself included) or the whole library. Indexed = has a preview or was
+        ingested; culled = has a cull_results row. One grouped query."""
+        prefix = normalize_rel_dir(rel_dir_prefix or "")
+        with self._pool.connection() as conn:
+            rows = _q_all(conn, """
+                SELECT p.rel_dir,
+                       count(*) FILTER (WHERE p.preview_orig_key IS NOT NULL
+                                           OR p.status = 'ingested') AS indexed_count,
+                       count(cr.photo_id) AS culled_count
+                FROM photos p LEFT JOIN cull_results cr ON cr.photo_id = p.id
+                WHERE NOT p.in_trash
+                  AND (%(p)s::text = '' OR p.rel_dir = %(p)s::text
+                       OR starts_with(p.rel_dir, %(p)s::text || '/'))
+                GROUP BY p.rel_dir""", {"p": prefix})
+        return {r["rel_dir"]: {"indexed_count": int(r["indexed_count"]),
+                               "culled_count": int(r["culled_count"])} for r in rows}
 
     def save_exif(self, photo_id: int, exif: ExtractedExif) -> None:
         with self._pool.connection() as conn:
@@ -882,10 +934,33 @@ class InMemoryM0Store:
             row = self._jobs.get(str(jid)) if jid else None
             return _view(row, JOB_COLUMNS) if row else None
 
-    def list_jobs(self, limit: int = 50) -> list[dict]:
+    def list_jobs(self, limit: int = 50, *, status: str | None = None) -> list[dict]:
+        st = normalize_job_status(status) if status is not None else None
         with self._lock:
-            rows = sorted(self._jobs.values(), key=lambda r: r["_seq"], reverse=True)
+            rows = sorted((r for r in self._jobs.values() if st is None or r["status"] == st),
+                          key=lambda r: r["_seq"], reverse=True)
             return [_view(r, JOB_COLUMNS) for r in rows[:max(0, limit)]]
+
+    def cancel_job(self, job_id: Any) -> dict:
+        jid = _as_uuid(job_id)
+        with self._lock:
+            row = self._jobs.get(str(jid)) if jid else None
+            if row is None:
+                raise KeyError(f"no job {job_id}")
+            if row["status"] != JobStatus.QUEUED.value:
+                raise ValueError(f"job {job_id} is {row['status']}, "
+                                 "only a queued job can be cancelled")
+            row.update(status=JobStatus.CANCELLED.value, finished_at=_now())
+            return _view(row, JOB_COLUMNS)
+
+    def cancel_queued_jobs(self) -> list[str]:
+        with self._lock:
+            rows = sorted((r for r in self._jobs.values()
+                           if r["status"] == JobStatus.QUEUED.value), key=lambda r: r["_seq"])
+            now = _now()
+            for r in rows:
+                r.update(status=JobStatus.CANCELLED.value, finished_at=now)
+            return [r["id"] for r in rows]
 
     def update_job_progress(self, job_id: Any, *, status: str | None = None,
                             stage_current: str | None = None, done_count: int | None = None,
@@ -963,18 +1038,33 @@ class InMemoryM0Store:
             if q["photo_id"] == photo_id and q["synced_at"] is None:
                 q["target_rel_path"] = target
 
-    def mark_missing_under(self, target_rel_dir: str | None, seen_rel_paths: set[str]) -> int:
+    def mark_missing_under(self, target_rel_dir: str | None, seen_rel_paths: set[str], *,
+                           recursive: bool = True) -> int:
         target = normalize_rel_dir(target_rel_dir or "")
         seen = set(seen_rel_paths)
         n = 0
         with self._lock:
             for f in self._files.values():
                 rel_dir = self._photos[f["photo_id"]]["rel_dir"]
-                inside = (not target or rel_dir == target or rel_dir.startswith(target + "/"))
+                inside = rel_dir == target or (recursive and _under(rel_dir, target))
                 if inside and _in_library(f) and f["rel_path"] not in seen:
                     f["is_present"] = False
                     n += 1
         return n
+
+    def folder_progress_counts(
+            self, rel_dir_prefix: str | None = None) -> dict[str, dict[str, int]]:
+        prefix = normalize_rel_dir(rel_dir_prefix or "")
+        out: dict[str, dict[str, int]] = {}
+        with self._lock:
+            for pid, p in self._photos.items():
+                if p["in_trash"] or not (p["rel_dir"] == prefix or _under(p["rel_dir"], prefix)):
+                    continue
+                c = out.setdefault(p["rel_dir"], {"indexed_count": 0, "culled_count": 0})
+                c["indexed_count"] += bool(p["preview_orig_key"]
+                                           or p["status"] == "ingested")
+                c["culled_count"] += pid in self._cull
+        return out
 
     def _photo(self, photo_id: int) -> dict[str, Any]:
         try:
