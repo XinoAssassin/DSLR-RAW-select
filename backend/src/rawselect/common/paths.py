@@ -19,6 +19,22 @@ def normalize_rel_dir(rel_dir: str | Path) -> str:
     return "/".join(parts)
 
 
+def resolve_media_file(media_root: Path, rel_path: str) -> Path:
+    """The existing regular file media_root/rel_path. ValueError for '..', drive letters, an
+    empty path or a symlink that resolves outside the root; FileNotFoundError when it is not
+    there."""
+    rel = normalize_rel_dir(rel_path)
+    if not rel:
+        raise ValueError(f"empty rel_path: {rel_path!r}")
+    root = Path(media_root).resolve()
+    target = root.joinpath(*rel.split("/")).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"{rel_path!r} resolves outside the media root")
+    if not target.is_file():
+        raise FileNotFoundError(f"not in the library: {rel}")
+    return target
+
+
 def _posix_parts(p: str | PurePath) -> list[str]:
     return [x for x in str(p).replace("\\", "/").split("/") if x not in ("", ".")]
 

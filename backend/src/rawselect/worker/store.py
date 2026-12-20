@@ -22,6 +22,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from ..common.paths import normalize_rel_dir
 from ..common.types import CullTier, FileKind, PreviewSourceKind
@@ -51,7 +52,7 @@ from ..db.repos import (
     plan_photo_reconciliation,
     split_quality_metrics,
 )
-from ..imaging import BuiltPreviewArtifacts
+from ..imaging import BuiltPreviewArtifacts, HdrRecipe
 from ..ingest import ExtractedExif, LogicalPhotoGroup
 from ..pipeline import StageState, StageStateStore
 from ..stages import CullFrameDecision, DetectedFaceDiagnostic
@@ -72,6 +73,8 @@ PHOTO_COLUMNS = ("id", "shoot", "rel_dir", "stem", "capture_time", "capture_epoc
 JOB_COLUMNS = ("id", "job_type", "target_dir", "mode", "status", "stage_current", "done_count",
                "total_count", "error", "created_at", "started_at", "finished_at")
 LR_QUEUE_COLUMNS = ("id", "photo_id", "target_rel_path", "action", "queued_at", "synced_at")
+HDR_RECIPE_COLUMNS = ("photo_id", "preset", "params", "updated_at", "last_exported_at",
+                      "last_export_relpath")
 _CULL_COLUMNS = ("scene_category", "group_id", "tier", "deletable", "stars", "quality_pct",
                  "reasons")
 # the per-face values the faces table has no column for; kept in quality_metrics.extra
@@ -196,6 +199,12 @@ def _mark_view(photo_id: int, mark: Mapping[str, Any]) -> dict[str, Any]:
             "user_stars": mark.get("user_stars"),
             "accepted_suggestion": bool(mark.get("accepted_suggestion") or False),
             "updated_at": _jsonable(mark.get("updated_at"))}
+
+
+def _hdr_recipe_view(row: Mapping[str, Any]) -> dict[str, Any]:
+    out = _view(row, HDR_RECIPE_COLUMNS)
+    out["params"] = copy.deepcopy(dict(row.get("params") or {}))
+    return out
 
 
 def _exif_row(exif: ExtractedExif) -> dict[str, Any]:
@@ -346,6 +355,13 @@ class M0Store(Protocol):
     def search_by_embedding(self, model: str, query_vec: list[float], *,
                             shoot: str | None = None, category: str | None = None,
                             tier: str | None = None, limit: int = 50) -> list[dict]: ...
+
+    # M4: HDR recipes and exports (docs/hdr-export-plan.md §3)
+    def get_hdr_recipe(self, photo_id: int) -> dict | None: ...
+    def save_hdr_recipe(self, photo_id: int, params: Mapping[str, Any],
+                        preset: str | None = None) -> dict: ...
+    def delete_hdr_recipe(self, photo_id: int) -> bool: ...
+    def mark_hdr_exported(self, photo_id: int, relpath: str) -> dict: ...
 
     # pipeline
     def stage_state_store(self) -> StageStateStore: ...
@@ -729,6 +745,52 @@ class PostgresM0Store:
         scores = {h["photo_id"]: float(h["score"]) for h in hits}
         return [{**v, "score": scores[v["id"]]} for v in views]
 
+    # -- M4: HDR recipes -------------------------------------------------------------------
+
+    _HDR_RETURNING = f"RETURNING {', '.join(HDR_RECIPE_COLUMNS)}"
+
+    def get_hdr_recipe(self, photo_id: int) -> dict | None:
+        with self._pool.connection() as conn:
+            row = _q_one(conn, f"SELECT {', '.join(HDR_RECIPE_COLUMNS)} FROM hdr_recipes "
+                               "WHERE photo_id = %s", (photo_id,))
+        return _hdr_recipe_view(row) if row else None
+
+    def save_hdr_recipe(self, photo_id: int, params: Mapping[str, Any],
+                        preset: str | None = None) -> dict:
+        """Upsert the recipe; the export bookkeeping of an existing row is kept."""
+        with self._pool.connection() as conn:
+            if _q_one(conn, "SELECT id FROM photos WHERE id = %s", (photo_id,)) is None:
+                raise KeyError(f"no photo {photo_id}")
+            row = _q_one(conn, f"""
+                INSERT INTO hdr_recipes (photo_id, preset, params)
+                VALUES (%(id)s, %(preset)s, %(params)s)
+                ON CONFLICT (photo_id) DO UPDATE SET preset = EXCLUDED.preset,
+                    params = EXCLUDED.params, updated_at = now()
+                {self._HDR_RETURNING}""",
+                {"id": photo_id, "preset": preset, "params": Jsonb(clean_json(dict(params)))})
+        return _hdr_recipe_view(row)
+
+    def delete_hdr_recipe(self, photo_id: int) -> bool:
+        with self._pool.connection() as conn:
+            return _q_exec(conn, "DELETE FROM hdr_recipes WHERE photo_id = %s",
+                           (photo_id,)) > 0
+
+    def mark_hdr_exported(self, photo_id: int, relpath: str) -> dict:
+        """Record an export; a photo exported without a saved recipe gets the default one,
+        which is what the export rendered."""
+        with self._pool.connection() as conn:
+            if _q_one(conn, "SELECT id FROM photos WHERE id = %s", (photo_id,)) is None:
+                raise KeyError(f"no photo {photo_id}")
+            row = _q_one(conn, f"""
+                INSERT INTO hdr_recipes (photo_id, preset, params, last_exported_at,
+                                         last_export_relpath)
+                VALUES (%(id)s, NULL, %(params)s, now(), %(rel)s)
+                ON CONFLICT (photo_id) DO UPDATE SET last_exported_at = now(),
+                    last_export_relpath = EXCLUDED.last_export_relpath
+                {self._HDR_RETURNING}""",
+                {"id": photo_id, "params": Jsonb(HdrRecipe().to_dict()), "rel": relpath})
+        return _hdr_recipe_view(row)
+
 
 def _checked_vectors(dim: int, items: Iterable[tuple[int, Any]]) -> list[tuple[int, Any]]:
     out = []
@@ -787,6 +849,7 @@ class InMemoryM0Store:
         self._faces: dict[int, list[dict[str, Any]]] = {}
         self._quality: dict[int, dict[str, Any]] = {}    # {"cols": {...}, "extra": {...}}
         self._shoot_opts: dict[str, dict[str, str]] = {}
+        self._hdr: dict[int, dict[str, Any]] = {}          # hdr_recipes rows
 
     def close(self) -> None:
         pass
@@ -1243,10 +1306,40 @@ class InMemoryM0Store:
             return [{**self._photo_view(pid), "score": score}
                     for score, pid in hits[:max(0, int(limit))]]
 
+    # -- M4: HDR recipes -------------------------------------------------------------------
+
+    def get_hdr_recipe(self, photo_id: int) -> dict | None:
+        with self._lock:
+            row = self._hdr.get(photo_id)
+            return _hdr_recipe_view(row) if row else None
+
+    def save_hdr_recipe(self, photo_id: int, params: Mapping[str, Any],
+                        preset: str | None = None) -> dict:
+        with self._lock:
+            self._photo(photo_id)
+            row = self._hdr.setdefault(photo_id, {"photo_id": photo_id, "last_exported_at": None,
+                                                  "last_export_relpath": None})
+            row.update(preset=preset, params=clean_json(dict(params)), updated_at=_now())
+            return _hdr_recipe_view(row)
+
+    def delete_hdr_recipe(self, photo_id: int) -> bool:
+        with self._lock:
+            return self._hdr.pop(photo_id, None) is not None
+
+    def mark_hdr_exported(self, photo_id: int, relpath: str) -> dict:
+        with self._lock:
+            self._photo(photo_id)
+            row = self._hdr.setdefault(photo_id, {"photo_id": photo_id, "preset": None,
+                                                  "params": HdrRecipe().to_dict(),
+                                                  "updated_at": _now()})
+            row.update(last_exported_at=_now(), last_export_relpath=relpath)
+            return _hdr_recipe_view(row)
+
 
 __all__ = [
     "EXIF_COLUMNS",
     "EXIF_SUMMARY_COLUMNS",
+    "HDR_RECIPE_COLUMNS",
     "TERMINAL_JOB_STATUSES",
     "InMemoryM0Store",
     "M0Store",
