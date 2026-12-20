@@ -1,4 +1,4 @@
-"""`rawselect` management CLI: doctor, db migrate, serve, worker, ml-serve.
+"""`rawselect` management CLI: doctor, db migrate, serve, worker, ml-serve, hdr-render.
 
 Heavy imports (torch, uvicorn, the FastAPI apps, psycopg) happen inside the subcommand that
 needs them, so `rawselect doctor` still reports on a box where one of them is broken."""
@@ -220,6 +220,55 @@ def _cmd_ml_serve(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+# (--option, HdrRecipe field) overriding the preset
+_HDR_OVERRIDES = (("exposure", "exposure_ev"), ("headroom", "hdr_headroom_ev"),
+                  ("highlights", "highlights"), ("shadows", "shadows"),
+                  ("contrast", "contrast"), ("saturation", "saturation"))
+
+
+def _cmd_hdr_render(args: argparse.Namespace, settings: Settings) -> int:
+    import dataclasses
+    import time
+
+    from rawselect.imaging import hdr
+    from rawselect.imaging.raw_decoder import RawDecodeError
+
+    src, out = Path(args.input), Path(args.output)
+    if not src.is_file():
+        print(f"no such file: {src}", file=sys.stderr)
+        return 1
+    if out.resolve() == src.resolve():
+        print("refusing to overwrite the input RAW", file=sys.stderr)
+        return 1
+    if not 1 <= args.quality <= 100:
+        print(f"--quality must be 1..100, got {args.quality}", file=sys.stderr)
+        return 1
+    recipe = hdr.HDR_PRESETS[args.preset] if args.preset else hdr.HdrRecipe()
+    overrides = {field: getattr(args, opt) for opt, field in _HDR_OVERRIDES
+                 if getattr(args, opt) is not None}
+    recipe = dataclasses.replace(recipe, **overrides).clamped()
+
+    t0 = time.perf_counter()
+    try:
+        decoded = hdr.decode_linear_raw(src, half_size=args.half,
+                                        max_long_side=args.max_long_side)
+    except RawDecodeError as e:
+        print(f"decode failed: {e}", file=sys.stderr)
+        return 1
+    exif = None if args.no_exif else hdr.read_capture_exif(src, decoded.width, decoded.height)
+    data, meta = hdr.render_hdr_jpeg(decoded, recipe, quality=args.quality, exif=exif)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    elapsed = time.perf_counter() - t0
+    print(f"{decoded.width}x{decoded.height}  base_gain {decoded.base_gain:.3f}  "
+          f"peak_linear {decoded.peak_linear:.3f}  gain_map_max {meta.gain_map_max:+.2f} EV  "
+          f"{len(data) / 1024:.0f} KB  {elapsed:.2f} s")
+    print(f"recipe      {json.dumps(recipe.to_dict(), ensure_ascii=False)}")
+    print(f"exif        {'copied' if exif else 'none'}")
+    print(f"output      {out}")
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="rawselect", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -245,6 +294,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8001)
     p.set_defaults(func=_cmd_ml_serve)
+
+    p = sub.add_parser("hdr-render", help="render one RAW to an Ultra HDR gain-map JPEG")
+    p.add_argument("input", help="RAW / DNG file (only read)")
+    p.add_argument("-o", "--output", required=True, help="output .jpg path")
+    p.add_argument("--preset", choices=["natural", "vivid_daylight", "night_neon"])
+    p.add_argument("--exposure", type=float, help="exposure in EV (-3..3)")
+    p.add_argument("--headroom", type=float, help="HDR headroom in EV above SDR white (0.5..4)")
+    p.add_argument("--highlights", type=float, help="-1..1")
+    p.add_argument("--shadows", type=float, help="-1..1")
+    p.add_argument("--contrast", type=float, help="-0.5..0.5")
+    p.add_argument("--saturation", type=float, help="-0.5..0.5")
+    p.add_argument("--half", action="store_true", help="half-size decode (fast)")
+    p.add_argument("--max-long-side", type=int, help="downscale to this long side")
+    p.add_argument("--quality", type=int, default=92, help="JPEG quality of the SDR base")
+    p.add_argument("--no-exif", action="store_true", help="do not copy the capture EXIF/GPS")
+    p.set_defaults(func=_cmd_hdr_render)
     return parser
 
 

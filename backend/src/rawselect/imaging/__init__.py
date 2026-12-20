@@ -1,4 +1,5 @@
-"""Pixels: LibRaw half decode, 1:1 focus crops and the three-tier preview cache."""
+"""Pixels: LibRaw half decode, 1:1 focus crops, the three-tier preview cache and the Ultra HDR
+gain-map export."""
 from __future__ import annotations
 
 from .cache_builder import (
@@ -11,6 +12,21 @@ from .cache_builder import (
     prepare_model_srgb_bgr,
     store_focus_crop,
     store_model_preview_bgr,
+)
+from .hdr import (
+    HDR_PRESETS,
+    DecodedLinearRaw,
+    GainMapMetadata,
+    HdrRecipe,
+    apply_scene_adjustments,
+    compute_gain_map,
+    decode_linear_raw,
+    encode_ultrahdr_jpeg,
+    parse_ultrahdr_jpeg,
+    read_capture_exif,
+    render_hdr_from_path,
+    render_hdr_jpeg,
+    tonemap_dual_renditions,
 )
 from .raw_decoder import (
     DIAG_LIBRAW_HALF,
@@ -31,18 +47,31 @@ __all__ = [
     "DISPLAY_MAX_LONG_SIDE",
     "DISPLAY_MIN_EMBEDDED_LONG_SIDE",
     "HALF_RENDER_LONG_SIDE",
+    "HDR_PRESETS",
     "MODEL_MIN_EMBEDDED_LONG_SIDE",
     "BuiltPreviewArtifacts",
     "DecodedHalf",
+    "DecodedLinearRaw",
+    "GainMapMetadata",
+    "HdrRecipe",
     "RawCorruptError",
     "RawDecodeError",
     "RawUnsupportedError",
+    "apply_scene_adjustments",
     "build_model_preview_from_embedded",
     "build_three_tier_previews",
+    "compute_gain_map",
     "crop_focus_patch_1to1",
+    "decode_linear_raw",
     "decode_raw_half",
+    "encode_ultrahdr_jpeg",
+    "parse_ultrahdr_jpeg",
     "prepare_model_srgb_bgr",
+    "read_capture_exif",
+    "render_hdr_from_path",
+    "render_hdr_jpeg",
     "render_preview_from_half",
     "store_focus_crop",
     "store_model_preview_bgr",
+    "tonemap_dual_renditions",
 ]

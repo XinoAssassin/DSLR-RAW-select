@@ -1,6 +1,6 @@
 # Plan: In-App Single-RAW Display HDR (`Ultra HDR` Gain Map) Workflow
 
-> **Status**: Planned (for future implementation after M3 stabilization)
+> **Status**: M4-A (engine + CLI) implemented in `backend/src/rawselect/imaging/hdr.py` and `rawselect hdr-render`; M4-B onward planned. The gain-map JPEG is written in pure Python (NumPy/OpenCV/`struct`), not with `libultrahdr` — see §5.
 > **Scope**: Non-destructive, interactive single-RAW Display HDR editing and export built directly into `rawselect`, without requiring Lightroom.
 
 ---
@@ -126,6 +126,7 @@ Consistent with `web/src/styles/darkroom.css` (achromatic neutral charcoal `#111
   - `libultrahdr` Gain Map JPEG writer + metadata copy
   - Unit tests with synthetic 16-bit linear HDR ramps verifying Gain Map metadata presence, SDR/HDR monotonicity, and zero NaN/clipping artifacts.
 - Add CLI command `rawselect hdr-render <input_raw> -o <output.jpg> [--headroom 2.0 ...]`
+- **Done (as built)**: no `libultrahdr` — the container is muxed in Python: primary = [EXIF] + Display P3 ICC (v2.1, sRGB TRC) + ISO 21496-1 version marker + `hdrgm`/`Container:Directory` XMP + CIPA MPF; gain map = `hdrgm` XMP + ISO 21496-1 metadata, one luminance channel at 1/2 resolution. Capture EXIF/GPS is copied from the RAW's TIFF header with Pillow *before* the MPF offsets are fixed, so no ExifTool pass can strip the gain map. Tests: `backend/tests/test_hdr_engine.py`. Measured on one A7R3 ARW (Windows dev box): 1600 px render ≈ 0.13 s after a 0.3 s half decode; full 7968×5320 ≈ 1.2 s decode + 3.1 s render, 11 MB.
 - **Gate before M4-B**: Render 5–10 real Sony A7R3 `.ARW` and Lightroom `.DNG` files (sunlit sky, backlit portrait, night street) and visually inspect on Windows HDR monitor + iPhone + Immich to tune default tone curve and highlight roll-off.
 
 ### Phase M4-B — Recipes DB, Fast Preview Endpoint & Export Job
