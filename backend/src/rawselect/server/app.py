@@ -47,10 +47,12 @@ from ..imaging import (
     RawUnsupportedError,
 )
 from ..imaging import hdr as hdr_engine
+from ..ingest import DiscoveredShootDir, discover_shoot_dirs
 from ..queue import Job, JobBroker, JobEvent, JobStatus
 from ..worker.runner import (
     HDR_EXPORT_JOB_TYPE,
     HDR_EXPORT_QUALITY,
+    SCAN_JOB_TYPES,
     SIGLIP2_B16,
     cull_tier_counts,
     hdr_export_relpath,
@@ -96,6 +98,9 @@ class ScanRequest(BaseModel):
     mode: Literal["cull", "ingest_only"] = Field(
         default="cull", description="cull: half decode + focus / blur verdicts (a new shoot); "
                                     "ingest_only: previews + embeddings (a culled library)")
+    split_by_shoot: bool = False
+    order: Literal["asc", "desc"] = "asc"
+    skip_done: bool = True
 
 
 class ShootOptionsRequest(BaseModel):
@@ -284,6 +289,56 @@ async def _enqueue_recorded_job(store: M0Store, broker: JobBroker, job: Job) -> 
         await broker.publish(JobEvent(job.job_id, JobStatus.QUEUED, message="queued"))
     except Exception as e:      # progress is best effort; the job itself is queued
         log.warning("job %s: queued event not published: %s", job.job_id, e)
+
+
+async def _publish_cancelled(broker: JobBroker, job_id: str) -> None:
+    try:
+        await broker.publish(JobEvent(job_id, JobStatus.CANCELLED, message="cancelled by user"))
+    except Exception as e:
+        log.warning("job %s: cancelled event not published: %s", job_id, e)
+
+
+def _normalize_scan_target(raw: str | None, trash_dirname: str) -> str | None:
+    """Normalize target_dir; 400 on bad path or any segment matching trash_dirname."""
+    try:
+        target = normalize_rel_dir(raw or "") or None
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if target is not None and trash_dirname in target.split("/"):
+        raise HTTPException(400, f"{trash_dirname}/ is never scanned")
+    return target
+
+
+def _folder_status(file_count: int, indexed_count: int, culled_count: int) -> str:
+    if file_count > 0 and culled_count >= file_count:
+        return "culled"
+    if file_count > 0 and indexed_count >= file_count:
+        return "indexed"
+    if indexed_count > 0:
+        return "partial"
+    return "new"
+
+
+def _active_scan_jobs_by_dir(store: M0Store) -> dict[str, str]:
+    """rel_dir -> 'running' | 'queued' for active scan jobs ('running' takes precedence)."""
+    active: dict[str, str] = {}
+    for status in ("queued", "running"):
+        for j in store.list_jobs(10_000, status=status):
+            if j["job_type"] not in SCAN_JOB_TYPES:
+                continue
+            try:
+                rel = normalize_rel_dir(j["target_dir"] or "")
+            except ValueError:
+                continue
+            active[rel] = status
+    return active
+
+
+def _has_child_dir(rel_dir: str, all_rel_dirs: set[str]) -> bool:
+    if not rel_dir:
+        return any(other != "" for other in all_rel_dirs)
+    prefix = rel_dir + "/"
+    return any(other.startswith(prefix) for other in all_rel_dirs)
 
 
 # -- HDR (M4-B) ----------------------------------------------------------------------------
@@ -534,23 +589,150 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
     def apple_touch_icon() -> FileResponse:
         return _favicon("apple-touch-icon.png")
 
+    # -- library discovery -----------------------------------------------------------
+
+    @app.get("/api/v1/library/folders")
+    def list_library_folders(
+            store: StoreDep, settings: SettingsDep,
+            target_dir: str | None = None,
+            order: Literal["asc", "desc"] = "desc") -> dict:
+        """Fast directory-only shoot discovery grouped by year, with per-folder progress and
+        active scan job status."""
+        target = _normalize_scan_target(target_dir, settings.trash_dirname)
+        try:
+            dirs = discover_shoot_dirs(Path(settings.media_root), target,
+                                       settings.trash_dirname, order=order)
+        except NotADirectoryError as e:
+            raise HTTPException(404, str(e)) from e
+        counts_by_dir = store.folder_progress_counts(target)
+        active_by_dir = _active_scan_jobs_by_dir(store)
+
+        by_year: dict[str, list[dict[str, Any]]] = {}
+        for d in dirs:
+            counts = counts_by_dir.get(d.rel_dir) or {}
+            indexed = int(counts.get("indexed_count", 0))
+            culled = int(counts.get("culled_count", 0))
+            by_year.setdefault(d.year, []).append({
+                "rel_dir": d.rel_dir,
+                "year": d.year,
+                "shoot": d.shoot,
+                "file_count": d.file_count,
+                "raw_count": d.raw_count,
+                "dng_count": d.dng_count,
+                "indexed_count": indexed,
+                "culled_count": culled,
+                "status": _folder_status(d.file_count, indexed, culled),
+                "active_job_status": active_by_dir.get(d.rel_dir),
+            })
+
+        years = [
+            {
+                "year": year,
+                "folder_count": len(folders),
+                "file_count": sum(f["file_count"] for f in folders),
+                "pending_count": sum(1 for f in folders if f["status"] != "culled"),
+                "folders": folders,
+            }
+            for year, folders in by_year.items()
+        ]
+        return {
+            "target_dir": target,
+            "order": order,
+            "total_folders": len(dirs),
+            "total_files": sum(d.file_count for d in dirs),
+            "pending_folders": sum(y["pending_count"] for y in years),
+            "years": years,
+        }
+
     # -- jobs ------------------------------------------------------------------------
 
     @app.post("/api/v1/jobs/scan", status_code=202)
     async def start_scan(body: ScanRequest, store: StoreDep, broker: BrokerDep,
                          settings: SettingsDep) -> dict:
-        """The manual "scan and process" button (§5.2): record a job, hand it to the worker."""
+        """The manual "scan and process" button (§5.2): record a job (or one ordered job per
+        discovered shoot folder when split_by_shoot=True), hand it to the worker."""
+        target = _normalize_scan_target(body.target_dir, settings.trash_dirname)
+        if not body.split_by_shoot:
+            job = await run_in_threadpool(lambda: store.create_job("scan", target, mode=body.mode))
+            params = {"target_dir": target, "retry_failed": body.retry_failed, "mode": body.mode}
+            await _enqueue_recorded_job(store, broker, Job("scan", params, job_id=job["id"]))
+            return {"job_id": job["id"], "status": "queued", "target_dir": target,
+                    "retry_failed": body.retry_failed, "mode": body.mode}
+
         try:
-            target = normalize_rel_dir(body.target_dir or "") or None
+            dirs = await run_in_threadpool(
+                lambda: discover_shoot_dirs(Path(settings.media_root), target,
+                                            settings.trash_dirname, order=body.order))
+        except NotADirectoryError as e:
+            raise HTTPException(404, str(e)) from e
+
+        all_rel_dirs = {d.rel_dir for d in dirs}
+        to_queue: list[DiscoveredShootDir] = dirs
+        skipped_count = 0
+        if body.skip_done and not body.retry_failed:
+            counts_by_dir = await run_in_threadpool(store.folder_progress_counts, target)
+            active_by_dir = await run_in_threadpool(_active_scan_jobs_by_dir, store)
+            to_queue = []
+            for d in dirs:
+                if d.rel_dir in active_by_dir:
+                    skipped_count += 1
+                    continue
+                counts = counts_by_dir.get(d.rel_dir) or {}
+                status = _folder_status(
+                    d.file_count, int(counts.get("indexed_count", 0)),
+                    int(counts.get("culled_count", 0)))
+                if (body.mode == "cull" and status == "culled") or (
+                        body.mode == "ingest_only" and status in ("indexed", "culled")):
+                    skipped_count += 1
+                    continue
+                to_queue.append(d)
+
+        job_ids: list[str] = []
+        queued_dirs: list[str] = []
+        for d in to_queue:
+            recursive = not _has_child_dir(d.rel_dir, all_rel_dirs)
+            dir_target = d.rel_dir or None
+            job = await run_in_threadpool(
+                lambda dt=dir_target: store.create_job("scan", dt, mode=body.mode))
+            params = {"target_dir": dir_target, "retry_failed": body.retry_failed,
+                      "mode": body.mode, "recursive": recursive}
+            await _enqueue_recorded_job(store, broker, Job("scan", params, job_id=job["id"]))
+            job_ids.append(job["id"])
+            queued_dirs.append(d.rel_dir)
+
+        return {
+            "job_id": job_ids[0] if job_ids else None,
+            "job_ids": job_ids,
+            "status": "queued" if job_ids else "skipped",
+            "target_dir": target,
+            "retry_failed": body.retry_failed,
+            "mode": body.mode,
+            "split_by_shoot": True,
+            "order": body.order,
+            "queued_count": len(job_ids),
+            "skipped_count": skipped_count,
+            "dirs": queued_dirs,
+        }
+
+    @app.post("/api/v1/jobs/cancel-queued")
+    async def cancel_queued_jobs(store: StoreDep, broker: BrokerDep) -> dict:
+        """Cancel every queued job; running and finished jobs are untouched."""
+        ids = await run_in_threadpool(store.cancel_queued_jobs)
+        for jid in ids:
+            await _publish_cancelled(broker, jid)
+        return {"cancelled_count": len(ids), "job_ids": ids}
+
+    @app.post("/api/v1/jobs/{job_id}/cancel")
+    async def cancel_job(job_id: str, store: StoreDep, broker: BrokerDep) -> dict:
+        """Cancel one queued job (404 if missing, 409 if already running or finished)."""
+        try:
+            job = await run_in_threadpool(store.cancel_job, job_id)
+        except KeyError as e:
+            raise HTTPException(404, str(e)) from e
         except ValueError as e:
-            raise HTTPException(400, str(e)) from e
-        if target is not None and target.split("/")[0] == settings.trash_dirname:
-            raise HTTPException(400, f"{settings.trash_dirname}/ is never scanned")
-        job = await run_in_threadpool(lambda: store.create_job("scan", target, mode=body.mode))
-        params = {"target_dir": target, "retry_failed": body.retry_failed, "mode": body.mode}
-        await _enqueue_recorded_job(store, broker, Job("scan", params, job_id=job["id"]))
-        return {"job_id": job["id"], "status": "queued", "target_dir": target,
-                "retry_failed": body.retry_failed, "mode": body.mode}
+            raise HTTPException(409, str(e)) from e
+        await _publish_cancelled(broker, job["id"])
+        return job
 
     @app.post("/api/v1/jobs/hdr-export", status_code=202)
     async def start_hdr_export(body: HdrExportRequest, store: StoreDep, broker: BrokerDep,
