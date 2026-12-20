@@ -3,7 +3,9 @@
  * the SSE job-progress subscription, cache-keyed image URL builders and neighbour prefetch.
  */
 import type {
+  CancelQueuedJobsResponse,
   CullTier,
+  FolderSortOrder,
   HdrExportRequest,
   HdrExportResponse,
   HdrPreviewMeta,
@@ -14,6 +16,7 @@ import type {
   HealthResponse,
   JobEvent,
   JobRecord,
+  LibraryFoldersResponse,
   LrAckResponse,
   LrEnqueueResponse,
   LrPendingReject,
@@ -163,6 +166,26 @@ export function listJobs(limit?: number, opts?: RequestOptions): Promise<JobReco
 
 export function getJob(jobId: string, opts?: RequestOptions): Promise<JobRecord> {
   return request(`/jobs/${enc(jobId)}`, { signal: opts?.signal });
+}
+
+/** Cancels one queued job; the answer is the job as it is afterwards. */
+export function cancelJob(jobId: string, opts?: RequestOptions): Promise<JobRecord> {
+  return request(`/jobs/${enc(jobId)}/cancel`, { method: "POST", signal: opts?.signal });
+}
+
+/** Cancels every job still waiting in the queue; running jobs are left alone. */
+export function cancelQueuedJobs(opts?: RequestOptions): Promise<CancelQueuedJobsResponse> {
+  return request("/jobs/cancel-queued", { method: "POST", signal: opts?.signal });
+}
+
+/** The year/date folders found on disk under the media root (or `target_dir`), by year. */
+export function listLibraryFolders(
+  params: { target_dir?: string | null; order?: FolderSortOrder } = {},
+  opts?: RequestOptions,
+): Promise<LibraryFoldersResponse> {
+  return request(`/library/folders${buildQuery({ target_dir: params.target_dir, order: params.order })}`, {
+    signal: opts?.signal,
+  });
 }
 
 /**

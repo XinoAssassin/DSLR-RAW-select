@@ -284,14 +284,72 @@ export interface ScanRequest {
   target_dir?: string | null;
   retry_failed?: boolean;
   mode?: JobMode;
+  /** One job per year/date folder under `target_dir` instead of a single job. */
+  split_by_shoot?: boolean;
+  /** The order the split jobs are queued in. */
+  order?: FolderSortOrder;
+  /** With `split_by_shoot`: leave out the folders the mode has nothing left to do for. */
+  skip_done?: boolean;
 }
 
 export interface ScanResponse {
-  job_id: string;
-  status: "queued";
+  /** The (first) queued job; null when a split scan found every folder done. */
+  job_id: string | null;
+  job_ids?: string[];
+  /** "queued", or "skipped" when nothing was queued. */
+  status: string;
   target_dir: string | null;
   retry_failed: boolean;
   mode: JobMode;
+  split_by_shoot?: boolean;
+  order?: FolderSortOrder;
+  queued_count?: number;
+  skipped_count?: number;
+  dirs?: string[];
+}
+
+export interface CancelQueuedJobsResponse {
+  cancelled_count: number;
+  job_ids: string[];
+}
+
+// ---------------------------------------------------------------------------
+// library folders
+// ---------------------------------------------------------------------------
+
+export type FolderScanStatus = "new" | "partial" | "indexed" | "culled";
+export type FolderSortOrder = "asc" | "desc";
+
+/** One year/date folder of the library, as GET /api/v1/library/folders found it on disk. */
+export interface LibraryFolderItem {
+  /** Relative to the media root, e.g. "2024/2024-07-11". */
+  rel_dir: string;
+  year: string;
+  shoot: string;
+  file_count: number;
+  raw_count: number;
+  dng_count: number;
+  indexed_count: number;
+  culled_count: number;
+  status: FolderScanStatus;
+  active_job_status: "queued" | "running" | null;
+}
+
+export interface LibraryYearGroup {
+  year: string;
+  folder_count: number;
+  file_count: number;
+  pending_count: number;
+  folders: LibraryFolderItem[];
+}
+
+export interface LibraryFoldersResponse {
+  target_dir: string | null;
+  order: FolderSortOrder;
+  total_folders: number;
+  total_files: number;
+  pending_folders: number;
+  years: LibraryYearGroup[];
 }
 
 // ---------------------------------------------------------------------------

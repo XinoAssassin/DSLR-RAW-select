@@ -3,9 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   buildQuery,
+  cancelJob,
+  cancelQueuedJobs,
   deleteHdrRecipe,
   getHdrRecipe,
   getShootOptions,
+  listLibraryFolders,
   listPhotos,
   markPhoto,
   photoFocusCropUrl,
@@ -167,6 +170,111 @@ describe("POST helpers", () => {
       mode: "ingest_only",
     });
     expect(res.status).toBe("queued");
+  });
+
+  it("startScan sends the split options and reads a multi-job answer", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        {
+          job_id: "j1",
+          job_ids: ["j1", "j2"],
+          status: "queued",
+          target_dir: "2024",
+          retry_failed: false,
+          mode: "cull",
+          split_by_shoot: true,
+          order: "asc",
+          queued_count: 2,
+          skipped_count: 3,
+          dirs: ["2024/2024-07-11", "2024/2024-08-02"],
+        },
+        202,
+      ),
+    );
+    const res = await startScan({ target_dir: "2024", mode: "cull", split_by_shoot: true, order: "asc", skip_done: true });
+    const { url, init } = lastCall();
+    expect(url.pathname).toBe("/api/v1/jobs/scan");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({
+      target_dir: "2024",
+      mode: "cull",
+      split_by_shoot: true,
+      order: "asc",
+      skip_done: true,
+    });
+    expect(res.job_ids).toEqual(["j1", "j2"]);
+    expect(res.queued_count).toBe(2);
+    expect(res.skipped_count).toBe(3);
+  });
+
+  it("startScan passes through the all-done answer without a job", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({
+        job_id: null,
+        job_ids: [],
+        status: "skipped",
+        target_dir: null,
+        retry_failed: false,
+        mode: "cull",
+        split_by_shoot: true,
+        queued_count: 0,
+        skipped_count: 12,
+      }),
+    );
+    const res = await startScan({ target_dir: null, split_by_shoot: true, skip_done: true });
+    expect(res.job_id).toBeNull();
+    expect(res.status).toBe("skipped");
+    expect(res.skipped_count).toBe(12);
+  });
+
+  it("cancelJob posts to the job's cancel endpoint", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ id: "a/b", status: "cancelled" }));
+    const res = await cancelJob("a/b");
+    expect(String(fetchMock.mock.calls[0]![0])).toBe("/api/v1/jobs/a%2Fb/cancel");
+    const { init } = lastCall();
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeUndefined();
+    expect(res.status).toBe("cancelled");
+  });
+
+  it("cancelQueuedJobs posts to cancel-queued", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ cancelled_count: 2, job_ids: ["j1", "j2"] }));
+    const res = await cancelQueuedJobs();
+    const { url, init } = lastCall();
+    expect(url.pathname).toBe("/api/v1/jobs/cancel-queued");
+    expect(init.method).toBe("POST");
+    expect(res).toEqual({ cancelled_count: 2, job_ids: ["j1", "j2"] });
+  });
+
+  it("cancelJob surfaces the server's refusal", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ detail: "job is running" }, 409));
+    const err = (await cancelJob("j1").catch((e: unknown) => e)) as ApiError;
+    expect(err.status).toBe(409);
+    expect(err.detail).toBe("job is running");
+  });
+});
+
+describe("listLibraryFolders", () => {
+  const empty = { target_dir: null, order: "desc", total_folders: 0, total_files: 0, pending_folders: 0, years: [] };
+
+  it("sends target_dir and order as query parameters", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ ...empty, target_dir: "2024", order: "asc" }));
+    const res = await listLibraryFolders({ target_dir: "2024", order: "asc" });
+    const { url, init } = lastCall();
+    expect(url.pathname).toBe("/api/v1/library/folders");
+    expect(Object.fromEntries(url.searchParams)).toEqual({ target_dir: "2024", order: "asc" });
+    expect(init.method ?? "GET").toBe("GET");
+    expect(res.order).toBe("asc");
+  });
+
+  it("skips an unset target_dir and has no query string without parameters", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(empty));
+    await listLibraryFolders({ target_dir: null, order: "desc" });
+    expect(String(fetchMock.mock.calls[0]![0])).toBe("/api/v1/library/folders?order=desc");
+
+    fetchMock.mockResolvedValue(jsonResponse(empty));
+    await listLibraryFolders();
+    expect(String(fetchMock.mock.calls[1]![0])).toBe("/api/v1/library/folders");
   });
 });
 

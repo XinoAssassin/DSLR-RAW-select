@@ -218,6 +218,8 @@ export interface DarkroomStore {
   toggleIgnoreEyes: () => Promise<void>;
   setSceneCategory: (photoId: number, category?: SceneCategory) => Promise<void>;
   triggerScan: (req: ScanRequest) => Promise<ScanResponse | null>;
+  cancelJob: (jobId: string) => Promise<void>;
+  cancelQueuedJobs: () => Promise<void>;
   moveFilesToTrash: (photoId: number | null, relPaths: string[], label: string) => Promise<boolean>;
   trashUndoStack: TrashUndoEntry[];
   restoreTrashEntry: (entryId: string) => Promise<boolean>;
@@ -908,11 +910,34 @@ export function useDarkroomStore(): DarkroomStore {
       try {
         const res = await api.startScan(req);
         await loadJobs();
-        pushToast({
-          kind: "success",
-          text: res.mode === "ingest_only" ? "已排队：仅归档索引" : "已排队：废片初筛",
-          detail: `${res.target_dir ?? "全库"} · 任务 ${res.job_id.slice(0, 8)}`,
-        });
+        const jobIds = res.job_ids ?? (res.job_id ? [res.job_id] : []);
+        const queued = res.queued_count ?? jobIds.length;
+        const skipped = res.skipped_count ?? 0;
+        const modeLabel = res.mode === "ingest_only" ? "仅归档索引" : "废片初筛";
+        if (queued === 0) {
+          // a split scan whose folders are all done: nothing to queue is not a failure
+          pushToast({
+            kind: "info",
+            text: skipped > 0 ? `全部 ${skipped} 个目录已处理完成，无需重复入队` : "没有可入队的目录",
+            detail: `${res.target_dir ?? "全库"} · ${modeLabel}`,
+          });
+        } else if (queued > 1) {
+          pushToast({
+            kind: "success",
+            text: `已按年份-日期拆分入队 ${queued} 个目录${skipped > 0 ? `（跳过 ${skipped} 个已完成）` : ""}`,
+            detail: `${res.target_dir ?? "全库"} · ${modeLabel}`,
+          });
+        } else {
+          const jobId = res.job_id ?? jobIds[0] ?? null;
+          const dir = (res.split_by_shoot ? res.dirs?.[0] : undefined) ?? res.target_dir ?? "全库";
+          pushToast({
+            kind: "success",
+            text: `已排队：${modeLabel}`,
+            detail: [dir, jobId ? `任务 ${jobId.slice(0, 8)}` : null, skipped > 0 ? `跳过 ${skipped} 个已完成` : null]
+              .filter(Boolean)
+              .join(" · "),
+          });
+        }
         return res;
       } catch (e) {
         pushToast({ kind: "error", text: "提交扫描失败", detail: errorText(e) });
@@ -921,6 +946,59 @@ export function useDarkroomStore(): DarkroomStore {
     },
     [loadJobs, pushToast],
   );
+
+  /** A cancel may not come back over SSE: the last live event must not keep the job queued. */
+  const markLiveCancelled = useCallback((jobIds: readonly string[]) => {
+    setLiveJobEvents((cur) => {
+      let next = cur;
+      for (const id of jobIds) {
+        const ev = cur[id];
+        if (!ev || ev.job_status === "cancelled") continue;
+        if (next === cur) next = { ...cur };
+        next[id] = { ...ev, status: "cancelled", job_status: "cancelled" };
+      }
+      return next;
+    });
+  }, []);
+
+  const cancelJob = useCallback(
+    async (jobId: string): Promise<void> => {
+      try {
+        const res = await api.cancelJob(jobId);
+        if (res.status === "cancelled") markLiveCancelled([jobId]);
+        await loadJobs();
+        if (res.status === "cancelled") {
+          pushToast({
+            kind: "success",
+            text: "已取消排队任务",
+            detail: `${res.target_dir ?? "全库"} · 任务 ${jobId.slice(0, 8)}`,
+          });
+        } else {
+          pushToast({ kind: "info", text: "任务未取消", detail: `任务 ${jobId.slice(0, 8)} 当前状态：${res.status}` });
+        }
+      } catch (e) {
+        await loadJobs();
+        pushToast({ kind: "error", text: "取消任务失败", detail: errorText(e) });
+      }
+    },
+    [loadJobs, markLiveCancelled, pushToast],
+  );
+
+  const cancelQueuedJobs = useCallback(async (): Promise<void> => {
+    try {
+      const res = await api.cancelQueuedJobs();
+      markLiveCancelled(res.job_ids ?? []);
+      await loadJobs();
+      pushToast(
+        res.cancelled_count > 0
+          ? { kind: "success", text: `已取消 ${res.cancelled_count} 个排队任务` }
+          : { kind: "info", text: "没有排队中的任务" },
+      );
+    } catch (e) {
+      await loadJobs();
+      pushToast({ kind: "error", text: "取消排队任务失败", detail: errorText(e) });
+    }
+  }, [loadJobs, markLiveCancelled, pushToast]);
 
   // -- trash ---------------------------------------------------------------------------
   const [trashUndoStack, setTrashUndoStack] = useState<TrashUndoEntry[]>([]);
@@ -1094,6 +1172,8 @@ export function useDarkroomStore(): DarkroomStore {
     toggleIgnoreEyes,
     setSceneCategory,
     triggerScan,
+    cancelJob,
+    cancelQueuedJobs,
     moveFilesToTrash,
     trashUndoStack,
     restoreTrashEntry,

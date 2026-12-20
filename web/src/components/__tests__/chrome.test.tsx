@@ -30,6 +30,9 @@ vi.mock("../../api/client", async (importOriginal) => {
     markPhoto: vi.fn(),
     searchPhotos: vi.fn(),
     startScan: vi.fn(),
+    listLibraryFolders: vi.fn(),
+    cancelJob: vi.fn(),
+    cancelQueuedJobs: vi.fn(),
     moveToTrash: vi.fn(),
     restoreFromTrash: vi.fn(),
     enqueueLrRejects: vi.fn(),
@@ -589,6 +592,9 @@ describe("JobsDrawer", () => {
         target_dir: "2026/2026-12-06",
         mode: "ingest_only",
         retry_failed: false,
+        split_by_shoot: true,
+        order: "desc",
+        skip_done: true,
       }),
     );
 
@@ -639,10 +645,17 @@ describe("JobsDrawer", () => {
     expect(j1).toHaveTextContent("diagnose");
     expect(j1).toHaveTextContent("DSC01003.ARW");
 
+    // without the date split the request is the plain single-job scan
+    fireEvent.click(within(drawer).getByRole("checkbox", { name: /按日期子目录拆分入队/ }));
     fireEvent.click(within(drawer).getByRole("checkbox", { name: /retry_failed/ }));
     fireEvent.click(within(drawer).getByRole("button", { name: /开始扫描入队/ }));
     await waitFor(() =>
-      expect(api.startScan).toHaveBeenCalledWith({ target_dir: null, mode: "cull", retry_failed: true }),
+      expect(api.startScan).toHaveBeenCalledWith({
+        target_dir: null,
+        mode: "cull",
+        retry_failed: true,
+        split_by_shoot: false,
+      }),
     );
 
     fireEvent.click(screen.getByTestId("jobs-backdrop"));
