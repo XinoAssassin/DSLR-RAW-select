@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .runner import (
     HALF_RENDER_BELOW_PX,
+    HDR_EXPORT_JOB_TYPE,
     SCAN_JOB_TYPES,
     IngestAndCacheJobRunner,
     PreviewUnavailableError,
@@ -20,6 +21,7 @@ from .store import (
 __all__ = [
     "EXIF_COLUMNS",
     "HALF_RENDER_BELOW_PX",
+    "HDR_EXPORT_JOB_TYPE",
     "SCAN_JOB_TYPES",
     "TERMINAL_JOB_STATUSES",
     "InMemoryM0Store",

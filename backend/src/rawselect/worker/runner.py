@@ -25,6 +25,9 @@ The store is synchronous and the broker asynchronous. The runner drives the brok
 event loop on a private thread, so run_scan_job can be called from plain code, a thread pool or
 a test, and a Valkey client stays on the one loop it was created on.
 
+An `hdr_export` job (M4-B) renders full-resolution Ultra HDR JPEGs of picked photos under their
+saved recipes into RAWSELECT_HDR_EXPORT_DIR, one photo at a time; the library is only read.
+
 CPU only: nothing here imports torch. GPU work goes to rawselect-ml through MlServiceClient;
 without one the ML stages are skipped and everything else still runs.
 """
@@ -32,9 +35,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import queue
+import re
 import threading
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Coroutine, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -48,7 +54,7 @@ from PIL import Image
 
 from ..common.config import Settings
 from ..common.hardware import resolve_worker_profile
-from ..common.paths import normalize_rel_dir
+from ..common.paths import normalize_rel_dir, resolve_media_file
 from ..common.types import PreviewColorSpace, PreviewSourceKind
 from ..db.repos import (
     JOB_MODE_CULL,
@@ -61,6 +67,7 @@ from ..imaging import (
     HALF_RENDER_LONG_SIDE,
     MODEL_MIN_EMBEDDED_LONG_SIDE,
     BuiltPreviewArtifacts,
+    HdrRecipe,
     RawCorruptError,
     RawDecodeError,
     RawUnsupportedError,
@@ -71,6 +78,7 @@ from ..imaging import (
     store_focus_crop,
     store_model_preview_bgr,
 )
+from ..imaging import hdr as hdr_engine
 from ..ingest import (
     ExifToolPool,
     ExtractedExif,
@@ -104,6 +112,8 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 SCAN_JOB_TYPES = frozenset({"scan", "scan_and_process", "scan_process"})
+HDR_EXPORT_JOB_TYPE = "hdr_export"
+HDR_EXPORT_QUALITY = 92
 JOB_MODES = (JOB_MODE_CULL, JOB_MODE_INGEST_ONLY)
 # Below this long side the embedded preview is not the display preview: a cull job renders one
 # from the half decode (a Lightroom DNG preview is 1024x683).
@@ -484,6 +494,9 @@ class IngestAndCacheJobRunner:
         elif existing["status"] == "cancelled":
             log.info("job %s was cancelled before it started", job.job_id)
             return {"job_id": job.job_id, "status": "cancelled"}
+        if job.job_type == HDR_EXPORT_JOB_TYPE:
+            return self.run_hdr_export_job(job.job_id, params.get("photo_ids") or [],
+                                           quality=params.get("quality", HDR_EXPORT_QUALITY))
         err = None
         if job.job_type not in SCAN_JOB_TYPES:
             err = f"unknown job type {job.job_type!r}"
@@ -540,16 +553,88 @@ class IngestAndCacheJobRunner:
             self.publish(JobEvent(job_id, EventStatus.SUCCEEDED, "done", n, n,
                                   _summary_message(summary)))
         except Exception as e:
-            log.exception("job %s failed", job_id)
-            err = f"{type(e).__name__}: {e}"
-            summary.update(status="failed", error=err,
-                           duration_s=round(time.perf_counter() - t0, 3))
-            try:
-                self.store.update_job_progress(job_id, status="failed", error=err)
-            except Exception:
-                log.exception("job %s: could not record the failure", job_id)
-            self.publish(JobEvent(job_id, EventStatus.FAILED, message=err))
+            self._fail_job(job_id, summary, e, t0)
         return summary
+
+    def _fail_job(self, job_id: str, summary: dict, e: Exception, t0: float) -> None:
+        log.exception("job %s failed", job_id)
+        err = f"{type(e).__name__}: {e}"
+        summary.update(status="failed", error=err, duration_s=round(time.perf_counter() - t0, 3))
+        try:
+            self.store.update_job_progress(job_id, status="failed", error=err)
+        except Exception:
+            log.exception("job %s: could not record the failure", job_id)
+        self.publish(JobEvent(job_id, EventStatus.FAILED, message=err))
+
+    # -- HDR export (docs/hdr-export-plan.md §3) --------------------------------------------
+
+    def run_hdr_export_job(self, job_id: Any, photo_ids: Sequence[Any],
+                           quality: Any = HDR_EXPORT_QUALITY) -> dict:
+        """Full-resolution Ultra HDR JPEG of each photo under its saved recipe (the default
+        one when none was saved), written to <hdr_export_dir>/<shoot>/<stem>_hdr.jpg. One
+        photo at a time: a 42 MP linear float decode is ~0.5 GB. A photo that fails is
+        recorded in summary["errors"] and the batch goes on; the library is only read."""
+        job_id = str(job_id)
+        t0 = time.perf_counter()
+        summary: dict[str, Any] = {"job_id": job_id, "job_type": HDR_EXPORT_JOB_TYPE,
+                                   "status": "running", "photos": 0, "exported": 0,
+                                   "files": [], "errors": [], "duration_s": 0.0}
+        progress = _Progress(self, job_id)
+        try:
+            root = hdr_export_root(self.settings)
+            q = int(quality)
+            if not 1 <= q <= 100:
+                raise ValueError(f"quality must be 1..100, got {q}")
+            ids = list(dict.fromkeys(int(p) for p in photo_ids))
+            n = summary["photos"] = len(ids)
+            self.store.update_job_progress(job_id, status="running", stage_current="hdr_export",
+                                           done_count=0, total_count=n)
+            progress("hdr_export", 0, n, force=True, message=f"exporting {n} HDR JPEG(s)")
+            for i, pid in enumerate(ids):
+                try:
+                    rel = self._export_hdr_one(pid, root, q)
+                    summary["files"].append({"photo_id": pid, "relpath": rel})
+                    summary["exported"] += 1
+                except Exception as e:
+                    log.warning("HDR export of photo %s failed: %s", pid, e)
+                    summary["errors"].append({"photo_id": pid,
+                                              "error": f"{type(e).__name__}: {e}"})
+                progress("hdr_export", i + 1, n)
+            summary["status"] = "done"
+            summary["duration_s"] = round(time.perf_counter() - t0, 3)
+            self.store.update_job_progress(job_id, status="done", done_count=n, total_count=n)
+            self.publish(JobEvent(job_id, EventStatus.SUCCEEDED, "hdr_export", n, n,
+                                  f"{summary['exported']}/{n} HDR JPEG(s) exported, "
+                                  f"{len(summary['errors'])} errors"))
+        except Exception as e:
+            self._fail_job(job_id, summary, e, t0)
+        return summary
+
+    def _export_hdr_one(self, photo_id: int, root: Path, quality: int) -> str:
+        """Render one photo and write it atomically under root; returns the path relative
+        to root, as recorded by mark_hdr_exported."""
+        photo = self.store.get_photo(photo_id)
+        if photo is None:
+            raise LookupError(f"no photo {photo_id}")
+        if not photo.get("pixel_rel_path"):
+            raise FileNotFoundError(f"photo {photo_id} has no RAW / DNG in the library")
+        src = resolve_media_file(Path(self.settings.media_root), photo["pixel_rel_path"])
+        recipe = hdr_recipe_from_row(self.store.get_hdr_recipe(photo_id))
+        mean_prev = (self.store.get_quality_metrics(photo_id) or {}).get("mean_prev")
+        jpeg, _meta = hdr_engine.render_hdr_from_path(
+            src, recipe, half_size=False, target_mean_srgb=_opt_float(mean_prev),
+            quality=quality, copy_exif=True)
+        rel = hdr_export_relpath(photo)
+        dest = root.joinpath(*rel.split("/"))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_bytes(jpeg)
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.store.mark_hdr_exported(photo_id, rel)
+        return rel
 
     # -- ingest ------------------------------------------------------------------
 
@@ -1093,6 +1178,42 @@ def cull_tier_counts(decisions: Sequence[CullFrameDecision]) -> dict[str, int]:
                      for d in decisions)
     return {"photos": len(decisions), "deletable": sum(1 for d in decisions if d.deletable),
             **dict(sorted(counts.items()))}
+
+
+# ---------------------------------------------------------------------------
+# HDR export helpers (shared with the server)
+# ---------------------------------------------------------------------------
+
+_UNSAFE_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def _safe_name(name: str) -> str:
+    """One path component that is valid on POSIX and on an SMB share alike."""
+    s = _UNSAFE_NAME.sub("_", str(name)).strip(" .")
+    return s or "_"
+
+
+def hdr_export_relpath(photo: dict) -> str:
+    """'<shoot>/<stem>_hdr.jpg', relative to the export dir."""
+    return f"{_safe_name(photo['shoot'])}/{_safe_name(photo['stem'])}_hdr.jpg"
+
+
+def hdr_export_root(settings: Settings) -> Path:
+    """settings.hdr_export_dir, resolved. ValueError when it is not configured or lies inside
+    media_root: an export never writes into the library."""
+    if settings.hdr_export_dir is None:
+        raise ValueError("HDR export folder is not configured (RAWSELECT_HDR_EXPORT_DIR)")
+    root = Path(settings.hdr_export_dir).resolve()
+    if root.is_relative_to(Path(settings.media_root).resolve()):
+        raise ValueError(f"RAWSELECT_HDR_EXPORT_DIR {root} is inside the media root")
+    return root
+
+
+def hdr_recipe_from_row(row: dict | None) -> HdrRecipe:
+    """The recipe a stored hdr_recipes row describes; HdrRecipe() without one."""
+    if row is None:
+        return HdrRecipe()
+    return HdrRecipe.from_dict({**(row.get("params") or {}), "preset": row.get("preset")})
 
 
 def _abs_path(group: LogicalPhotoGroup, rel_path: str) -> Path:

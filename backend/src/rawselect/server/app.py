@@ -6,7 +6,11 @@ the three cache tiers streamed with content-addressed ETags, the built web SPA (
 the M0 control page as its fallback, soft delete into
 <media_root>/_trash, and the queue the RawSelectBridge.lrplugin pulls Lightroom rejects from.
 M2 adds the per-shoot cull switches (ignore_eyes, a scene's category), which re-cull the shoot
-from stored metrics at once, and SigLIP 2 text search through rawselect-ml.
+from stored metrics at once, and SigLIP 2 text search through rawselect-ml. M4-B adds single-RAW
+Ultra HDR editing (docs/hdr-export-plan.md §3): per-photo recipes, a fast gain-map preview
+rendered from a small LRU of half-size linear decodes, a full-resolution download (one render at
+a time) and the batch `hdr_export` job. The library is only read; batch exports go to
+RAWSELECT_HDR_EXPORT_DIR.
 
 The store is synchronous (psycopg), so endpoints that touch it are plain `def` and run in the
 thread pool; only the broker calls are awaited. No torch here: the server never does GPU work,
@@ -14,13 +18,18 @@ it only asks rawselect-ml for a query's text vector.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
+import math
+import threading
 import time
-from collections.abc import AsyncIterator
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Callable, Hashable
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
@@ -28,9 +37,27 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from ..common.config import Settings, get_settings
-from ..common.paths import normalize_rel_dir
+from ..common.paths import normalize_rel_dir, resolve_media_file
+from ..imaging import (
+    HDR_PRESETS,
+    DecodedLinearRaw,
+    HdrRecipe,
+    RawCorruptError,
+    RawDecodeError,
+    RawUnsupportedError,
+)
+from ..imaging import hdr as hdr_engine
 from ..queue import Job, JobBroker, JobEvent, JobStatus
-from ..worker.runner import SIGLIP2_B16, cull_tier_counts, recull_shoot
+from ..worker.runner import (
+    HDR_EXPORT_JOB_TYPE,
+    HDR_EXPORT_QUALITY,
+    SIGLIP2_B16,
+    cull_tier_counts,
+    hdr_export_relpath,
+    hdr_export_root,
+    hdr_recipe_from_row,
+    recull_shoot,
+)
 from ..worker.store import M0Store, ignore_eyes_opt, normalize_job_status
 from .trash import move_files_to_trash, restore_files_from_trash
 
@@ -50,6 +77,12 @@ _WEB_MEDIA_TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".css":
                     ".svg": "image/svg+xml", ".ico": "image/x-icon", ".json": "application/json",
                     ".woff2": "font/woff2", ".woff": "font/woff", ".map": "application/json",
                     **_MEDIA_TYPES}
+
+# HDR (M4-B). A 1600 px linear decode is ~20 MB of float32, so three stay well under 100 MB.
+HDR_LINEAR_CACHE_ENTRIES = 3
+HDR_PREVIEW_SLOTS = 2               # concurrent slider renders (each ~5x its decode in temps)
+HDR_FULL_RENDER_WAIT_S = 300.0      # a queued full-res download gives up after this
+_RECIPE_FIELDS = tuple(f.name for f in dataclasses.fields(HdrRecipe))
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +122,30 @@ class LrEnqueueRequest(BaseModel):
 
 class LrAckRequest(BaseModel):
     ids: list[int] = Field(default_factory=list)
+
+
+class HdrRecipeBody(BaseModel):
+    """Any subset of HdrRecipe's fields, laid over the photo's current recipe (saved, else the
+    default). Out-of-range values are clamped, not rejected; null resets a value."""
+    exposure_ev: float | None = None
+    hdr_headroom_ev: float | None = None
+    highlights: float | None = None
+    shadows: float | None = None
+    contrast: float | None = None
+    saturation: float | None = None
+    wb_temp: float | None = None
+    wb_tint: float | None = None
+    preset: str | None = Field(default=None, max_length=64)
+
+
+class HdrPreviewRequest(HdrRecipeBody):
+    max_long_side: int = Field(default=1600, ge=256, le=2048)
+    quality: int = Field(default=88, ge=50, le=98)
+
+
+class HdrExportRequest(BaseModel):
+    photo_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1)
+    quality: int = Field(default=HDR_EXPORT_QUALITY, ge=60, le=100)
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +270,126 @@ def _web_file_response(root: Path, rel: str, cache_control: str) -> FileResponse
                         headers={"Cache-Control": cache_control})
 
 
+async def _enqueue_recorded_job(store: M0Store, broker: JobBroker, job: Job) -> None:
+    """Hand a job whose row exists to the worker. A failed enqueue marks the row failed and
+    answers 503; the 'queued' event is best effort."""
+    try:
+        await broker.enqueue(job)
+    except Exception as e:
+        log.exception("job %s: enqueue failed", job.job_id)
+        await run_in_threadpool(store.update_job_progress, job.job_id, status="failed",
+                                error=f"enqueue failed: {type(e).__name__}: {e}")
+        raise HTTPException(503, f"job queue unavailable: {e}") from e
+    try:
+        await broker.publish(JobEvent(job.job_id, JobStatus.QUEUED, message="queued"))
+    except Exception as e:      # progress is best effort; the job itself is queued
+        log.warning("job %s: queued event not published: %s", job.job_id, e)
+
+
+# -- HDR (M4-B) ----------------------------------------------------------------------------
+
+class _LinearRawCache:
+    """A thread-safe LRU of half-size linear decodes, so slider moves on one photo re-render
+    without a LibRaw decode. Concurrent misses on one key decode once; the others wait for
+    that result. Entries are never modified (render_hdr_jpeg copies)."""
+
+    def __init__(self, max_entries: int = HDR_LINEAR_CACHE_ENTRIES) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self._entries: OrderedDict[Hashable, DecodedLinearRaw] = OrderedDict()
+        self._loading: dict[Hashable, threading.Lock] = {}
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def _hit(self, key: Hashable) -> DecodedLinearRaw | None:
+        value = self._entries.get(key)
+        if value is not None:
+            self._entries.move_to_end(key)
+        return value
+
+    def get_or_load(self, key: Hashable,
+                    load: Callable[[], DecodedLinearRaw]) -> DecodedLinearRaw:
+        with self._lock:
+            if (value := self._hit(key)) is not None:
+                return value
+            key_lock = self._loading.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._lock:
+                if (value := self._hit(key)) is not None:
+                    return value
+            try:
+                value = load()
+                with self._lock:
+                    self._entries[key] = value
+                    self._entries.move_to_end(key)
+                    while len(self._entries) > self.max_entries:
+                        self._entries.popitem(last=False)
+            finally:
+                with self._lock:
+                    self._loading.pop(key, None)
+        return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+def _resolve_pixel_path(store: M0Store, settings: Settings,
+                        photo: dict) -> tuple[Path, str, float | None]:
+    """(abs_path, pixel_rel_path, mean_prev) of the photo's RAW (DNG when there is no RAW);
+    404 when it has none in the library or the path would leave the media root. mean_prev,
+    the camera preview's mean, anchors the decode's 0 EV."""
+    rel = photo.get("pixel_rel_path")
+    if not rel:
+        raise HTTPException(404, f"photo {photo['id']} has no RAW / DNG in the library")
+    try:
+        path = resolve_media_file(Path(settings.media_root), rel)
+    except (OSError, ValueError) as e:
+        raise HTTPException(404, f"pixel file not available: {e}") from e
+    mean_prev = (store.get_quality_metrics(photo["id"]) or {}).get("mean_prev")
+    try:
+        mean = float(mean_prev) if mean_prev is not None else None
+    except (TypeError, ValueError):
+        mean = None
+    return path, rel, mean if mean is not None and math.isfinite(mean) else None
+
+
+def _hdr_recipe_response(photo_id: int, row: dict | None, settings: Settings) -> dict:
+    row_ = row or {}
+    return {"photo_id": photo_id, "saved": row is not None,
+            "recipe": hdr_recipe_from_row(row).to_dict(),
+            "presets": {name: r.to_dict() for name, r in HDR_PRESETS.items()},
+            "updated_at": row_.get("updated_at"),
+            "last_exported_at": row_.get("last_exported_at"),
+            "last_export_relpath": row_.get("last_export_relpath"),
+            "export_dir_configured": settings.hdr_export_dir is not None}
+
+
+def _merged_recipe(row: dict | None, body: HdrRecipeBody) -> HdrRecipe:
+    """body's fields over the stored (or default) recipe, clamped."""
+    return HdrRecipe.from_dict({**hdr_recipe_from_row(row).to_dict(),
+                                **body.model_dump(exclude_unset=True,
+                                                  include=set(_RECIPE_FIELDS))})
+
+
+def _render_http_error(e: Exception) -> HTTPException:
+    if isinstance(e, FileNotFoundError):
+        return HTTPException(404, f"pixel file not available: {e}")
+    if isinstance(e, RawUnsupportedError | RawCorruptError):
+        return HTTPException(422, f"cannot decode this RAW: {e}")
+    return HTTPException(500, f"HDR render failed: {type(e).__name__}: {e}")
+
+
+def _attachment(filename: str) -> str:
+    """Content-Disposition for a download; RFC 5987 filename* when the name is not ASCII."""
+    plain = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in filename)
+    if plain == filename:
+        return f'attachment; filename="{filename}"'
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(filename)}"
+
+
 def _sse(event: JobEvent) -> str:
     """One SSE message. `job_status` is the event status in jobs.status terms ('succeeded'
     -> 'done'), so a client can compare it with GET /api/v1/jobs directly."""
@@ -305,6 +482,10 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
     app.state.store = store
     app.state.broker = broker
     app.state.ml_client = ml_client
+    app.state.hdr_linear_cache = _LinearRawCache(HDR_LINEAR_CACHE_ENTRIES)
+    app.state.hdr_preview_slots = threading.BoundedSemaphore(HDR_PREVIEW_SLOTS)
+    # one full-resolution render at a time: a 42 MP linear float decode is ~0.5 GB
+    app.state.hdr_full_render = threading.BoundedSemaphore(1)
 
     # -- service ---------------------------------------------------------------------
 
@@ -367,19 +548,25 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
             raise HTTPException(400, f"{settings.trash_dirname}/ is never scanned")
         job = await run_in_threadpool(lambda: store.create_job("scan", target, mode=body.mode))
         params = {"target_dir": target, "retry_failed": body.retry_failed, "mode": body.mode}
-        try:
-            await broker.enqueue(Job("scan", params, job_id=job["id"]))
-        except Exception as e:
-            log.exception("job %s: enqueue failed", job["id"])
-            await run_in_threadpool(store.update_job_progress, job["id"], status="failed",
-                                    error=f"enqueue failed: {type(e).__name__}: {e}")
-            raise HTTPException(503, f"job queue unavailable: {e}") from e
-        try:
-            await broker.publish(JobEvent(job["id"], JobStatus.QUEUED, message="queued"))
-        except Exception as e:      # progress is best effort; the job itself is queued
-            log.warning("job %s: queued event not published: %s", job["id"], e)
+        await _enqueue_recorded_job(store, broker, Job("scan", params, job_id=job["id"]))
         return {"job_id": job["id"], "status": "queued", "target_dir": target,
                 "retry_failed": body.retry_failed, "mode": body.mode}
+
+    @app.post("/api/v1/jobs/hdr-export", status_code=202)
+    async def start_hdr_export(body: HdrExportRequest, store: StoreDep, broker: BrokerDep,
+                               settings: SettingsDep) -> dict:
+        """Batch full-resolution Ultra HDR export into RAWSELECT_HDR_EXPORT_DIR, each photo
+        under its saved recipe; progress comes over the job SSE stream (stage hdr_export)."""
+        try:
+            hdr_export_root(settings)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        photo_ids = list(dict.fromkeys(body.photo_ids))
+        job = await run_in_threadpool(lambda: store.create_job(HDR_EXPORT_JOB_TYPE, None))
+        params = {"photo_ids": photo_ids, "quality": body.quality}
+        await _enqueue_recorded_job(store, broker,
+                                    Job(HDR_EXPORT_JOB_TYPE, params, job_id=job["id"]))
+        return {"job_id": job["id"], "status": "queued", "photo_count": len(photo_ids)}
 
     @app.get("/api/v1/jobs")
     def list_jobs(store: StoreDep,
@@ -499,6 +686,83 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
             raise HTTPException(404, f"no photo {photo_id}") from e
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
+
+    # -- HDR (M4-B; docs/hdr-export-plan.md §3) -----------------------------------------
+
+    @app.get("/api/v1/photos/{photo_id}/hdr/recipe")
+    def get_hdr_recipe(photo_id: int, store: StoreDep, settings: SettingsDep) -> dict:
+        _get_photo_or_404(store, photo_id)
+        return _hdr_recipe_response(photo_id, store.get_hdr_recipe(photo_id), settings)
+
+    @app.put("/api/v1/photos/{photo_id}/hdr/recipe")
+    def put_hdr_recipe(photo_id: int, body: HdrRecipeBody, store: StoreDep,
+                       settings: SettingsDep) -> dict:
+        _get_photo_or_404(store, photo_id)
+        recipe = _merged_recipe(store.get_hdr_recipe(photo_id), body)
+        try:
+            row = store.save_hdr_recipe(photo_id, recipe.to_dict(), recipe.preset)
+        except KeyError as e:
+            raise HTTPException(404, f"no photo {photo_id}") from e
+        return _hdr_recipe_response(photo_id, row, settings)
+
+    @app.delete("/api/v1/photos/{photo_id}/hdr/recipe")
+    def delete_hdr_recipe(photo_id: int, store: StoreDep, settings: SettingsDep) -> dict:
+        _get_photo_or_404(store, photo_id)
+        store.delete_hdr_recipe(photo_id)
+        return _hdr_recipe_response(photo_id, None, settings)
+
+    @app.post("/api/v1/photos/{photo_id}/hdr/preview")
+    def hdr_preview(photo_id: int, body: HdrPreviewRequest, request: Request,
+                    store: StoreDep, settings: SettingsDep) -> Response:
+        """An Ultra HDR gain-map JPEG of the photo under the posted recipe (fields left out
+        come from the saved one), at most max_long_side px. The half-size linear decode is
+        cached per photo, so a slider move only re-renders."""
+        photo = _get_photo_or_404(store, photo_id)
+        path, rel, mean_prev = _resolve_pixel_path(store, settings, photo)
+        recipe = _merged_recipe(store.get_hdr_recipe(photo_id), body)
+        state = request.app.state
+        try:
+            key = (photo_id, rel, body.max_long_side, path.stat().st_mtime_ns)
+            with state.hdr_preview_slots:
+                linear = state.hdr_linear_cache.get_or_load(
+                    key, lambda: hdr_engine.decode_linear_raw(
+                        path, half_size=True, max_long_side=body.max_long_side,
+                        target_mean_srgb=mean_prev))
+                jpeg, meta = hdr_engine.render_hdr_jpeg(linear, recipe, quality=body.quality)
+        except (OSError, RawDecodeError) as e:
+            raise _render_http_error(e) from e
+        return Response(content=jpeg, media_type="image/jpeg", headers={
+            "Cache-Control": "no-store",
+            "X-HDR-Headroom-Max": f"{meta.gain_map_max:.3f}",
+            "X-HDR-Peak-Linear": f"{linear.peak_linear:.3f}",
+            "X-HDR-Base-Gain": f"{linear.base_gain:.3f}"})
+
+    @app.get("/api/v1/photos/{photo_id}/hdr/download")
+    def hdr_download(photo_id: int, request: Request, store: StoreDep, settings: SettingsDep,
+                     quality: Annotated[int, Query(ge=60, le=100)] = HDR_EXPORT_QUALITY,
+                     half_size: bool = False) -> Response:
+        """The full-resolution Ultra HDR JPEG under the saved recipe, with the capture
+        EXIF / GPS, as an attachment. Renders run one at a time (503 after waiting
+        HDR_FULL_RENDER_WAIT_S)."""
+        photo = _get_photo_or_404(store, photo_id)
+        path, _rel, mean_prev = _resolve_pixel_path(store, settings, photo)
+        recipe = hdr_recipe_from_row(store.get_hdr_recipe(photo_id))
+        slot = request.app.state.hdr_full_render
+        if not slot.acquire(timeout=HDR_FULL_RENDER_WAIT_S):
+            raise HTTPException(503, "another full-resolution HDR render is running")
+        try:
+            jpeg, meta = hdr_engine.render_hdr_from_path(
+                path, recipe, half_size=half_size, target_mean_srgb=mean_prev,
+                quality=quality, copy_exif=True)
+        except (OSError, RawDecodeError) as e:
+            raise _render_http_error(e) from e
+        finally:
+            slot.release()
+        filename = hdr_export_relpath(photo).rsplit("/", 1)[-1]
+        return Response(content=jpeg, media_type="image/jpeg", headers={
+            "Content-Disposition": _attachment(filename),
+            "Cache-Control": "no-store",
+            "X-HDR-Headroom-Max": f"{meta.gain_map_max:.3f}"})
 
     # -- soft delete (§6.3 track 2) ----------------------------------------------------
 
