@@ -2,8 +2,9 @@
 
 Ported from tools/iccprofiles.py. Windows ships no usable Adobe RGB profile (the system one is a
 0-byte placeholder) and Pillow's ImageCms can only create sRGB/LAB/XYZ, so the Adobe RGB (1998)
-matrix/TRC profile is written here from published primaries. The embedded RAW previews carry no
-ICC profile at all; the server tags them on the way out without re-encoding pixels."""
+matrix/TRC profile is written here from published primaries, and so is Display P3 (the colour
+space of the Ultra HDR export, imaging/hdr.py). The embedded RAW previews carry no ICC profile at
+all; the server tags them on the way out without re-encoding pixels."""
 from __future__ import annotations
 
 import struct
@@ -15,6 +16,10 @@ from .types import PreviewColorSpace
 _ADOBE_D50 = ((0.6097559, 0.3111242, 0.0194811),   # red   X, Y, Z
               (0.2052401, 0.6256560, 0.0608902),   # green
               (0.1492240, 0.0632197, 0.7448387))   # blue
+# Display P3 (P3 primaries, D65 white, sRGB transfer), Bradford D50
+_P3_D50 = ((0.515121, 0.241196, -0.001053),
+           (0.291977, 0.692245, 0.041885),
+           (0.157104, 0.066574, 0.784073))
 _D50 = (0.9642, 1.0, 0.8249)
 
 
@@ -28,6 +33,17 @@ def _xyz_tag(x: float, y: float, z: float) -> bytes:
 
 def _curv_gamma(g: float) -> bytes:
     return b"curv" + b"\0" * 4 + struct.pack(">I", 1) + struct.pack(">H", int(round(g * 256)))
+
+
+def _curv_table(values: list[float]) -> bytes:
+    """A sampled TRC: `values` in 0..1 at evenly spaced inputs 0..1."""
+    lut = [min(max(int(round(v * 65535)), 0), 65535) for v in values]
+    return (b"curv" + b"\0" * 4 + struct.pack(">I", len(lut))
+            + struct.pack(f">{len(lut)}H", *lut))
+
+
+def _srgb_eotf(x: float) -> float:
+    return x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
 
 
 def _desc(text: str) -> bytes:
@@ -45,12 +61,11 @@ def _pad4(b: bytes) -> bytes:
     return b + b"\0" * ((4 - len(b) % 4) % 4)
 
 
-def _profile(name: str, colorants, gamma: float) -> bytes:
+def _profile(name: str, colorants, trc: bytes) -> bytes:
     tags = [(b"desc", _desc(name)), (b"cprt", _text("No copyright, use freely")),
             (b"wtpt", _xyz_tag(*_D50)),
             (b"rXYZ", _xyz_tag(*colorants[0])), (b"gXYZ", _xyz_tag(*colorants[1])),
             (b"bXYZ", _xyz_tag(*colorants[2]))]
-    trc = _curv_gamma(gamma)
     tags += [(b"rTRC", trc), (b"gTRC", trc), (b"bTRC", trc)]
     n = len(tags)
     off = 128 + 4 + 12 * n
@@ -78,8 +93,18 @@ _CACHE: dict[str, bytes] = {}
 def adobe_rgb_icc() -> bytes:
     """Adobe RGB (1998): D65 white, gamma 563/256."""
     if "adobe" not in _CACHE:
-        _CACHE["adobe"] = _profile("Adobe RGB (1998) compatible", _ADOBE_D50, 563 / 256)
+        _CACHE["adobe"] = _profile("Adobe RGB (1998) compatible", _ADOBE_D50,
+                                   _curv_gamma(563 / 256))
     return _CACHE["adobe"]
+
+
+def display_p3_icc() -> bytes:
+    """Display P3: P3 primaries, D65 white and the exact sRGB transfer curve as a 1024-entry
+    table. ICC v2.1 like the Adobe RGB one, so every colour-managed reader accepts it."""
+    if "display_p3" not in _CACHE:
+        trc = _curv_table([_srgb_eotf(i / 1023) for i in range(1024)])
+        _CACHE["display_p3"] = _profile("Display P3 compatible", _P3_D50, trc)
+    return _CACHE["display_p3"]
 
 
 def srgb_icc() -> bytes:
@@ -148,7 +173,13 @@ def _split_header(jpeg: bytes) -> tuple[list[tuple[int, bytes]], bytes]:
 
 
 def inject_jpeg_icc(jpeg_bytes: bytes, colorspace: PreviewColorSpace) -> bytes:
-    """Tag a JPEG with the profile for `colorspace` without touching the compressed pixels.
+    """Tag a JPEG with the profile for `colorspace` without touching the compressed pixels;
+    see inject_jpeg_icc_bytes."""
+    return inject_jpeg_icc_bytes(jpeg_bytes, icc_for(colorspace))
+
+
+def inject_jpeg_icc_bytes(jpeg_bytes: bytes, icc: bytes) -> bytes:
+    """Tag a JPEG with the ICC profile `icc` without touching the compressed pixels.
     Any existing APP2 ICC_PROFILE segment is dropped first, so the call is idempotent. The new
     segment goes after the leading APP0 (JFIF) / APP1 (EXIF) segments, i.e. directly after SOI
     when there are none, keeping JFIF's 'APP0 first' rule intact."""
@@ -157,6 +188,6 @@ def inject_jpeg_icc(jpeg_bytes: bytes, colorspace: PreviewColorSpace) -> bytes:
     k = 0
     while k < len(segs) and segs[k][0] in (0xE0, 0xE1):
         k += 1
-    icc = _app2_icc_segments(icc_for(colorspace))
-    return (b"\xff\xd8" + b"".join(s for _, s in segs[:k]) + icc
+    app2 = _app2_icc_segments(icc)
+    return (b"\xff\xd8" + b"".join(s for _, s in segs[:k]) + app2
             + b"".join(s for _, s in segs[k:]) + rest)

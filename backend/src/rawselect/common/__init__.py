@@ -11,7 +11,14 @@ from .hardware import (
     recommend_worker_profile,
     resolve_worker_profile,
 )
-from .icc import adobe_rgb_icc, icc_for, inject_jpeg_icc, srgb_icc
+from .icc import (
+    adobe_rgb_icc,
+    display_p3_icc,
+    icc_for,
+    inject_jpeg_icc,
+    inject_jpeg_icc_bytes,
+    srgb_icc,
+)
 from .log import configure_console_utf8, setup_logging
 from .orientation import exif_to_flip, rotate_chw_tensor, rotate_ndarray
 from .paths import (
@@ -53,11 +60,13 @@ __all__ = [
     "detect_available_memory_gib",
     "detect_effective_cpus",
     "detect_raw_colorspace",
+    "display_p3_icc",
     "exif_to_flip",
     "get_settings",
     "icc_for",
     "infer_shoot_name",
     "inject_jpeg_icc",
+    "inject_jpeg_icc_bytes",
     "is_inside_trash",
     "normalize_rel_dir",
     "recommend_worker_profile",
