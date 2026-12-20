@@ -66,7 +66,7 @@ export class DarkroomErrorBoundary extends Component<{ children?: ReactNode }, E
 function DarkroomShell() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   useHotkeys({ searchInputRef });
-  const { viewMode } = useDarkroom();
+  const { viewMode, hdrStudioOpen } = useDarkroom();
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-stage text-ink-primary">
@@ -78,7 +78,8 @@ function DarkroomShell() {
           {viewMode === "loupe" && <LoupeView />}
           {viewMode === "compare" && <CompareView />}
         </main>
-        <InspectorPanel />
+        {/* the HDR Studio docks its own panel on the right of the loupe */}
+        {!hdrStudioOpen && <InspectorPanel />}
       </div>
       <JobsDrawer />
       <CleanupDrawer />

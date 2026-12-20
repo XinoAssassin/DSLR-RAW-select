@@ -349,6 +349,92 @@ export interface HealthResponse {
 }
 
 // ---------------------------------------------------------------------------
+// HDR Studio (single-RAW Ultra HDR Gain Map recipes)
+// ---------------------------------------------------------------------------
+
+/** A non-destructive HDR recipe; the ranges are RECIPE_RANGES in imaging/hdr.py. */
+export interface HdrRecipe {
+  /** -3.0 .. +3.0 */
+  exposure_ev: number;
+  /** 0.5 .. 4.0 */
+  hdr_headroom_ev: number;
+  /** -1.0 .. +1.0 */
+  highlights: number;
+  /** -1.0 .. +1.0 */
+  shadows: number;
+  /** -0.5 .. +0.5 */
+  contrast: number;
+  /** -0.5 .. +0.5 */
+  saturation: number;
+  /** -1.0 .. +1.0 */
+  wb_temp: number;
+  /** -1.0 .. +1.0 */
+  wb_tint: number;
+  preset: string | null;
+}
+
+/** The numeric fields of a recipe: one slider each. */
+export type HdrRecipeParam = Exclude<keyof HdrRecipe, "preset">;
+
+export interface HdrRecipeResponse {
+  photo_id: number;
+  /** False while the photo has no recipe of its own: `recipe` is then the default. */
+  saved: boolean;
+  recipe: HdrRecipe;
+  presets: Record<string, HdrRecipe>;
+  updated_at: string | null;
+  last_exported_at: string | null;
+  last_export_relpath: string | null;
+  /** True when the server has an export folder for the `hdr-export` job. */
+  export_dir_configured: boolean;
+}
+
+/** The X-HDR-* headers of a preview render; null for a header that is missing or not a number. */
+export interface HdrPreviewMeta {
+  /** log2 headroom the gain map really uses, EV. */
+  headroomMax: number | null;
+  /** The RAW's peak luminance after the auto-exposure gain, ×SDR white. */
+  peakLinear: number | null;
+  /** The auto-exposure multiplier of the decode. */
+  baseGain: number | null;
+}
+
+export interface HdrPreviewResult {
+  /** An ISO 21496-1 Ultra HDR Gain Map JPEG. */
+  blob: Blob;
+  meta: HdrPreviewMeta;
+}
+
+export interface HdrPreviewRequest extends Partial<HdrRecipe> {
+  max_long_side?: number;
+  quality?: number;
+}
+
+export interface HdrExportRequest {
+  photo_ids: number[];
+  quality?: number;
+}
+
+export interface HdrExportResponse {
+  job_id: string;
+  status: string;
+  photo_count: number;
+}
+
+/** HdrRecipe() of imaging/hdr.py. */
+export const DEFAULT_HDR_RECIPE: Readonly<HdrRecipe> = {
+  exposure_ev: 0,
+  hdr_headroom_ev: 2,
+  highlights: 0,
+  shadows: 0,
+  contrast: 0,
+  saturation: 0,
+  wb_temp: 0,
+  wb_tint: 0,
+  preset: null,
+};
+
+// ---------------------------------------------------------------------------
 // UI domain metadata
 // ---------------------------------------------------------------------------
 

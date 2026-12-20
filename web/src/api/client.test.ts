@@ -3,20 +3,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   buildQuery,
+  deleteHdrRecipe,
+  getHdrRecipe,
   getShootOptions,
   listPhotos,
   markPhoto,
   photoFocusCropUrl,
+  photoHdrDownloadUrl,
   photoPreviewUrl,
   photoThumbUrl,
   prefetchPhotoNeighbors,
+  renderHdrPreview,
   resetPrefetchCache,
+  saveHdrRecipe,
   searchPhotos,
   setSceneCategory,
   shortCacheKey,
+  startHdrExportJob,
   startScan,
 } from "./client";
-import type { PhotoView } from "./types";
+import { DEFAULT_HDR_RECIPE, type HdrRecipeResponse, type PhotoView } from "./types";
 
 const SHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -183,6 +189,126 @@ describe("searchPhotos", () => {
     fetchMock.mockResolvedValue(jsonResponse({ query: "", model: "m", items: [] }));
     await searchPhotos({ q: "a&b=c?#" });
     expect(lastCall().url.searchParams.get("q")).toBe("a&b=c?#");
+  });
+});
+
+describe("HDR Studio", () => {
+  const recipeResponse = (over: Partial<HdrRecipeResponse> = {}): HdrRecipeResponse => ({
+    photo_id: 42,
+    saved: false,
+    recipe: { ...DEFAULT_HDR_RECIPE },
+    presets: { natural: { ...DEFAULT_HDR_RECIPE, hdr_headroom_ev: 1.6, preset: "natural" } },
+    updated_at: null,
+    last_exported_at: null,
+    last_export_relpath: null,
+    export_dir_configured: false,
+    ...over,
+  });
+
+  it("getHdrRecipe reads the photo's recipe and passes the abort signal on", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(recipeResponse()));
+    const ctrl = new AbortController();
+    const res = await getHdrRecipe(42, { signal: ctrl.signal });
+    const { url, init } = lastCall();
+    expect(url.pathname).toBe("/api/v1/photos/42/hdr/recipe");
+    expect(init.method ?? "GET").toBe("GET");
+    expect(init.signal).toBe(ctrl.signal);
+    expect(res.saved).toBe(false);
+    expect(res.presets.natural!.hdr_headroom_ev).toBe(1.6);
+  });
+
+  it("saveHdrRecipe PUTs the recipe as JSON", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(recipeResponse({ saved: true })));
+    const res = await saveHdrRecipe(42, { exposure_ev: 0.35, preset: null });
+    const { url, init } = lastCall();
+    expect(url.pathname).toBe("/api/v1/photos/42/hdr/recipe");
+    expect(init.method).toBe("PUT");
+    expect((init.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
+    expect(JSON.parse(String(init.body))).toEqual({ exposure_ev: 0.35, preset: null });
+    expect(res.saved).toBe(true);
+  });
+
+  it("deleteHdrRecipe DELETEs without a body", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(recipeResponse()));
+    const res = await deleteHdrRecipe(42);
+    const { url, init } = lastCall();
+    expect(url.pathname).toBe("/api/v1/photos/42/hdr/recipe");
+    expect(init.method).toBe("DELETE");
+    expect(init.body).toBeUndefined();
+    expect(res.recipe).toEqual(DEFAULT_HDR_RECIPE);
+  });
+
+  it("renderHdrPreview posts the recipe and returns the JPEG blob with the X-HDR-* headers", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+        status: 200,
+        headers: {
+          "Content-Type": "image/jpeg",
+          "X-HDR-Headroom-Max": "1.842",
+          "X-HDR-Peak-Linear": "3.210",
+          "X-HDR-Base-Gain": "2.450",
+        },
+      }),
+    );
+    const ctrl = new AbortController();
+    const res = await renderHdrPreview(
+      42,
+      { exposure_ev: -0.5, hdr_headroom_ev: 2.4, max_long_side: 1600, quality: 90 },
+      { signal: ctrl.signal },
+    );
+    const { url, init } = lastCall();
+    expect(url.pathname).toBe("/api/v1/photos/42/hdr/preview");
+    expect(init.method).toBe("POST");
+    expect(init.signal).toBe(ctrl.signal);
+    expect((init.headers as Record<string, string>).Accept).toContain("image/jpeg");
+    expect(JSON.parse(String(init.body))).toEqual({
+      exposure_ev: -0.5,
+      hdr_headroom_ev: 2.4,
+      max_long_side: 1600,
+      quality: 90,
+    });
+    expect(res.meta).toEqual({ headroomMax: 1.842, peakLinear: 3.21, baseGain: 2.45 });
+    expect(res.blob.size).toBe(4);
+    expect(res.blob.type).toBe("image/jpeg");
+  });
+
+  it("renderHdrPreview leaves a missing or malformed header null", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(new Uint8Array([1]), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg", "X-HDR-Headroom-Max": "n/a", "X-HDR-Base-Gain": "" },
+      }),
+    );
+    const res = await renderHdrPreview(42, {});
+    expect(res.meta).toEqual({ headroomMax: null, peakLinear: null, baseGain: null });
+  });
+
+  it("renderHdrPreview turns a non-2xx answer into an ApiError and lets an abort through", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "RAW 文件不可读" }, 422));
+    const err = (await renderHdrPreview(42, {}).catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(422);
+    expect(err.detail).toBe("RAW 文件不可读");
+
+    fetchMock.mockRejectedValueOnce(new DOMException("aborted", "AbortError"));
+    const aborted = await renderHdrPreview(42, {}).catch((e: unknown) => e);
+    expect(aborted).toBeInstanceOf(DOMException);
+    expect((aborted as DOMException).name).toBe("AbortError");
+  });
+
+  it("photoHdrDownloadUrl carries the quality, 92 by default", () => {
+    expect(photoHdrDownloadUrl(42)).toBe("/api/v1/photos/42/hdr/download?quality=92");
+    expect(photoHdrDownloadUrl(42, 85)).toBe("/api/v1/photos/42/hdr/download?quality=85");
+  });
+
+  it("startHdrExportJob posts the photo ids", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ job_id: "job-1", status: "queued", photo_count: 2 }, 202));
+    const res = await startHdrExportJob({ photo_ids: [42, 43], quality: 95 });
+    const { url, init } = lastCall();
+    expect(url.pathname).toBe("/api/v1/jobs/hdr-export");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ photo_ids: [42, 43], quality: 95 });
+    expect(res).toEqual({ job_id: "job-1", status: "queued", photo_count: 2 });
   });
 });
 

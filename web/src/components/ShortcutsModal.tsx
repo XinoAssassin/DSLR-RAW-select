@@ -36,6 +36,13 @@ export const SHORTCUT_GROUPS: readonly { title: string; items: readonly (readonl
       ["K", "切换场景类别"],
     ],
   },
+  {
+    title: "HDR 暗房",
+    items: [
+      ["H", "开启/关闭 HDR 暗房面板"],
+      ["\\", "HDR / SDR 分屏对比（HDR 面板内）"],
+    ],
+  },
 ];
 
 export function ShortcutsModal() {

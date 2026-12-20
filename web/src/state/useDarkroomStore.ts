@@ -182,6 +182,14 @@ export interface DarkroomStore {
   toggleRightRail: () => void;
   zenMode: boolean;
   toggleZenMode: () => void;
+  /** The HDR Studio of the loupe; true only in the loupe with an active photo. */
+  hdrStudioOpen: boolean;
+  setHdrStudioOpen: (open: boolean) => void;
+  toggleHdrStudio: () => void;
+  /** The SDR / HDR split compare on the HDR Studio stage. */
+  hdrSplitCompare: boolean;
+  setHdrSplitCompare: (on: boolean) => void;
+  toggleHdrSplitCompare: () => void;
 
   // filter and search
   filterPreset: FilterPreset;
@@ -724,6 +732,39 @@ export function useDarkroomStore(): DarkroomStore {
   const visibleRef = useLatest(visiblePhotos);
   const activeIndexRef = useLatest(activeIndex);
 
+  // -- HDR Studio ------------------------------------------------------------------------
+  const [hdrStudioRequested, setHdrStudioRequested] = useState(false);
+  const [hdrSplitCompare, setHdrSplitCompare] = useState(false);
+  const hasActivePhoto = activePhoto !== null;
+  // the studio lives in the loupe on the active photo and nowhere else
+  const hdrStudioOpen = hdrStudioRequested && viewMode === "loupe" && hasActivePhoto;
+  const hdrStudioOpenRef = useLatest(hdrStudioOpen);
+
+  // leaving the loupe (or losing the photo) closes it for good, not just out of sight
+  useEffect(() => {
+    if (hdrStudioRequested && (viewMode !== "loupe" || !hasActivePhoto)) setHdrStudioRequested(false);
+  }, [hdrStudioRequested, viewMode, hasActivePhoto]);
+
+  const setHdrStudioOpen = useCallback(
+    (open: boolean) => {
+      if (!open) {
+        setHdrStudioRequested(false);
+        return;
+      }
+      if (activeIndexRef.current < 0) return;
+      // the studio shows the whole frame: it opens from any view and never on the 1:1 crop
+      setViewMode("loupe");
+      setLoupeZoom1to1(false);
+      setHdrStudioRequested(true);
+    },
+    [activeIndexRef],
+  );
+  const toggleHdrStudio = useCallback(
+    () => setHdrStudioOpen(!hdrStudioOpenRef.current),
+    [setHdrStudioOpen, hdrStudioOpenRef],
+  );
+  const toggleHdrSplitCompare = useCallback(() => setHdrSplitCompare((on) => !on), []);
+
   const stepPhoto = useCallback(
     (delta: number) => {
       const list = visibleRef.current;
@@ -1022,6 +1063,12 @@ export function useDarkroomStore(): DarkroomStore {
     toggleRightRail,
     zenMode,
     toggleZenMode,
+    hdrStudioOpen,
+    setHdrStudioOpen,
+    toggleHdrStudio,
+    hdrSplitCompare,
+    setHdrSplitCompare,
+    toggleHdrSplitCompare,
 
     filterPreset,
     setFilterPreset,

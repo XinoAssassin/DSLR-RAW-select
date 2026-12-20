@@ -4,6 +4,13 @@
  */
 import type {
   CullTier,
+  HdrExportRequest,
+  HdrExportResponse,
+  HdrPreviewMeta,
+  HdrPreviewRequest,
+  HdrPreviewResult,
+  HdrRecipe,
+  HdrRecipeResponse,
   HealthResponse,
   JobEvent,
   JobRecord,
@@ -87,29 +94,31 @@ export function buildQuery(params: Record<string, QueryValue>): string {
   return s ? `?${s}` : "";
 }
 
-async function request<T>(
-  path: string,
-  init: RequestInit & { json?: unknown } = {},
-): Promise<T> {
+type RequestInitJson = RequestInit & { json?: unknown };
+
+/** The fetch itself: JSON request headers and body, a network failure as ApiError(0). */
+async function send(path: string, init: RequestInitJson, accept: string): Promise<Response> {
   const { json, headers, ...rest } = init;
   const reqInit: RequestInit = {
     ...rest,
     headers: {
-      Accept: "application/json",
+      Accept: accept,
       ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
       ...(headers as Record<string, string> | undefined),
     },
   };
   if (json !== undefined) reqInit.body = JSON.stringify(json);
 
-  let res: Response;
   try {
-    res = await fetch(`${API_BASE}${path}`, reqInit);
+    return await fetch(`${API_BASE}${path}`, reqInit);
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw new ApiError(0, `网络错误：${e instanceof Error ? e.message : String(e)}`);
   }
+}
 
+/** The answer's text and, when it is JSON, the parsed body. */
+async function readBody(res: Response): Promise<{ text: string; body: unknown }> {
   const text = await res.text();
   let body: unknown = null;
   if (text) {
@@ -119,10 +128,18 @@ async function request<T>(
       body = null;
     }
   }
-  if (!res.ok) {
-    const fallback = text && body === null ? text.slice(0, 300) : res.statusText || `HTTP ${res.status}`;
-    throw new ApiError(res.status, extractDetail(body, fallback));
-  }
+  return { text, body };
+}
+
+function errorFrom(res: Response, text: string, body: unknown): ApiError {
+  const fallback = text && body === null ? text.slice(0, 300) : res.statusText || `HTTP ${res.status}`;
+  return new ApiError(res.status, extractDetail(body, fallback));
+}
+
+async function request<T>(path: string, init: RequestInitJson = {}): Promise<T> {
+  const res = await send(path, init, "application/json");
+  const { text, body } = await readBody(res);
+  if (!res.ok) throw errorFrom(res, text, body);
   return body as T;
 }
 
@@ -305,6 +322,70 @@ export function listPendingLrRejects(opts?: RequestOptions): Promise<LrPendingRe
 
 export function ackLrRejects(ids: number[]): Promise<LrAckResponse> {
   return request("/lightroom/ack-rejects", { method: "POST", json: { ids } });
+}
+
+// ---------------------------------------------------------------------------
+// HDR Studio
+// ---------------------------------------------------------------------------
+
+export function getHdrRecipe(photoId: number, opts?: RequestOptions): Promise<HdrRecipeResponse> {
+  return request(`/photos/${photoId}/hdr/recipe`, { signal: opts?.signal });
+}
+
+export function saveHdrRecipe(
+  photoId: number,
+  recipe: Partial<HdrRecipe>,
+  opts?: RequestOptions,
+): Promise<HdrRecipeResponse> {
+  return request(`/photos/${photoId}/hdr/recipe`, { method: "PUT", json: recipe, signal: opts?.signal });
+}
+
+/** Drops the photo's recipe; the answer carries the default one. */
+export function deleteHdrRecipe(photoId: number, opts?: RequestOptions): Promise<HdrRecipeResponse> {
+  return request(`/photos/${photoId}/hdr/recipe`, { method: "DELETE", signal: opts?.signal });
+}
+
+function headerNumber(headers: Headers, name: string): number | null {
+  const raw = headers.get(name);
+  if (raw === null || raw.trim() === "") return null;
+  const v = Number(raw);
+  return Number.isFinite(v) ? v : null;
+}
+
+/**
+ * Renders the recipe to an Ultra HDR Gain Map JPEG. The bytes come back as a Blob for an
+ * object URL on an <img>: the browser must decode the gain map itself, so they never pass
+ * through a canvas.
+ */
+export async function renderHdrPreview(
+  photoId: number,
+  body: HdrPreviewRequest,
+  opts?: RequestOptions,
+): Promise<HdrPreviewResult> {
+  const res = await send(
+    `/photos/${photoId}/hdr/preview`,
+    { method: "POST", json: body, signal: opts?.signal },
+    "image/jpeg, application/json",
+  );
+  if (!res.ok) {
+    const { text, body: errBody } = await readBody(res);
+    throw errorFrom(res, text, errBody);
+  }
+  const meta: HdrPreviewMeta = {
+    headroomMax: headerNumber(res.headers, "X-HDR-Headroom-Max"),
+    peakLinear: headerNumber(res.headers, "X-HDR-Peak-Linear"),
+    baseGain: headerNumber(res.headers, "X-HDR-Base-Gain"),
+  };
+  return { blob: await res.blob(), meta };
+}
+
+/** The full-size Ultra HDR JPEG of the photo's saved recipe, served as an attachment. */
+export function photoHdrDownloadUrl(photoId: number, quality = 92): string {
+  return `${API_BASE}/photos/${photoId}/hdr/download${buildQuery({ quality })}`;
+}
+
+export function startHdrExportJob(body: HdrExportRequest, opts?: RequestOptions): Promise<HdrExportResponse> {
+  return request("/jobs/hdr-export", { method: "POST", json: body, signal: opts?.signal });
 }
 
 // ---------------------------------------------------------------------------

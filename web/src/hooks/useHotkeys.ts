@@ -2,7 +2,8 @@
  * The light table's global keyboard shortcuts, one window listener for the whole app. The key
  * map mirrors `SHORTCUT_GROUPS` in ShortcutsModal. Browser shortcuts (Ctrl / Cmd / Alt) pass
  * through untouched, and nothing but Escape is taken from a text control, so typing in the
- * search or scan boxes never marks a photo.
+ * search or scan boxes never marks a photo. A slider keeps only the keys that move it: after a
+ * drag in the HDR Studio the focus is still on the slider, and H, \ and Escape must go on working.
  */
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 
@@ -20,11 +21,29 @@ export function isTextControl(target: EventTarget | null): target is HTMLElement
   return TEXT_CONTROLS.has(target.tagName) || target.isContentEditable;
 }
 
-/** Escape peels one layer: modal, drawers, 1:1 zoom, loupe / compare, then the search. */
+/** The keys a focused slider keeps: the ones that move it, and Tab to leave it. */
+const RANGE_KEYS: ReadonlySet<string> = new Set([
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Tab",
+]);
+
+function isRangeInput(target: EventTarget | null): target is HTMLInputElement {
+  return target instanceof HTMLInputElement && target.type === "range";
+}
+
+/** Escape peels one layer: modal, drawers, HDR Studio, 1:1 zoom, loupe / compare, then the search. */
 function handleEscape(s: DarkroomStore): boolean {
   if (s.shortcutsModalOpen) s.setShortcutsModalOpen(false);
   else if (s.jobsDrawerOpen) s.setJobsDrawerOpen(false);
   else if (s.cleanupDrawerOpen) s.setCleanupDrawerOpen(false);
+  else if (s.hdrStudioOpen) s.setHdrStudioOpen(false);
   else if (s.viewMode === "loupe" && s.loupeZoom1to1) s.setLoupeZoom1to1(false);
   else if (s.viewMode !== "grid") s.setViewMode("grid");
   else if (s.searchResults !== null) s.clearSearch();
@@ -68,6 +87,10 @@ function handleStageKey(s: DarkroomStore, e: KeyboardEvent, searchInput: HTMLInp
     case "5":
       if (photo) void s.markPhoto(photo.id, { user_stars: Number(e.key) });
       return true;
+    case "\\":
+      if (!s.hdrStudioOpen) return false;
+      s.toggleHdrSplitCompare();
+      return true;
   }
 
   switch (e.key.toLowerCase()) {
@@ -96,6 +119,8 @@ function handleStageKey(s: DarkroomStore, e: KeyboardEvent, searchInput: HTMLInp
       s.jumpNextActionable();
       return true;
     case "z":
+      // the HDR Studio renders the whole frame: there is no 1:1 crop to switch to
+      if (s.hdrStudioOpen) return true;
       if (s.viewMode === "grid" && photo) {
         s.setLoupeZoom1to1(true);
         s.setViewMode("loupe");
@@ -108,6 +133,9 @@ function handleStageKey(s: DarkroomStore, e: KeyboardEvent, searchInput: HTMLInp
       return true;
     case "k":
       if (photo?.scene_id) void s.setSceneCategory(photo.id);
+      return true;
+    case "h":
+      if (photo) s.toggleHdrStudio();
       return true;
   }
   return false;
@@ -126,7 +154,10 @@ export function useHotkeys({ searchInputRef }: UseHotkeysOptions): void {
       if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       const s = storeRef.current;
 
-      if (isTextControl(e.target)) {
+      if (isRangeInput(e.target)) {
+        if (RANGE_KEYS.has(e.key)) return;
+        if (e.key === "Escape") e.target.blur();
+      } else if (isTextControl(e.target)) {
         if (e.key === "Escape") e.target.blur();
         return;
       }
