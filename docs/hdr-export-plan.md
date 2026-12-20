@@ -1,6 +1,6 @@
 # Plan: In-App Single-RAW Display HDR (`Ultra HDR` Gain Map) Workflow
 
-> **Status**: M4-A (engine + CLI) implemented in `backend/src/rawselect/imaging/hdr.py` and `rawselect hdr-render`; M4-B onward planned. The gain-map JPEG is written in pure Python (NumPy/OpenCV/`struct`), not with `libultrahdr` — see §5.
+> **Status**: M4-A (engine + CLI), M4-B (PostgreSQL `0003_hdr_recipes.sql` + LRU preview/download API + worker `hdr_export` job), and M4-C (Darkroom Web UI HDR Studio with live Gain Map preview & SDR/HDR split compare) are implemented; M4-D remains optional. The gain-map JPEG is written in pure Python (NumPy/OpenCV/`struct`), without requiring `libultrahdr`.
 > **Scope**: Non-destructive, interactive single-RAW Display HDR editing and export built directly into `rawselect`, without requiring Lightroom.
 
 ---
