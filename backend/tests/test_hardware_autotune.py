@@ -10,8 +10,10 @@ import pytest
 from rawselect.common import (
     Settings,
     WorkerHardwareProfile,
+    advise_dontneed_fd,
     detect_available_memory_gib,
     detect_effective_cpus,
+    evict_path_page_cache,
     recommend_worker_profile,
     resolve_worker_profile,
     trim_process_memory,
@@ -317,6 +319,49 @@ def test_trim_process_memory_is_false_without_malloc_trim(monkeypatch) -> None:
     assert trim_process_memory() is False                   # musl / no libc.so.6
     monkeypatch.setattr(ctypes, "CDLL", lambda name: object())
     assert trim_process_memory() is False                   # a libc without malloc_trim
+
+
+def test_advise_dontneed_and_evict_path_page_cache(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    calls: list[tuple[int, int, int, int]] = []
+
+    def fake_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+        calls.append((fd, offset, length, advice))
+
+    monkeypatch.setattr(os, "posix_fadvise", fake_fadvise, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+
+    f1 = tmp_path / "weights" / "a.bin"
+    f2 = tmp_path / "weights" / "sub" / "b.bin"
+    f1.parent.mkdir(parents=True)
+    f2.parent.mkdir(parents=True)
+    f1.write_bytes(b"1234")
+    f2.write_bytes(b"5678")
+
+    # Deduplicates overlapping roots & ignores None / missing paths
+    count = evict_path_page_cache([tmp_path / "weights", f1, None, tmp_path / "missing"])
+    assert count == 2
+    assert len(calls) == 2
+    assert all(offset == 0 and length == 0 and advice == 4 for _, offset, length, advice in calls)
+
+    # OSError in posix_fadvise is swallowed cleanly
+    def broken_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+        raise OSError("EINVAL")
+
+    monkeypatch.setattr(os, "posix_fadvise", broken_fadvise, raising=False)
+    assert advise_dontneed_fd(0) is False
+    assert evict_path_page_cache([f1]) == 0
+
+
+def test_evict_path_page_cache_noop_without_posix_fadvise(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    f = tmp_path / "x.bin"
+    f.write_bytes(b"abc")
+    monkeypatch.delattr(os, "posix_fadvise", raising=False)
+    assert advise_dontneed_fd(0) is False
+    assert evict_path_page_cache([tmp_path]) == 0
 
 
 # ---------------------------------------------------------------------------

@@ -17,6 +17,7 @@ from __future__ import annotations
 import gc
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -241,7 +242,7 @@ def resolve_worker_profile(settings: Settings, *, cpus: int | None = None,
 
 
 # ---------------------------------------------------------------------------
-# idle memory release
+# idle memory release & Linux page-cache eviction
 # ---------------------------------------------------------------------------
 
 def trim_process_memory() -> bool:
@@ -257,3 +258,76 @@ def trim_process_memory() -> bool:
         return True
     except Exception:
         return False
+
+
+def advise_dontneed_fd(fd: int) -> bool:
+    """Tell the Linux kernel that cached pages of `fd` are no longer needed
+    (POSIX_FADV_DONTNEED). Works on O_RDONLY descriptors without elevated privileges and drops
+    clean active_file / inactive_file page cache from the container's cgroup memory count once
+    no process has the file mmap'd. Never raises; returns False off Linux or on OSError."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return False
+    try:
+        fadvise(fd, 0, 0, dontneed)
+        return True
+    except OSError:
+        return False
+
+
+def evict_path_page_cache(paths: Sequence[Path | str | None]) -> int:
+    """Advise POSIX_FADV_DONTNEED on every regular file at or under `paths` (deduplicated,
+    never following symlinks so HuggingFace blob stores are visited once via their real files).
+    Returns how many files were advised; 0 off Linux. Never raises."""
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        return 0
+    seen_roots: set[Path] = set()
+    seen_files: set[tuple[int, int]] = set()
+    advised = 0
+
+    def _advise_file(p: Path) -> None:
+        nonlocal advised
+        try:
+            st = p.lstat()
+        except OSError:
+            return
+        if not os.path.isfile(p) or p.is_symlink():
+            return
+        key = (st.st_dev, st.st_ino)
+        if key in seen_files:
+            return
+        seen_files.add(key)
+        fd: int | None = None
+        try:
+            fd = os.open(p, os.O_RDONLY)
+            if advise_dontneed_fd(fd):
+                advised += 1
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    for raw in paths:
+        if not raw:
+            continue
+        p = Path(raw)
+        try:
+            resolved = p.resolve()
+        except OSError:
+            continue
+        if resolved in seen_roots or not resolved.exists():
+            continue
+        seen_roots.add(resolved)
+        if resolved.is_file():
+            _advise_file(resolved)
+        elif resolved.is_dir():
+            for dirpath, _dirnames, filenames in os.walk(resolved, followlinks=False):
+                base = Path(dirpath)
+                for name in filenames:
+                    _advise_file(base / name)
+    return advised

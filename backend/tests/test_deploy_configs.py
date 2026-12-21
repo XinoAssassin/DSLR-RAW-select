@@ -168,6 +168,7 @@ def test_dockerfile_cpu() -> None:
     assert re.search(r"^FROM python:3\.12-slim-bookworm\s*$", text, re.M)
     assert "COPY --from=web-builder /web/dist /app/web/dist" in text
     assert "RAWSELECT_WEB_DIST_DIR=/app/web/dist" in text
+    assert "MALLOC_ARENA_MAX=2" in text
     assert "COPY backend/pyproject.toml backend/uv.lock ./" in text
     assert "COPY backend/src/ ./src/" in text
     assert "libimage-exiftool-perl" in text
@@ -219,7 +220,8 @@ def test_dockerfile_ml() -> None:
     assert re.search(r"^FROM nvidia/cuda:12\.8\.0-runtime-ubuntu24\.04\s*$", text, re.M)
     assert "uv sync --frozen --no-dev" in text
     assert "--no-install-package torch" not in text
-    for env in ("PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+    for env in ("MALLOC_ARENA_MAX=2",
+                "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
                 "HF_HOME=/cache/models/hf", "TORCH_HOME=/cache/models/torch"):
         assert env in text
     assert re.search(r"^EXPOSE 8001\s*$", text, re.M)
