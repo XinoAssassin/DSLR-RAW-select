@@ -42,6 +42,7 @@ from .models import (
     saliency_summary,
     siglip2_handler,
 )
+from .supervisor import MlSubprocessManager, create_ml_supervisor_app
 
 __all__ = [
     "ALL_RESIDENT_GROUP",
@@ -61,6 +62,7 @@ __all__ = [
     "MlServiceClient",
     "ML_RESIDENCY_MODES",
     "MlServiceError",
+    "MlSubprocessManager",
     "PORTRAIT_AWARE_PROMPTS",
     "SCENE_CATEGORIES",
     "SIGLIP2_B16",
@@ -68,6 +70,7 @@ __all__ = [
     "builtin_handlers",
     "cap_long_side_for_iqa",
     "create_ml_app",
+    "create_ml_supervisor_app",
     "crop_blur_iqa_handler",
     "decode_jpegs_gpu",
     "detect_gpu_vram_gib",
