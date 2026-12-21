@@ -41,6 +41,7 @@ from rawselect.db import (
     parse_halfvec,
     plan_photo_reconciliation,
 )
+from rawselect.db.repos import AnalysisRepository
 
 # ---------------------------------------------------------------------------
 # 0001_init.sql
@@ -377,6 +378,29 @@ def test_migration_0004_capture_wall_time_is_discovered_and_well_formed():
     assert "ALTER TABLE PHOTOS ADD COLUMN IF NOT EXISTS CAPTURE_WALL_TIME TEXT" in " ".join(
         code.split()
     )
+
+
+def test_migration_0005_embeddings_hnsw_is_discovered_and_well_formed():
+    found = dict(discover_migrations())
+    assert "0005_embeddings_hnsw" in found
+    assert list(found)[:5] == [
+        "0001_init",
+        "0002_three_track_sources",
+        "0003_hdr_recipes",
+        "0004_capture_wall_time",
+        "0005_embeddings_hnsw",
+    ]
+    raw = found["0005_embeddings_hnsw"].read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    sql = raw.decode("utf-8")
+    code = " ".join(ln.split("--", 1)[0] for ln in sql.splitlines())
+    upper = code.upper()
+    for word in ("BEGIN", "COMMIT", "ROLLBACK", "CONCURRENTLY"):
+        assert not re.search(rf"\b{word}\b", upper), word
+    normalized = " ".join(code.split())
+    assert "CREATE INDEX IF NOT EXISTS idx_embeddings_hnsw_siglip2_b16" in normalized
+    assert "ON embeddings USING hnsw ((vec::halfvec(768)) halfvec_cosine_ops)" in normalized
+    assert "WHERE model = 'siglip2_b16' AND dim = 768" in normalized
 
 
 def test_discover_migrations_sorted_by_number(three_migrations):
@@ -1001,6 +1025,54 @@ def test_lr_sync_repository_statements():
     assert lr.ack([]) == 0 and conn.ran("UPDATE lr_sync_queue SET synced_at") == []
     assert lr.ack([31, 32]) == 2
     assert conn.ran("UPDATE lr_sync_queue SET synced_at") == [([31, 32],)]
+
+
+def test_analysis_search_uses_hnsw_expression_for_siglip2_b16():
+    recorded: list[tuple[str, dict]] = []
+
+    class DictParamsCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=None):
+            recorded.append((" ".join(sql.split()), dict(params or {})))
+
+        def fetchall(self):
+            return [{"photo_id": 42, "score": 0.91}]
+
+    class DictParamsConn:
+        def cursor(self, row_factory=None):
+            assert row_factory is dict_row
+            return DictParamsCursor()
+
+    analysis = AnalysisRepository(DictParamsConn())
+
+    rows_hnsw = analysis.search("siglip2_b16", np.ones(768, np.float32), shoot="2025-05-17",
+                                category="portrait", tier="keep", limit=25)
+    assert rows_hnsw == [{"photo_id": 42, "score": 0.91}]
+    sql_hnsw, params_hnsw = recorded[-1]
+    assert "1 - ((e.vec::halfvec(768)) <=> %(q)s::halfvec(768)) AS score" in sql_hnsw
+    assert "WHERE e.model = 'siglip2_b16' AND e.dim = 768 AND NOT p.in_trash" in sql_hnsw
+    assert "ORDER BY (e.vec::halfvec(768)) <=> %(q)s::halfvec(768), e.photo_id" in sql_hnsw
+    assert "p.shoot = %(shoot)s::text" in sql_hnsw
+    assert "c.scene_category = %(cat)s::text" in sql_hnsw
+    assert "c.tier = %(tier)s::text" in sql_hnsw
+    assert params_hnsw["shoot"] == "2025-05-17"
+    assert params_hnsw["cat"] == "portrait"
+    assert params_hnsw["tier"] == "keep"
+    assert params_hnsw["limit"] == 25
+
+    rows_generic = analysis.search("custom_model", np.ones(8, np.float32))
+    assert rows_generic == [{"photo_id": 42, "score": 0.91}]
+    sql_generic, params_generic = recorded[-1]
+    assert "1 - (e.vec <=> %(q)s::halfvec) AS score" in sql_generic
+    assert "WHERE e.model = %(model)s AND e.dim = %(dim)s AND NOT p.in_trash" in sql_generic
+    assert "ORDER BY e.vec <=> %(q)s::halfvec, e.photo_id" in sql_generic
+    assert "::halfvec(768)" not in sql_generic
+    assert (params_generic["model"], params_generic["dim"]) == ("custom_model", 8)
 
 
 def test_public_exports_and_lazy_pool():

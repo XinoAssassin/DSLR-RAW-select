@@ -181,14 +181,17 @@ def test_dockerfile_cpu() -> None:
 def test_dockerignore_keeps_repo_root_context_small() -> None:
     path = REPO / ".dockerignore"
     assert path.is_file()
-    patterns = {line.strip().rstrip("/") for line in _read(path).splitlines()
-                if line.strip() and not line.lstrip().startswith("#")}
+    lines = [line.strip() for line in _read(path).splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    patterns = {line.rstrip("/") for line in lines}
     for pattern in ("web/node_modules", "web/dist", "backend/.venv", "backend/tests", ".git",
                     "Scripts", "Lib", "tools", "experiments"):
         assert pattern in patterns, pattern
     # what the build needs must not be ignored
     for needed in ("web", "web/src", "backend", "backend/src", "backend/uv.lock"):
         assert needed not in patterns, needed
+    assert "!web/public/**" in lines
+    assert lines.index("!web/public/**") > lines.index("**/*.PNG")
 
 
 def test_dockerfile_cpu_excludes_all_torch_cuda_wheels() -> None:

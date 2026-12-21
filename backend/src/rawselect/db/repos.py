@@ -944,17 +944,29 @@ class AnalysisRepository(_Repo):
         """[{photo_id, score}] by cosine similarity (1 - pgvector's <=> distance), best first,
         over photos in the library; category and tier filter on cull_results."""
         dim, literal = halfvec_literal(query_vec)
+        params: dict[str, Any] = {
+            "q": literal, "shoot": shoot, "cat": category, "tier": tier,
+            "limit": max(0, int(limit)),
+        }
+        if model == "siglip2_b16" and dim == 768:
+            # Match idx_embeddings_hnsw_siglip2_b16's cast expression and literal predicate so
+            # PostgreSQL's planner uses the partial HNSW index instead of a sequential scan.
+            dist = "(e.vec::halfvec(768)) <=> %(q)s::halfvec(768)"
+            model_pred = "e.model = 'siglip2_b16' AND e.dim = 768"
+        else:
+            dist = "e.vec <=> %(q)s::halfvec"
+            model_pred = "e.model = %(model)s AND e.dim = %(dim)s"
+            params.update(model=model, dim=dim)
         return self._all(
-            f"""SELECT e.photo_id, 1 - (e.vec <=> %(q)s::halfvec) AS score
+            f"""SELECT e.photo_id, 1 - ({dist}) AS score
                FROM embeddings e
                JOIN photos p ON p.id = e.photo_id
                LEFT JOIN cull_results c ON c.photo_id = e.photo_id
-               WHERE e.model = %(model)s AND e.dim = %(dim)s AND NOT p.in_trash
+               WHERE {model_pred} AND NOT p.in_trash
                  AND {_HAS_PRESENT_PIXEL}
                  AND (%(shoot)s::text IS NULL OR p.shoot = %(shoot)s::text)
                  AND (%(cat)s::text IS NULL OR c.scene_category = %(cat)s::text)
                  AND (%(tier)s::text IS NULL OR c.tier = %(tier)s::text)
-               ORDER BY e.vec <=> %(q)s::halfvec, e.photo_id
+               ORDER BY {dist}, e.photo_id
                LIMIT %(limit)s""",
-            {"q": literal, "model": model, "dim": dim, "shoot": shoot, "cat": category,
-             "tier": tier, "limit": max(0, int(limit))})
+            params)

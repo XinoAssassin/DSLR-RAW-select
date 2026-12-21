@@ -43,3 +43,4 @@ web/dist/
 **/*.DNG
 **/*.JPG
 **/*.PNG
+!web/public/**
