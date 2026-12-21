@@ -257,14 +257,18 @@ def _pooled(out: Any) -> Any:
 
 
 class HfSiglip2Backend:
-    """transformers SigLIP 2, fp16 on CUDA (fp32 on CPU). Images go through the model's own image
-    processor on the decoded tensors, text is lowercased and padded to 64 tokens: M1-C's path."""
+    """transformers SigLIP 2, bf16 on Ampere+ CUDA (fp32 otherwise; fp16 overflows >65504 to NaN
+    in SigLIP 2's text encoder). Images go through the model's own image processor on the decoded
+    tensors, text is lowercased and padded to 64 tokens: M1-C's path."""
 
     def __init__(self, device: str) -> None:
         import torch
         from transformers import AutoModel, AutoProcessor
         self.device = device
-        self.dtype = torch.float16 if device.startswith("cuda") else torch.float32
+        if device.startswith("cuda") and torch.cuda.is_bf16_supported():
+            self.dtype = torch.bfloat16
+        else:
+            self.dtype = torch.float32
         self.model = AutoModel.from_pretrained(SIGLIP2_HF_NAME, dtype=self.dtype)
         self.model = self.model.to(device).eval()
         self.proc = AutoProcessor.from_pretrained(SIGLIP2_HF_NAME)
