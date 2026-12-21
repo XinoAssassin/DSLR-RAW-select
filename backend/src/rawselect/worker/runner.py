@@ -59,7 +59,7 @@ import numpy as np
 from PIL import Image
 
 from ..common.config import Settings
-from ..common.hardware import resolve_worker_profile, trim_process_memory
+from ..common.hardware import advise_dontneed_fd, resolve_worker_profile, trim_process_memory
 from ..common.paths import normalize_rel_dir, resolve_media_file
 from ..common.types import PreviewColorSpace, PreviewSourceKind
 from ..db.repos import (
@@ -270,6 +270,7 @@ class SequentialRawPrefetcher[T]:
                 try:
                     with open(self._path_of(item), "rb") as fh:
                         data = fh.read()
+                        advise_dontneed_fd(fh.fileno())
                     self.bytes_read += len(data)
                 except Exception as e:      # vanished, unreadable: the consumer records it
                     data = e
