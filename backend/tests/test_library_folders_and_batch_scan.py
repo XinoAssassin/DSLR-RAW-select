@@ -698,3 +698,21 @@ def test_list_jobs_surfaces_running_and_queued_ahead_of_history_for_large_batche
         terminal_slice = fetched[19:]
         assert all(j["status"] in ("done", "cancelled", "failed") for j in terminal_slice)
         assert [j["id"] for j in terminal_slice] == list(reversed(job_ids[34:45]))
+
+
+def test_cancelled_job_cannot_be_resurrected_by_toctou_start(
+    settings: Settings, store: InMemoryM0Store, broker: InMemoryJobBroker
+):
+    """If cancel_job wins right before run_scan_job tries to transition queued -> running,
+    update_job_progress refuses to overwrite 'cancelled' and run_scan_job exits cleanly."""
+    _write_raw(settings.media_root / "2025/2025-05-17/A1.ARW", seed=1)
+    job = store.create_job("scan", "2025/2025-05-17", mode="ingest_only")
+    store.cancel_job(job["id"])
+    assert store.update_job_progress(job["id"], status="running") is False
+    assert store.get_job(job["id"])["status"] == "cancelled"
+
+    with IngestAndCacheJobRunner(settings, store, broker, exif_pool=_FakeExif()) as runner:
+        summary = runner.run_scan_job(job["id"], "2025/2025-05-17", mode="ingest_only")
+    assert summary["status"] == "cancelled"
+    assert store.get_job(job["id"])["status"] == "cancelled"
+    assert store.list_photos() == []

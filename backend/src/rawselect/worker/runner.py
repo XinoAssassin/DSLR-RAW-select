@@ -542,8 +542,13 @@ class IngestAndCacheJobRunner:
             check_job_mode(mode)
             target = normalize_rel_dir(target_rel_dir or "")
             summary["target_dir"] = target or None
-            self.store.update_job_progress(job_id, status="running", stage_current="scan",
-                                           done_count=0, total_count=0)
+            if not self.store.update_job_progress(job_id, status="running", stage_current="scan",
+                                                  done_count=0, total_count=0):
+                cur = self.store.get_job(job_id)
+                if cur is not None and cur["status"] == "cancelled":
+                    log.info("job %s was cancelled right before scan started", job_id)
+                    summary["status"] = "cancelled"
+                    return summary
             progress("scan", 0, 0, force=True, message=f"scanning {target or '/'} ({mode})")
 
             groups = scan_directory(Path(self.settings.media_root), target or None,
@@ -624,8 +629,14 @@ class IngestAndCacheJobRunner:
                 raise ValueError(f"quality must be 1..100, got {q}")
             ids = list(dict.fromkeys(int(p) for p in photo_ids))
             n = summary["photos"] = len(ids)
-            self.store.update_job_progress(job_id, status="running", stage_current="hdr_export",
-                                           done_count=0, total_count=n)
+            if not self.store.update_job_progress(job_id, status="running",
+                                                  stage_current="hdr_export",
+                                                  done_count=0, total_count=n):
+                cur = self.store.get_job(job_id)
+                if cur is not None and cur["status"] == "cancelled":
+                    log.info("job %s was cancelled right before hdr_export started", job_id)
+                    summary["status"] = "cancelled"
+                    return summary
             progress("hdr_export", 0, n, force=True, message=f"exporting {n} HDR JPEG(s)")
             for i, pid in enumerate(ids):
                 try:

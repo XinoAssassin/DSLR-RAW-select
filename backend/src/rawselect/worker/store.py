@@ -317,7 +317,7 @@ class M0Store(Protocol):
     def list_jobs(self, limit: int = 50, *, status: str | None = None) -> list[dict]: ...
     def update_job_progress(self, job_id: Any, *, status: str | None = None,
                             stage_current: str | None = None, done_count: int | None = None,
-                            total_count: int | None = None, error: str | None = None) -> None: ...
+                            total_count: int | None = None, error: str | None = None) -> bool: ...
     def cancel_job(self, job_id: Any) -> dict: ...
     def cancel_queued_jobs(self) -> list[str]: ...
 
@@ -513,13 +513,13 @@ class PostgresM0Store:
 
     def update_job_progress(self, job_id: Any, *, status: str | None = None,
                             stage_current: str | None = None, done_count: int | None = None,
-                            total_count: int | None = None, error: str | None = None) -> None:
+                            total_count: int | None = None, error: str | None = None) -> bool:
         jid = _as_uuid(job_id)
         if jid is None:
-            return
+            return False
         st = normalize_job_status(status) if status is not None else None
         with self._pool.connection() as conn:
-            _q_exec(conn, """
+            return _q_exec(conn, """
                 UPDATE jobs SET status = COALESCE(%(st)s::text, status),
                     stage_current = COALESCE(%(stage)s::text, stage_current),
                     done_count = COALESCE(%(done)s::int, done_count),
@@ -530,9 +530,9 @@ class PostgresM0Store:
                     finished_at = CASE WHEN %(st)s::text = ANY(%(terminal)s::text[]) THEN now()
                                        WHEN %(st)s::text = 'running' THEN NULL
                                        ELSE finished_at END
-                WHERE id = %(id)s""",
+                WHERE id = %(id)s AND status <> 'cancelled'""",
                 {"st": st, "stage": stage_current, "done": done_count, "total": total_count,
-                 "error": error, "terminal": sorted(TERMINAL_JOB_STATUSES), "id": jid})
+                 "error": error, "terminal": sorted(TERMINAL_JOB_STATUSES), "id": jid}) > 0
 
     # -- photos and ingest -------------------------------------------------------
 
@@ -1036,13 +1036,13 @@ class InMemoryM0Store:
 
     def update_job_progress(self, job_id: Any, *, status: str | None = None,
                             stage_current: str | None = None, done_count: int | None = None,
-                            total_count: int | None = None, error: str | None = None) -> None:
+                            total_count: int | None = None, error: str | None = None) -> bool:
         jid = _as_uuid(job_id)
         st = normalize_job_status(status) if status is not None else None
         with self._lock:
             row = self._jobs.get(str(jid)) if jid else None
-            if row is None:
-                return
+            if row is None or row["status"] == JobStatus.CANCELLED.value:
+                return False
             for key, val in (("status", st), ("stage_current", stage_current),
                              ("done_count", done_count), ("total_count", total_count),
                              ("error", error)):
@@ -1053,6 +1053,7 @@ class InMemoryM0Store:
                 row["finished_at"] = None
             elif st in TERMINAL_JOB_STATUSES:
                 row["finished_at"] = _now()
+            return True
 
     # -- photos and ingest -------------------------------------------------------
 

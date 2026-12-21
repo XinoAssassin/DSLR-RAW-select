@@ -3,7 +3,7 @@
  * EXIF and face diagnostics, and its files with the companion cleanup.
  */
 import { Check, CircleDashed, Sparkles, Star, Trash2, TriangleAlert, X } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { photoFocusCropUrl } from "../api/client";
 import {
@@ -97,13 +97,18 @@ function fileExt(f: PhotoFile): string {
 function FocusCropLoupe({ photo, peaking, onOpen }: { photo: PhotoView; peaking: PeakingConfig; onOpen: () => void }) {
   const imgRef = useRef<HTMLImageElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const src = photo.focus_crop_key ? photoFocusCropUrl(photo.id, photo.focus_crop_key) : null;
+  const loaded = src !== null && loadedSrc === src;
+  const failed = src !== null && failedSrc === src;
 
-  useEffect(() => {
-    setLoaded(false);
-    setFailed(false);
+  // an image served from the browser cache can be complete before its load event is handled
+  useLayoutEffect(() => {
+    const img = imgRef.current;
+    if (src !== null && img && img.complete && img.naturalWidth > 0) {
+      setLoadedSrc(src);
+    }
   }, [src]);
 
   const { enabled, color, sensitivity, opacity } = peaking;
@@ -140,8 +145,8 @@ function FocusCropLoupe({ photo, peaking, onOpen }: { photo: PhotoView; peaking:
         alt={`${photo.stem} 焦点切片`}
         decoding="async"
         draggable={false}
-        onLoad={() => setLoaded(true)}
-        onError={() => setFailed(true)}
+        onLoad={() => setLoadedSrc(src)}
+        onError={() => setFailedSrc(src)}
         className="max-h-full max-w-full object-contain"
       />
       <canvas

@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactElement } from "react";
+import { useEffect, type ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "../../api/client";
@@ -8,6 +8,7 @@ import { renderPeakingOverlay, type PeakingConfig } from "../../lib/focusPeaking
 import { DarkroomProvider, useDarkroom } from "../../state/useDarkroomStore";
 import { CompareView } from "../CompareView";
 import { Filmstrip } from "../Filmstrip";
+import { InspectorPanel } from "../InspectorPanel";
 import { LoupeView } from "../LoupeView";
 import { PeakingImage } from "../PeakingImage";
 import { VirtualGrid } from "../VirtualGrid";
@@ -493,5 +494,61 @@ describe("Filmstrip", () => {
     expect(third).toHaveAttribute("aria-current", "true");
     expect(third).toHaveClass("border-active-ring");
     expect(first).not.toHaveAttribute("aria-current");
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+function PeakingInspectorHarness() {
+  const { peaking, togglePeaking } = useDarkroom();
+  useEffect(() => {
+    if (!peaking.enabled) togglePeaking();
+  }, [peaking.enabled, togglePeaking]);
+  if (!peaking.enabled) return null;
+  return (
+    <>
+      <InspectorPanel />
+      <Filmstrip />
+    </>
+  );
+}
+
+describe("InspectorPanel", () => {
+  const photos = [makePhoto(1), makePhoto(2)];
+
+  beforeEach(() => setPhotos(photos));
+
+  it("renders focus peaking immediately for synchronously cached focus-crop images and across photo switches", async () => {
+    const completeSpy = vi.spyOn(HTMLImageElement.prototype, "complete", "get").mockReturnValue(true);
+    const widthSpy = vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(768);
+    try {
+      await renderInStore(<PeakingInspectorHarness />, 2);
+
+      const cropBtn = await screen.findByTestId("inspector-focus-crop");
+      const img1 = within(cropBtn).getByRole("img", { name: "DSC01001 焦点切片" });
+      expect(img1.getAttribute("src")).toMatch(/^\/api\/v1\/photos\/1\/focus-crop\?k=/);
+      expect(renderPeakingOverlay).toHaveBeenCalledWith(img1, screen.getByTestId("inspector-peaking-canvas"), {
+        color: "red",
+        sensitivity: 55,
+        opacity: 0.92,
+      });
+
+      vi.mocked(renderPeakingOverlay).mockClear();
+      fireEvent.click(screen.getByTestId("filmstrip-thumb-2"));
+      await waitFor(() => expect(probe().dataset.active).toBe("2"));
+
+      const img2 = within(screen.getByTestId("inspector-focus-crop")).getByRole("img", {
+        name: "DSC01002 焦点切片",
+      });
+      expect(img2.getAttribute("src")).toMatch(/^\/api\/v1\/photos\/2\/focus-crop\?k=/);
+      expect(renderPeakingOverlay).toHaveBeenCalledWith(img2, screen.getByTestId("inspector-peaking-canvas"), {
+        color: "red",
+        sensitivity: 55,
+        opacity: 0.92,
+      });
+    } finally {
+      completeSpy.mockRestore();
+      widthSpy.mockRestore();
+    }
   });
 });
