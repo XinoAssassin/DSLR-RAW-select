@@ -1,5 +1,7 @@
 # DSLR RAW Screening Assistant — Handover Document
 
+> **Production engine note (2026-12): the production service stack (`rawselect` in `backend/`, Darkroom Web SPA in `web/`, Lightroom Classic bridge in `lrplugin/`, and TrueNAS containers in `deploy/truenas/`) is documented in [`docs/architecture.md`](docs/architecture.md) and [`docs/hdr-export-plan.md`](docs/hdr-export-plan.md).** The empirical measurements and findings below remain the foundational benchmark record; `tools/` is kept frozen as the local research reference.
+>
 > **Status (2026-10-14): pipeline built in `tools/`; the working tool is `cull.py` + `category.py` + `viewer.py` (rapid screening, per-category rules). The learned taste ranker is shelved — see §7 and §8.**
 > This document records everything measured so far so work can continue without re-running experiments.
 >

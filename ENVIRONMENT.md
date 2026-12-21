@@ -1,5 +1,7 @@
 # Environment — verified working on this machine
 
+> **Production `rawselect` stack (`backend/` + `web/`):** uses `backend/pyproject.toml` (`uv.lock`, `backend/.venv` locally, or `backend/Dockerfile.cpu` & `backend/Dockerfile.ml` in containers) — see [`docs/architecture.md`](docs/architecture.md) and [`README.md`](README.md). The root venv below is for the local research scripts in `tools/` and `experiments/`.
+
 Recorded at the end of the exploratory session. Versions below were confirmed installed and
 importable; `torch` was confirmed to actually run a CUDA matmul on the RTX 5080.
 
