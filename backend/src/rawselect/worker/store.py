@@ -1418,12 +1418,17 @@ class InMemoryM0Store:
 
     def list_cull_frames(self, shoot: str) -> list[dict]:
         cols = ("id", "capture_epoch", "raw_health", "diagnostic_source_kind", "tone_family")
+        exif_cols = ("exposure_bias", "shutter_s", "f_number", "iso")
         with self._lock:
             ps = [self._photos[pid] for pid in self._shoot_ids(shoot)
                   if not self._photos[pid]["in_trash"] and self._has_present_pixel(pid)]
             ps.sort(key=lambda p: (p["capture_epoch"] is None, p["capture_epoch"] or 0.0,
                                    p["id"]))
-            return [{c: p[c] for c in cols} for p in ps]
+            out = []
+            for p in ps:
+                ex = self._exif.get(p["id"]) or {}
+                out.append({**{c: p[c] for c in cols}, **{c: ex.get(c) for c in exif_cols}})
+            return out
 
     def get_shoot_opts(self, shoot: str) -> dict[str, str]:
         with self._lock:

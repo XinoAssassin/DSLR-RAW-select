@@ -657,3 +657,52 @@ def test_store_m2_round_trip_and_backend_guard():
     assert store.search_by_embedding("m", [1.0, 0.0]) == []      # other width: no match
     with pytest.raises(ValueError):
         store.create_job("scan", None, mode="fast")
+
+
+def test_recull_preserves_aeb_bracket_via_stored_exif():
+    from rawselect.common import FileKind
+    from rawselect.ingest import LogicalPhotoGroup, ScannedFile
+
+    store = InMemoryM0Store()
+    shoot = "2026-10-19"
+    spec = [
+        ("aeb_lo", -2.0, 35.0, 0.62, 0.65, T0),
+        ("aeb_mid", 0.0, 120.0, 0.88, 0.85, T0 + 0.3),
+        ("aeb_hi", 2.0, 225.0, 0.65, 0.68, T0 + 0.6),
+    ]
+    pids: list[int] = []
+    for i, (stem, ev, mean_v, topiq, arniqa, epoch) in enumerate(spec):
+        group = LogicalPhotoGroup(shoot=shoot, rel_dir=f"2026/{shoot}", stem=stem)
+        group.raw_files.append(
+            ScannedFile(f"2026/{shoot}", stem, "arw", f"2026/{shoot}/{stem}.ARW",
+                        Path(f"/m/2026/{shoot}/{stem}.ARW"), FileKind.RAW_NATIVE, 100, epoch))
+        pid, _ = store.reconcile_scanned_group(group)
+        pids.append(pid)
+        store.save_exif(pid, ExtractedExif(
+            colorspace=PreviewColorSpace.SRGB, capture_epoch=epoch,
+            exposure_bias=ev, shutter_s=1 / 250, f_number=2.8, iso=100))
+        store.save_photo_tracks(pid, raw_health="ok", diagnostic_source_kind="libraw_half",
+                                tone_family="camera_arw")
+        store.save_embeddings("dinov2_s", "1", "cpu_cv2", 3,
+                              [(pid, [1.0, 0.01 * i, 0.0])])
+        store.save_quality_metrics(pid, {
+            "frame_cat": "portrait", "mean_prev": mean_v,
+            "topiq_crop": topiq, "arniqa_crop": arniqa,
+            "liqe_score": 4.0, "subject_mask_sharpness": 6.0,
+            "directional_anisotropy": 0.2})
+        f = face(i + 1, eye=6.0, blink=0.1)
+        f.preview_face_mean = mean_v
+        f.inner_clip_hi = 0.0
+        store.save_faces(pid, [f])
+
+    cull_rows = store.list_cull_frames(shoot)
+    assert [r["exposure_bias"] for r in cull_rows] == [-2.0, 0.0, 2.0]
+    assert all(r["shutter_s"] == pytest.approx(1 / 250) and r["f_number"] == 2.8
+               and r["iso"] == 100 for r in cull_rows)
+
+    decisions = recull_shoot(store, shoot)
+    assert len(decisions) == 3
+    for d in decisions:
+        assert d.tier is CullTier.KEEP and not d.deletable
+        assert "exposure_off" not in d.reasons
+        assert "worse_in_group" not in d.reasons

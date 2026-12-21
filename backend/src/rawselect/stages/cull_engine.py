@@ -41,6 +41,11 @@ FACE_MIN_WIDTH = 0.047
 FACE_CORR, FACE_POS, FACE_SIZE_LO, FACE_SIZE_HI = 0.60, 0.10, 0.75, 1.33
 
 EYE_HARD, EYE_SOFT, EYE_TOPIQ_GAP = 0.30, 0.45, 0.12
+EYE_OUTLIER_MIN_FRAMES = 4
+EYE_OUTLIER_JUMP = math.log(2.0)   # top frame > 2x linear variance above 2nd-highest
+EYE_OUTLIER_CAP = math.log(1.35)
+EYE_EXTREME = 0.18
+EYE_TOPIQ_NEAR_BEST = 0.03
 BLUR_TOPIQ_HARD, BLUR_RATIO_HARD = 0.18, 0.22
 BLUR_TOPIQ_SOFT, BLUR_RATIO_SOFT = 0.11, 0.35
 SOLO_ARNIQA_HARD, SOLO_TOPIQ_HARD, SOLO_LIQE_HARD = 0.32, 0.30, 1.8
@@ -52,6 +57,9 @@ BLUR_RATIO_TOPIQ_CONFIRM = 0.05   # raw crop Laplacian drop needs TOPIQ confirma
 
 BLINK_CLOSED, BLINK_OPEN, BLINK_SOLO = 0.60, 0.30, 0.80
 EXPO_BOTH, EXPO_ONE, FACE_CLIP = 0.7, 1.0, 0.10
+AEB_GAP_S = 4.0
+AEB_MIN_BIAS_EV = 0.5
+AEB_MANUAL_SHUTTER_STOPS = 0.8
 
 DUP_GAP = 0.15
 STAR_CUTS = ((0.90, 5), (0.65, 4), (0.30, 3))   # quality percentile -> stars; below -> 2
@@ -78,6 +86,10 @@ class CullFrameInput:
     directional_anisotropy: float | None = None
     safe_shutter_ratio: float | None = None
     mean_prev: float | None = None
+    exposure_bias: float | None = None
+    shutter_s: float | None = None
+    f_number: float | None = None
+    iso: int | None = None
 
 
 @dataclass(slots=True)
@@ -239,12 +251,22 @@ def _focus_flags(f: CullFrameInput, sibs: list[CullFrameInput]) -> list[tuple[st
         matched = [(o, m) for o in sibs if (m := _matched_face(face, o)) is not None
                    and m.eye_sharpness_min is not None]
         if matched:
-            best = max(m.eye_sharpness_min for _, m in matched)
+            all_eyes = sorted([face.eye_sharpness_min,
+                               *(m.eye_sharpness_min for _, m in matched)])
+            if len(all_eyes) >= EYE_OUTLIER_MIN_FRAMES \
+                    and all_eyes[-1] - all_eyes[-2] > EYE_OUTLIER_JUMP:
+                best = min(max(m.eye_sharpness_min for _, m in matched),
+                           all_eyes[-2] + EYE_OUTLIER_CAP)
+            else:
+                best = max(m.eye_sharpness_min for _, m in matched)
             ratio = math.exp(face.eye_sharpness_min - best)
             tops = [o.topiq_crop for o, _ in matched if o.topiq_crop is not None]
             topiq_gap = (f.topiq_crop is not None and tops
                          and f.topiq_crop <= max(tops) - EYE_TOPIQ_GAP)
-            if ratio <= EYE_HARD or (ratio <= EYE_SOFT and topiq_gap):
+            topiq_near_best = bool(f.topiq_crop is not None and tops
+                                   and f.topiq_crop >= max(tops) - EYE_TOPIQ_NEAR_BEST)
+            if ratio <= EYE_EXTREME or (ratio <= EYE_HARD and not topiq_near_best) \
+                    or (ratio <= EYE_SOFT and topiq_gap):
                 out.append(("hard", tag))
             elif ratio <= EYE_SOFT:
                 out.append(("suspect", tag))
@@ -318,6 +340,54 @@ def _exposure_flags(f: CullFrameInput, sibs: list[CullFrameInput]) -> list[tuple
     return out
 
 
+def _is_aeb_step(a: CullFrameInput, b: CullFrameInput, cos_ab: float | None) -> bool:
+    """Two frames of the same shot taken within AEB_GAP_S with an intentional exposure step
+    (camera AEB exposure_bias change, or manual-mode shutter bracketing at fixed f/ISO)."""
+    if (a is b or a.raw_health == "corrupt_raw" or b.raw_health == "corrupt_raw"
+            or a.capture_epoch is None or b.capture_epoch is None
+            or abs(a.capture_epoch - b.capture_epoch) > AEB_GAP_S):
+        return False
+    if cos_ab is not None and cos_ab < SAME_SHOT:
+        return False
+    if (a.exposure_bias is not None and b.exposure_bias is not None
+            and abs(a.exposure_bias - b.exposure_bias) >= AEB_MIN_BIAS_EV):
+        return True
+    return bool(
+        (a.exposure_bias or 0.0) == (b.exposure_bias or 0.0)
+        and cos_ab is not None and cos_ab >= DUP_SIM
+        and a.shutter_s is not None and b.shutter_s is not None
+        and a.shutter_s > 0 and b.shutter_s > 0
+        and (a.f_number is not None or a.iso is not None)
+        and a.f_number == b.f_number and a.iso == b.iso
+        and abs(math.log2(a.shutter_s / b.shutter_s)) >= AEB_MANUAL_SHUTTER_STOPS
+    )
+
+
+def _aeb_frame_ids(scene: list[CullFrameInput],
+                   emb: dict[int, np.ndarray | None]) -> set[int]:
+    aeb: set[int] = set()
+    for i, a in enumerate(scene):
+        for b in scene[i + 1:]:
+            if _is_aeb_step(a, b, _cos(emb[a.photo_id], emb[b.photo_id])):
+                aeb.add(a.photo_id)
+                aeb.add(b.photo_id)
+    return aeb
+
+
+def _differs_in_aeb_exposure(a: CullFrameInput, b: CullFrameInput,
+                             aeb_ids: set[int]) -> bool:
+    if a.photo_id not in aeb_ids or b.photo_id not in aeb_ids:
+        return False
+    if (a.exposure_bias is not None and b.exposure_bias is not None
+            and abs(a.exposure_bias - b.exposure_bias) >= AEB_MIN_BIAS_EV):
+        return True
+    return bool(
+        a.shutter_s is not None and b.shutter_s is not None
+        and a.shutter_s > 0 and b.shutter_s > 0
+        and abs(math.log2(a.shutter_s / b.shutter_s)) >= AEB_MANUAL_SHUTTER_STOPS
+    )
+
+
 # --------------------------------------------------------------------------- engine
 
 def cull_shoot(frames: list[CullFrameInput], *, ignore_eyes: bool = False
@@ -331,6 +401,7 @@ def cull_shoot(frames: list[CullFrameInput], *, ignore_eyes: bool = False
     for scene in build_scenes(frames, emb):
         sid = f"scene-{scene[0].photo_id}"
         cat, manual = scene_category(scene)
+        aeb_ids = _aeb_frame_ids(scene, emb)
 
         def same_shot(f: CullFrameInput, o: CullFrameInput) -> bool:
             c = _cos(emb[f.photo_id], emb[o.photo_id])
@@ -345,14 +416,18 @@ def cull_shoot(frames: list[CullFrameInput], *, ignore_eyes: bool = False
                 continue
             if _has_diag(f):
                 sibs = [o for o in scene if same_shot(f, o) and _has_diag(o)
-                        and o.diagnostic_source_kind == f.diagnostic_source_kind]
+                        and o.diagnostic_source_kind == f.diagnostic_source_kind
+                        and not _differs_in_aeb_exposure(f, o, aeb_ids)]
                 reasons += _focus_flags(f, sibs)
             if cat == "portrait":
                 if not ignore_eyes:
                     reasons += _eye_flags(f, scene)
-                tone_sibs = [o for o in scene if same_shot(f, o) and o.raw_health != "corrupt_raw"
-                             and f.tone_family is not None and o.tone_family == f.tone_family]
-                reasons += _exposure_flags(f, tone_sibs)
+                if f.photo_id not in aeb_ids:
+                    tone_sibs = [o for o in scene if same_shot(f, o)
+                                 and o.raw_health != "corrupt_raw"
+                                 and f.tone_family is not None
+                                 and o.tone_family == f.tone_family]
+                    reasons += _exposure_flags(f, tone_sibs)
             skipped = None
             if f.raw_health == "unsupported_raw":
                 skipped = "diagnostic_skipped_unsupported"
@@ -374,17 +449,19 @@ def cull_shoot(frames: list[CullFrameInput], *, ignore_eyes: bool = False
                 f.photo_id, sid, cat, manual, None, tier, deletable, stars, q, names)
 
         if cat == "portrait":
-            _group_scene(scene, emb, decisions, quality)
+            _group_scene(scene, emb, decisions, quality, aeb_ids)
 
     return [decisions[f.photo_id] for f in frames]
 
 
 def _group_scene(scene: list[CullFrameInput], emb: dict[int, np.ndarray | None],
-                 decisions: dict[int, CullFrameDecision], quality: dict[int, float]) -> None:
+                 decisions: dict[int, CullFrameDecision], quality: dict[int, float],
+                 aeb_ids: set[int] | None = None) -> None:
     """Near-duplicate groups among surviving portrait frames (connected at cos >= DUP_SIM).
     Best member keeps 4-5 stars; members DUP_GAP or more below it become reject_dup; closer
     near-ties stay keep for the user, one star below the best (min 2). The crop scores behind
     the quality differ by diagnostic source, so reject_dup also needs the best's source."""
+    aeb = aeb_ids or set()
     keep = [f for f in scene if decisions[f.photo_id].tier is CullTier.KEEP
             and emb[f.photo_id] is not None and _has_diag(f)]
     seen: set[int] = set()
@@ -412,7 +489,8 @@ def _group_scene(scene: list[CullFrameInput], emb: dict[int, np.ndarray | None],
             if c is best:
                 d.stars = best_stars
             elif qb - quality[c.photo_id] >= DUP_GAP \
-                    and c.diagnostic_source_kind == best.diagnostic_source_kind:
+                    and c.diagnostic_source_kind == best.diagnostic_source_kind \
+                    and not _differs_in_aeb_exposure(c, best, aeb):
                 d.tier, d.deletable, d.stars = CullTier.REJECT_DUP, True, 1
                 d.reasons = ["worse_in_group"]
             else:

@@ -899,8 +899,11 @@ class AnalysisRepository(_Repo):
     def cull_frames(self, shoot: str) -> list[dict[str, Any]]:
         """What the cull engine needs from photos, for the shoot's photos in the library."""
         return self._all(
-            f"""SELECT p.id, p.capture_epoch, p.raw_health, p.diagnostic_source_kind, p.tone_family
-               FROM photos p WHERE p.shoot = %s AND NOT p.in_trash AND {_HAS_PRESENT_PIXEL}
+            f"""SELECT p.id, p.capture_epoch, p.raw_health, p.diagnostic_source_kind,
+                       p.tone_family, ex.exposure_bias, ex.shutter_s, ex.f_number, ex.iso
+               FROM photos p
+               LEFT JOIN exif_meta ex ON ex.photo_id = p.id
+               WHERE p.shoot = %s AND NOT p.in_trash AND {_HAS_PRESENT_PIXEL}
                ORDER BY p.capture_epoch NULLS LAST, p.id""", (shoot,))
 
     # -- shoot_opts ------------------------------------------------------------------------

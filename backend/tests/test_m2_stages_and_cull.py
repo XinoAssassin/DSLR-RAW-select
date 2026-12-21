@@ -353,6 +353,94 @@ def test_soft_eye_ratio_is_review_suspect():
     assert d.reasons == ["misfocus_subject"]
 
 
+def test_single_frame_eye_sharpness_outlier_does_not_mass_reject_sharp_burst():
+    # (a) 6-frame portrait burst where 1 frame has a specular eye-patch spike (5.58)
+    # and 5 crisp frames sit at 4.32..4.37 with matching topiq_crop=0.78: none of the
+    # 5 crisp frames may be flagged misfocus_subject or REJECT_HARD.
+    burst = [
+        frame(1, 0.0, 0, faces=[face(eye=5.58)], topiq_crop=0.79, subject_mask_sharpness=5.6),
+        frame(2, 0.2, 2, faces=[face(eye=4.32)], topiq_crop=0.78, subject_mask_sharpness=5.5),
+        frame(3, 0.4, 4, faces=[face(eye=4.34)], topiq_crop=0.78, subject_mask_sharpness=5.5),
+        frame(4, 0.6, 6, faces=[face(eye=4.35)], topiq_crop=0.78, subject_mask_sharpness=5.5),
+        frame(5, 0.8, 8, faces=[face(eye=4.36)], topiq_crop=0.78, subject_mask_sharpness=5.5),
+        frame(6, 1.0, 10, faces=[face(eye=4.37)], topiq_crop=0.78, subject_mask_sharpness=5.5),
+    ]
+    d = by_id(cull_shoot(burst))
+    for pid in range(2, 7):
+        assert "misfocus_subject" not in d[pid].reasons
+        assert d[pid].tier is not CullTier.REJECT_HARD
+
+    # (b) 3-frame burst where a borderline ratio (~0.28) has topiq_crop within 0.02 of best:
+    # downgraded to REVIEW_SUSPECT (not deletable), whereas genuine misfocus stays REJECT_HARD.
+    borderline = [
+        frame(1, 0.0, 0, faces=[face(eye=6.0)], topiq_crop=0.80),
+        frame(2, 0.5, 5, faces=[face(eye=6.0 + math.log(0.28))], topiq_crop=0.78),
+        frame(3, 1.0, 10, faces=[face(eye=6.0)], topiq_crop=0.79),
+    ]
+    d = by_id(cull_shoot(borderline))
+    assert d[2].tier is CullTier.REVIEW_SUSPECT and not d[2].deletable
+    assert d[2].reasons == ["misfocus_subject"]
+
+    genuine = [
+        frame(1, 0.0, 0, faces=[face(eye=6.0)], topiq_crop=0.80),
+        frame(2, 0.5, 5, faces=[face(eye=4.0)], topiq_crop=0.70),
+        frame(3, 1.0, 10, faces=[face(eye=6.0)], topiq_crop=0.79),
+    ]
+    d = by_id(cull_shoot(genuine))
+    assert d[2].tier is CullTier.REJECT_HARD and d[2].deletable
+    assert d[2].reasons == ["misfocus_subject"]
+
+
+def test_aeb_exposure_bracket_protected_from_exposure_off_and_reject_dup():
+    # (a) 3-frame portrait AEB bracket (-2, 0, +2 EV): all 3 stay KEEP (not deletable,
+    # no exposure_off, no worse_in_group).
+    aeb = [
+        frame(1, 0.0, 0, faces=[face(mean=35.0)], mean_prev=35.0,
+              topiq_crop=0.62, arniqa_crop=0.65, exposure_bias=-2.0),
+        frame(2, 0.3, 1, faces=[face(mean=120.0)], mean_prev=120.0,
+              topiq_crop=0.88, arniqa_crop=0.85, exposure_bias=0.0),
+        frame(3, 0.6, 2, faces=[face(mean=225.0)], mean_prev=225.0,
+              topiq_crop=0.65, arniqa_crop=0.68, exposure_bias=2.0),
+    ]
+    d = by_id(cull_shoot(aeb))
+    for pid in (1, 2, 3):
+        assert d[pid].tier is CullTier.KEEP and not d[pid].deletable
+        assert "exposure_off" not in d[pid].reasons
+        assert "worse_in_group" not in d[pid].reasons
+
+    # (b) 3-frame manual-mode shutter bracket (fixed f/4, ISO 100, bias 0 EV): all 3 stay KEEP.
+    manual_aeb = [
+        frame(1, 0.0, 0, faces=[face(mean=35.0)], mean_prev=35.0,
+              topiq_crop=0.62, arniqa_crop=0.65,
+              exposure_bias=0.0, f_number=4.0, iso=100, shutter_s=1 / 500),
+        frame(2, 0.4, 1, faces=[face(mean=120.0)], mean_prev=120.0,
+              topiq_crop=0.88, arniqa_crop=0.85,
+              exposure_bias=0.0, f_number=4.0, iso=100, shutter_s=1 / 125),
+        frame(3, 0.8, 2, faces=[face(mean=225.0)], mean_prev=225.0,
+              topiq_crop=0.65, arniqa_crop=0.68,
+              exposure_bias=0.0, f_number=4.0, iso=100, shutter_s=1 / 30),
+    ]
+    d = by_id(cull_shoot(manual_aeb))
+    for pid in (1, 2, 3):
+        assert d[pid].tier is CullTier.KEEP and not d[pid].deletable
+        assert "exposure_off" not in d[pid].reasons
+        assert "worse_in_group" not in d[pid].reasons
+
+    # (c) Control: normal portrait burst at constant bias=0 and shutter=1/250 where 1 frame
+    # has a flash misfire (mean_prev=40 vs 120) STILL gets exposure_off (REJECT_HARD).
+    misfire = [
+        frame(1, 0.0, 0, faces=[face(mean=120.0)], mean_prev=120.0,
+              exposure_bias=0.0, f_number=4.0, iso=100, shutter_s=1 / 250),
+        frame(2, 0.3, 1, faces=[face(mean=40.0)], mean_prev=40.0,
+              exposure_bias=0.0, f_number=4.0, iso=100, shutter_s=1 / 250),
+        frame(3, 0.6, 2, faces=[face(mean=120.0)], mean_prev=120.0,
+              exposure_bias=0.0, f_number=4.0, iso=100, shutter_s=1 / 250),
+    ]
+    d = by_id(cull_shoot(misfire))
+    assert d[2].tier is CullTier.REJECT_HARD and d[2].deletable
+    assert "exposure_off" in d[2].reasons
+
+
 def test_standalone_severe_directional_blur():
     frames = [frame(1, 0, 0, cat="landscape", arniqa_crop=0.25, topiq_crop=0.25,
                     directional_anisotropy=0.7, safe_shutter_ratio=3.0)]

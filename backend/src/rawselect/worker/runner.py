@@ -1203,7 +1203,11 @@ def recull_shoot(store: M0Store, shoot: str) -> list[CullFrameDecision]:
             subject_mask_sharpness=_opt_float(q.get("subject_mask_sharpness")),
             directional_anisotropy=_opt_float(q.get("directional_anisotropy")),
             safe_shutter_ratio=_opt_float(q.get("safe_shutter_ratio")),
-            mean_prev=_opt_float(q.get("mean_prev"))))
+            mean_prev=_opt_float(q.get("mean_prev")),
+            exposure_bias=_opt_float(f.get("exposure_bias")),
+            shutter_s=_opt_float(f.get("shutter_s")),
+            f_number=_opt_float(f.get("f_number")),
+            iso=int(f["iso"]) if f.get("iso") is not None else None))
     decisions = cull_shoot(inputs, ignore_eyes=ignore_eyes)
     store.save_cull_decisions(decisions)
     return decisions
