@@ -285,18 +285,46 @@ def test_serve_and_ml_serve(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_module(monkeypatch, "rawselect.server.app",
                  create_server_app=lambda settings, web_dist_dir=None: ("server", settings))
     _fake_module(monkeypatch, "rawselect.ml_service.app",
-                 create_ml_app=lambda settings: ("ml", settings))
+                 create_ml_app=lambda settings: ("ml_in_process", settings))
+    _fake_module(monkeypatch, "rawselect.ml_service.supervisor",
+                 create_ml_supervisor_app=lambda settings: ("ml_supervisor", settings))
 
-    assert cli.main(["serve", "--port", "9000"]) == 0
-    assert cli.main(["ml-serve"]) == 0
-    assert cli.main(["serve"]) == 0
+    cli.get_settings.cache_clear()
+    try:
+        assert cli.main(["serve", "--port", "9000"]) == 0
+        assert cli.main(["ml-serve"]) == 0
+        assert cli.main(["ml-serve", "--in-process", "--port", "8002"]) == 0
+        assert cli.main(["serve"]) == 0
+        monkeypatch.setenv("RAWSELECT_ML_IDLE_UNLOAD_S", "0")
+        cli.get_settings.cache_clear()
+        assert cli.main(["ml-serve"]) == 0
+    finally:
+        cli.get_settings.cache_clear()
     assert [(app[0], kw["host"], kw["port"]) for app, kw in runs] == [
-        ("server", "0.0.0.0", 9000), ("ml", "0.0.0.0", 8001), ("server", "0.0.0.0", 8780)]
+        ("server", "0.0.0.0", 9000),
+        ("ml_supervisor", "0.0.0.0", 8001),
+        ("ml_in_process", "0.0.0.0", 8002),
+        ("server", "0.0.0.0", 8780),
+        ("ml_in_process", "0.0.0.0", 8001),
+    ]
 
 
 def test_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    loops = []
+    loops: list = []
+    supervisors: list = []
     _fake_module(monkeypatch, "rawselect.worker")
     _fake_module(monkeypatch, "rawselect.worker.runner", run_worker_loop=loops.append)
-    assert cli.main(["worker"]) == 0
-    assert len(loops) == 1 and loops[0].trash_dirname == "_trash"
+    _fake_module(monkeypatch, "rawselect.worker_supervisor",
+                 run_worker_supervisor=supervisors.append)
+
+    cli.get_settings.cache_clear()
+    try:
+        assert cli.main(["worker"]) == 0
+        assert cli.main(["worker", "--in-process"]) == 0
+        monkeypatch.setenv("RAWSELECT_WORKER_IDLE_RELEASE_S", "0")
+        cli.get_settings.cache_clear()
+        assert cli.main(["worker"]) == 0
+    finally:
+        cli.get_settings.cache_clear()
+    assert len(supervisors) == 1 and supervisors[0].trash_dirname == "_trash"
+    assert len(loops) == 2 and loops[0].trash_dirname == "_trash"

@@ -202,21 +202,31 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _cmd_worker(args: argparse.Namespace, settings: Settings) -> int:
-    from rawselect.worker.runner import run_worker_loop
-
     setup_logging(settings.log_level, service="worker")
-    run_worker_loop(settings)
+    if not args.in_process and settings.worker_idle_release_s > 0:
+        from rawselect.worker_supervisor import run_worker_supervisor
+
+        run_worker_supervisor(settings)
+    else:
+        from rawselect.worker.runner import run_worker_loop
+
+        run_worker_loop(settings)
     return 0
 
 
 def _cmd_ml_serve(args: argparse.Namespace, settings: Settings) -> int:
     import uvicorn
 
-    from rawselect.ml_service.app import create_ml_app
-
     setup_logging(settings.log_level, service="ml")
-    uvicorn.run(create_ml_app(settings), host=args.host, port=args.port,
-                log_level=settings.log_level.lower())
+    if not args.in_process and settings.ml_idle_unload_s > 0:
+        from rawselect.ml_service.supervisor import create_ml_supervisor_app
+
+        app = create_ml_supervisor_app(settings)
+    else:
+        from rawselect.ml_service.app import create_ml_app
+
+        app = create_ml_app(settings)
+    uvicorn.run(app, host=args.host, port=args.port, log_level=settings.log_level.lower())
     return 0
 
 
@@ -288,11 +298,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_serve)
 
     p = sub.add_parser("worker", help="run the rawselect-worker job loop")
+    p.add_argument("--in-process", action="store_true",
+                   help="run jobs directly in this process without subprocess isolation")
     p.set_defaults(func=_cmd_worker)
 
     p = sub.add_parser("ml-serve", help="run the rawselect-ml inference service")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8001)
+    p.add_argument("--in-process", action="store_true",
+                   help="load models directly in this process without subprocess isolation")
     p.set_defaults(func=_cmd_ml_serve)
 
     p = sub.add_parser("hdr-render", help="render one RAW to an Ultra HDR gain-map JPEG")
