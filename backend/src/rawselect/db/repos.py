@@ -175,6 +175,8 @@ class PhotoRow:
     tone_family: str | None = None
     raw_health: str = "ok"
     preview_pipeline_ver: int = 2
+    # 0004: camera wall-clock capture time preserving the original UTC offset
+    capture_wall_time: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,11 +553,13 @@ class PhotoRepository(_Repo):
             "WHERE id = %s", (key, Jsonb(box) if box is not None else None, photo_id))
 
     def set_capture(self, photo_id: int, capture_time: datetime | None,
-                    capture_epoch: float | None, orient: int | None = None) -> None:
+                    capture_epoch: float | None, orient: int | None = None,
+                    capture_wall_time: str | None = None) -> None:
         self._exec(
-            """UPDATE photos SET capture_time = %s, capture_epoch = %s,
-                   orient = COALESCE(%s::smallint, orient), updated_at = now() WHERE id = %s""",
-            (capture_time, capture_epoch, orient, photo_id))
+            """UPDATE photos SET capture_time = %s, capture_wall_time = %s,
+                   capture_epoch = %s, orient = COALESCE(%s::smallint, orient),
+                   updated_at = now() WHERE id = %s""",
+            (capture_time, capture_wall_time, capture_epoch, orient, photo_id))
 
     def set_status(self, photo_ids: Sequence[int], status: str) -> int:
         if not photo_ids:

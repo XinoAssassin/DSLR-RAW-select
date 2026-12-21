@@ -193,6 +193,13 @@ def _capture_time(idx: dict[str, list[tuple[str, Any]]]) -> tuple[str | None, fl
     return None, None
 
 
+def capture_time_from_raw_tags(raw_tags: Mapping[str, Any] | None) -> str | None:
+    """Recover the camera wall-clock ISO 8601 capture time from stored ExifTool raw_tags."""
+    if not raw_tags or not isinstance(raw_tags, Mapping):
+        return None
+    return _capture_time(_index(raw_tags))[0]
+
+
 def _gps(idx: dict[str, list[tuple[str, Any]]]) -> tuple[float | None, float | None,
                                                          float | None]:
     """Signed decimal degrees and metres. Composite:GPS* is already signed under -n; the raw
@@ -815,3 +822,19 @@ class ExifToolPool:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+__all__ = [
+    "EXIFTOOL_TAGS",
+    "ExifToolError",
+    "ExifToolNotFound",
+    "ExifToolPool",
+    "ExifToolProcess",
+    "ExtractedExif",
+    "capture_time_from_raw_tags",
+    "extract_af_point_norm",
+    "extract_exif_fallback",
+    "find_exiftool",
+    "parse_exif_datetime",
+    "parse_exiftool_json",
+]

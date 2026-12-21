@@ -563,3 +563,170 @@ def test_worker_pools_are_reused_across_cull_jobs_and_shut_down_on_close(
     assert runner._diag_pool is None and runner._ingest_pool is None
     assert not any(t.is_alive() for t in pool._threads)
     assert not any(t.is_alive() for t in ingest_pools[0]._threads)
+
+
+def test_capture_wall_time_preserved_across_utc_postgres_and_legacy_raw_tags():
+    """H2 regression: PostgreSQL TIMESTAMPTZ normalizes capture_time to UTC in Docker containers;
+    capture_wall_time (and exif_meta.raw_tags fallback for legacy pre-0004 rows) must keep the
+    camera's original wall-clock digits and UTC offset in photo['capture_time']."""
+    import contextlib
+    from datetime import UTC, datetime
+
+    from rawselect.worker.store import PHOTO_COLUMNS, _photo_view
+
+    utc_dt = datetime(2025, 5, 17, 6, 3, 22, tzinfo=UTC)
+    wall_iso = "2025-05-17T14:03:22+08:00"
+    legacy_raw_tags = {
+        "ExifIFD:DateTimeOriginal": "2025:05:17 14:03:22",
+        "ExifIFD:OffsetTimeOriginal": "+08:00",
+    }
+
+    def _base_pg_photo(pid: int, stem: str, capture_wall_time: str | None) -> dict:
+        row = {c: None for c in PHOTO_COLUMNS}
+        row.update(
+            id=pid,
+            shoot=SHOOT,
+            rel_dir=REL_DIR,
+            stem=stem,
+            capture_time=utc_dt,
+            capture_wall_time=capture_wall_time,
+            capture_epoch=utc_dt.timestamp(),
+            orient=0,
+            status="ingested",
+            in_trash=False,
+            raw_health="ok",
+            preview_pipeline_ver=2,
+        )
+        return row
+
+    # Direct _photo_view checks: populated capture_wall_time, legacy raw_tags fallback, and
+    # fallback to TIMESTAMPTZ ISO when neither exists.
+    v_populated = _photo_view(_base_pg_photo(1, "_NJS0001", wall_iso), [], None, None, None)
+    assert v_populated["capture_time"] == wall_iso
+    assert "capture_wall_time" not in v_populated
+
+    v_legacy = _photo_view(
+        _base_pg_photo(2, "_NJS0002", None),
+        [],
+        None,
+        None,
+        {"camera_model": "ILCE-7RM3", "raw_tags": legacy_raw_tags},
+    )
+    assert v_legacy["capture_time"] == wall_iso
+    assert v_legacy["exif"] is not None and "raw_tags" not in v_legacy["exif"]
+
+    v_utc_only = _photo_view(_base_pg_photo(3, "_NJS0003", None), [], None, None, None)
+    assert v_utc_only["capture_time"] == "2025-05-17T06:03:22+00:00"
+
+    # Simulated PostgresM0Store over a fake UTC connection pool
+    photos_table = {
+        1: _base_pg_photo(1, "_NJS0001", wall_iso),
+        2: _base_pg_photo(2, "_NJS0002", None),
+    }
+    raw_tags_table = {1: legacy_raw_tags, 2: legacy_raw_tags}
+    queries: list[tuple[str, tuple | dict]] = []
+
+    class _FakeCursor:
+        def __init__(self):
+            self._rows: list[dict] = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            flat = " ".join(sql.split())
+            queries.append((flat, params))
+            self._rows = []
+            if flat.startswith("SELECT ") and " FROM photos WHERE id = %s" in flat:
+                row = photos_table.get(params[0])
+                self._rows = [dict(row)] if row else []
+            elif flat.startswith("SELECT ") and " FROM photos p LEFT JOIN cull_results" in flat:
+                self._rows = [dict(photos_table[i]) for i in sorted(photos_table)]
+            elif "FROM exif_meta WHERE photo_id = ANY(%s)" in flat and "raw_tags" in flat:
+                self._rows = [
+                    {"photo_id": pid, "raw_tags": raw_tags_table[pid]}
+                    for pid in params[0]
+                    if pid in raw_tags_table
+                ]
+            elif "FROM exif_meta WHERE photo_id = ANY(%s)" in flat:
+                self._rows = [
+                    {"photo_id": pid, "camera_model": "ILCE-7RM3"}
+                    for pid in params[0]
+                    if pid in photos_table
+                ]
+            elif flat.startswith("UPDATE photos SET capture_time = %s, capture_wall_time = %s"):
+                self.rowcount = 1
+            elif flat.startswith("INSERT INTO exif_meta"):
+                self.rowcount = 1
+            self.rowcount = self.rowcount or len(self._rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def cursor(self, **_kw):
+            return _FakeCursor()
+
+    class _FakePool:
+        @contextlib.contextmanager
+        def connection(self):
+            yield _FakeConn()
+
+    pg_store = PostgresM0Store(_FakePool())
+
+    # 1. Populated photo: returns wall-clock time and skips querying exif_meta.raw_tags
+    p1 = pg_store.get_photo(1)
+    assert p1 is not None and p1["capture_time"] == wall_iso
+    assert not any("raw_tags" in sql for sql, _ in queries)
+
+    # 2. Legacy pre-0004 photo: queries raw_tags ONLY for missing id [2] and recovers +08:00
+    queries.clear()
+    both = pg_store.list_photos()
+    assert [p["capture_time"] for p in both] == [wall_iso, wall_iso]
+    assert all("raw_tags" not in (p["exif"] or {}) for p in both)
+    raw_tag_queries = [params for sql, params in queries if "raw_tags" in sql]
+    assert raw_tag_queries == [([2],)]
+
+    # 3. PostgresM0Store.save_exif persists capture_wall_time = exif.capture_time_iso
+    queries.clear()
+    exif = ExtractedExif(
+        capture_time_iso="2025-05-17T14:03:22.450000+08:00",
+        capture_epoch=1_747_461_802.45,
+        orient_flip=6,
+        camera_model="ILCE-7RM3",
+        raw_tags=legacy_raw_tags,
+    )
+    pg_store.save_exif(1, exif)
+    set_cap = [
+        params
+        for sql, params in queries
+        if sql.startswith("UPDATE photos SET capture_time = %s, capture_wall_time = %s")
+    ]
+    assert len(set_cap) == 1
+    assert set_cap[0][1] == "2025-05-17T14:03:22.450000+08:00"
+
+    # 4. InMemoryM0Store mirrors capture_wall_time cleanly
+    mem = InMemoryM0Store()
+    arw = ScannedFile(
+        rel_dir=REL_DIR,
+        stem="_NJS0001",
+        ext="arw",
+        rel_path=f"{REL_DIR}/_NJS0001.ARW",
+        abs_path=Path(f"{REL_DIR}/_NJS0001.ARW"),
+        file_kind=FileKind.RAW_NATIVE,
+        size_bytes=100,
+        mtime_epoch=1_747_461_802.0,
+    )
+    pid, _ = mem.reconcile_scanned_group(
+        LogicalPhotoGroup(shoot=SHOOT, rel_dir=REL_DIR, stem="_NJS0001", raw_files=(arw,))
+    )
+    mem.save_exif(pid, exif)
+    assert mem.get_photo(pid)["capture_time"] == "2025-05-17T14:03:22.450000+08:00"
+    assert mem._photos[pid]["capture_wall_time"] == "2025-05-17T14:03:22.450000+08:00"

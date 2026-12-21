@@ -53,7 +53,7 @@ from ..db.repos import (
     split_quality_metrics,
 )
 from ..imaging import BuiltPreviewArtifacts, HdrRecipe
-from ..ingest import ExtractedExif, LogicalPhotoGroup
+from ..ingest import ExtractedExif, LogicalPhotoGroup, capture_time_from_raw_tags
 from ..pipeline import StageState, StageStateStore
 from ..stages import CullFrameDecision, DetectedFaceDiagnostic
 from ..stages.cull_engine import CATEGORIES
@@ -70,6 +70,7 @@ PHOTO_COLUMNS = ("id", "shoot", "rel_dir", "stem", "capture_time", "capture_epoc
                  "preview_srgb_key", "focus_crop_key", "focus_crop_box", "status", "in_trash",
                  "model_preview_key", "display_source_kind", "model_source_kind",
                  "diagnostic_source_kind", "tone_family", "raw_health", "preview_pipeline_ver")
+_PG_PHOTO_SELECT_COLUMNS = (*PHOTO_COLUMNS, "capture_wall_time")
 JOB_COLUMNS = ("id", "job_type", "target_dir", "mode", "status", "stage_current", "done_count",
                "total_count", "error", "created_at", "started_at", "finished_at")
 LR_QUEUE_COLUMNS = ("id", "photo_id", "target_rel_path", "action", "queued_at", "synced_at")
@@ -169,6 +170,11 @@ def _photo_view(photo: Mapping[str, Any], files: Iterable[Mapping[str, Any]],
     companions = [f.rel_path for f in present
                   if f.file_kind is FileKind.COMPANION_NON_RAW] if pixel else []
     out = _view(photo, PHOTO_COLUMNS)
+    out["capture_time"] = (
+        photo.get("capture_wall_time")
+        or capture_time_from_raw_tags((exif or {}).get("raw_tags"))
+        or _jsonable(photo.get("capture_time"))
+    )
     out["files"] = [{
         "rel_path": f["rel_path"], "ext": f["ext"], "file_kind": str(f["file_kind"]),
         "size_bytes": int(f["size_bytes"]), "mtime_epoch": float(f["mtime_epoch"]),
@@ -566,7 +572,8 @@ class PostgresM0Store:
             photos = PhotoRepository(conn)
             photos.upsert_exif(photo_id, _exif_row(exif))
             photos.set_capture(photo_id, _capture_datetime(exif.capture_time_iso),
-                               exif.capture_epoch, orient=exif.orient_flip)
+                               exif.capture_epoch, orient=exif.orient_flip,
+                               capture_wall_time=exif.capture_time_iso)
 
     def save_preview_artifacts(self, photo_id: int, artifacts: BuiltPreviewArtifacts) -> bool:
         with self._pool.connection() as conn:
@@ -614,17 +621,34 @@ class PostgresM0Store:
         exifs = {r["photo_id"]: r for r in _q_all(
             conn, f"SELECT photo_id, {', '.join(EXIF_COLUMNS)} FROM exif_meta "
                   "WHERE photo_id = ANY(%s)", (ids,))}
+        missing_wall_ids = [p["id"] for p in photos if not p.get("capture_wall_time")]
+        wall_fallbacks: dict[int, str | None] = {}
+        if missing_wall_ids:
+            wall_fallbacks = {
+                r["photo_id"]: capture_time_from_raw_tags(r.get("raw_tags"))
+                for r in _q_all(
+                    conn,
+                    "SELECT photo_id, raw_tags FROM exif_meta WHERE photo_id = ANY(%s)",
+                    (missing_wall_ids,),
+                )
+            }
         faces: dict[int, list[dict]] = {}
         for f in AnalysisRepository(conn).faces(photo_ids=ids):
             faces.setdefault(f["photo_id"], []).append(f)
-        return [_photo_view(p, files[p["id"]], marks.get(p["id"]), culls.get(p["id"]),
-                            exifs.get(p["id"]), faces.get(p["id"], ())) for p in photos]
+        out = []
+        for p in photos:
+            pid = p["id"]
+            if not p.get("capture_wall_time") and wall_fallbacks.get(pid):
+                p = {**p, "capture_wall_time": wall_fallbacks[pid]}
+            out.append(_photo_view(p, files[pid], marks.get(pid), culls.get(pid),
+                                   exifs.get(pid), faces.get(pid, ())))
+        return out
 
     def list_photos(self, *, shoot: str | None = None, tier: str | None = None,
                     deletable: bool | None = None, has_companion_non_raw: bool | None = None,
                     has_redundant_arw_dng: bool | None = None, include_trashed: bool = False,
                     limit: int = 200, offset: int = 0) -> list[dict]:
-        cols = ", ".join(f"p.{c}" for c in PHOTO_COLUMNS)
+        cols = ", ".join(f"p.{c}" for c in _PG_PHOTO_SELECT_COLUMNS)
         with self._pool.connection() as conn:
             photos = _q_all(conn, f"""
                 SELECT {cols} FROM photos p LEFT JOIN cull_results c ON c.photo_id = p.id
@@ -646,8 +670,11 @@ class PostgresM0Store:
 
     def get_photo(self, photo_id: int) -> dict | None:
         with self._pool.connection() as conn:
-            row = _q_one(conn, f"SELECT {', '.join(PHOTO_COLUMNS)} FROM photos WHERE id = %s",
-                         (photo_id,))
+            row = _q_one(
+                conn,
+                f"SELECT {', '.join(_PG_PHOTO_SELECT_COLUMNS)} FROM photos WHERE id = %s",
+                (photo_id,),
+            )
             return self._views(conn, [row])[0] if row else None
 
     def set_mark(self, photo_id: int, *, user_pick: int | None = None,
@@ -791,7 +818,8 @@ class PostgresM0Store:
                 return []
             ids = [h["photo_id"] for h in hits]
             rows = {r["id"]: r for r in _q_all(
-                conn, f"SELECT {', '.join(PHOTO_COLUMNS)} FROM photos WHERE id = ANY(%s)",
+                conn,
+                f"SELECT {', '.join(_PG_PHOTO_SELECT_COLUMNS)} FROM photos WHERE id = ANY(%s)",
                 (ids,))}
             views = self._views(conn, [rows[i] for i in ids if i in rows])
         scores = {h["photo_id"]: float(h["score"]) for h in hits}
@@ -1014,6 +1042,7 @@ class InMemoryM0Store:
             self._photos[photo_id] = {
                 "id": photo_id, "shoot": shoot or plan.rel_dir.rsplit("/", 1)[-1] or "root",
                 "rel_dir": plan.rel_dir, "stem": plan.stem, "capture_time": None,
+                "capture_wall_time": None,
                 "capture_epoch": None, "orient": 0, "preview_cs": None,
                 "preview_source_kind": None, "thumb_key": None, "preview_orig_key": None,
                 "preview_srgb_key": None, "focus_crop_key": None, "focus_crop_box": None,
@@ -1083,7 +1112,9 @@ class InMemoryM0Store:
         with self._lock:
             photo = self._photo(photo_id)
             self._exif[photo_id] = copy.deepcopy(_exif_row(exif))
-            photo.update(capture_time=exif.capture_time_iso, capture_epoch=exif.capture_epoch,
+            photo.update(capture_time=exif.capture_time_iso,
+                         capture_wall_time=exif.capture_time_iso,
+                         capture_epoch=exif.capture_epoch,
                          orient=exif.orient_flip)
 
     def save_preview_artifacts(self, photo_id: int, artifacts: BuiltPreviewArtifacts) -> bool:

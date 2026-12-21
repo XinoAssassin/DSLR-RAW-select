@@ -359,6 +359,26 @@ def test_discover_migrations_real_schema_dir():
     assert [v for v, _ in found] == sorted(v for v, _ in found)
 
 
+def test_migration_0004_capture_wall_time_is_discovered_and_well_formed():
+    found = dict(discover_migrations())
+    assert "0004_capture_wall_time" in found
+    assert list(found)[:4] == [
+        "0001_init",
+        "0002_three_track_sources",
+        "0003_hdr_recipes",
+        "0004_capture_wall_time",
+    ]
+    raw = found["0004_capture_wall_time"].read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    sql = raw.decode("utf-8")
+    code = " ".join(ln.split("--", 1)[0] for ln in sql.splitlines()).upper()
+    for word in ("BEGIN", "COMMIT", "ROLLBACK", "CONCURRENTLY"):
+        assert not re.search(rf"\b{word}\b", code), word
+    assert "ALTER TABLE PHOTOS ADD COLUMN IF NOT EXISTS CAPTURE_WALL_TIME TEXT" in " ".join(
+        code.split()
+    )
+
+
 def test_discover_migrations_sorted_by_number(three_migrations):
     found = discover_migrations(three_migrations)
     assert [v for v, _ in found] == ["0001_first", "0002_second", "0010_tenth"]
@@ -896,6 +916,18 @@ def test_set_preview_reports_a_refused_downgrade():
     assert params[0] == params[-1] == "dng_embedded"
     with pytest.raises(ValueError):
         PhotoRepository(conn).set_preview(7, source_kind="lightroom", **kwargs)
+
+
+def test_set_capture_persists_capture_wall_time():
+    from datetime import UTC, datetime
+
+    conn = FakeConn(lambda sql, p: 1)
+    dt = datetime(2025, 5, 17, 6, 3, 22, tzinfo=UTC)
+    wall = "2025-05-17T14:03:22+08:00"
+    PhotoRepository(conn).set_capture(7, dt, 1_747_461_802.0, orient=6, capture_wall_time=wall)
+    sql, params = conn.log[0]
+    assert "capture_time = %s" in sql and "capture_wall_time = %s" in sql
+    assert params == (dt, wall, 1_747_461_802.0, 6, 7)
 
 
 def test_job_repository_statements():

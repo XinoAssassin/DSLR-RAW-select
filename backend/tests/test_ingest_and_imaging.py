@@ -40,6 +40,7 @@ from rawselect.ingest import (
     ExifToolNotFound,
     ExifToolPool,
     ExifToolProcess,
+    capture_time_from_raw_tags,
     extract_embedded_preview,
     extract_exif_fallback,
     parse_exif_datetime,
@@ -578,6 +579,34 @@ def test_parse_exif_datetime_forms():
     assert parse_exif_datetime("2025:05:17 09:13:25", 7)[0] == "2025-05-17T09:13:25.700000"
     assert parse_exif_datetime("garbage") == (None, None)
     assert parse_exif_datetime(None) == (None, None)
+
+
+def test_capture_time_from_raw_tags():
+    import rawselect.ingest as ingest_pkg
+    from rawselect.ingest import exiftool as exiftool_mod
+
+    assert "capture_time_from_raw_tags" in exiftool_mod.__all__
+    assert "capture_time_from_raw_tags" in ingest_pkg.__all__
+
+    # Group-qualified ExifTool tags with subsec + offset
+    assert capture_time_from_raw_tags({
+        "ExifIFD:DateTimeOriginal": "2025:05:17 14:03:22",
+        "ExifIFD:SubSecTimeOriginal": "45",
+        "ExifIFD:OffsetTimeOriginal": "+08:00",
+    }) == "2025-05-17T14:03:22.450000+08:00"
+
+    # Matches ExtractedExif.capture_time_iso on the full ARW tag fixture
+    assert capture_time_from_raw_tags(ARW_TAGS) == parse_exiftool_json(ARW_TAGS).capture_time_iso
+
+    # Bare keys without offset stay naive
+    assert capture_time_from_raw_tags({
+        "DateTimeOriginal": "2025:05:17 14:03:22",
+    }) == "2025-05-17T14:03:22"
+
+    # Empty, None, or reset clock -> None
+    assert capture_time_from_raw_tags(None) is None
+    assert capture_time_from_raw_tags({}) is None
+    assert capture_time_from_raw_tags({"ExifIFD:DateTimeOriginal": "0000:00:00 00:00:00"}) is None
 
 
 # ---------------------------------------------------------------------------
