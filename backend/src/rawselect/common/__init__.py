@@ -10,6 +10,7 @@ from .hardware import (
     detect_effective_cpus,
     recommend_worker_profile,
     resolve_worker_profile,
+    trim_process_memory,
 )
 from .icc import (
     adobe_rgb_icc,
@@ -78,4 +79,5 @@ __all__ = [
     "sharded_cache_relpath",
     "split_logical_key",
     "srgb_icc",
+    "trim_process_memory",
 ]

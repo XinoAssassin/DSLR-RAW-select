@@ -19,7 +19,13 @@ adds the LibRaw half_size diagnostic track. Pixel tracks are kept apart (§5.2b)
 Pool sizes, the ExifTool process count and the prefetch depth come from the host / cgroup CPUs
 and RAM (common.hardware.resolve_worker_profile; RAWSELECT_* > 0 overrides). The ingest and
 diagnostic pools live as long as the runner, so the per-thread YuNet / MediaPipe detectors stay
-warm from one job to the next.
+warm from one job to the next; run_worker_loop releases them (and the ExifTool processes, and
+trims the heap) once the worker has idled for RAWSELECT_WORKER_IDLE_RELEASE_S, and the next job
+creates them again.
+
+With rawselect-ml, crop IQA overlaps the diagnostic pass: every IQA_BATCH crops cut are scored
+on one background thread while the half decodes go on; the results, like every store write,
+are persisted from the job's own thread.
 
 The store is synchronous and the broker asynchronous. The runner drives the broker from its own
 event loop on a private thread, so run_scan_job can be called from plain code, a thread pool or
@@ -53,7 +59,7 @@ import numpy as np
 from PIL import Image
 
 from ..common.config import Settings
-from ..common.hardware import resolve_worker_profile
+from ..common.hardware import resolve_worker_profile, trim_process_memory
 from ..common.paths import normalize_rel_dir, resolve_media_file
 from ..common.types import PreviewColorSpace, PreviewSourceKind
 from ..db.repos import (
@@ -439,6 +445,25 @@ class IngestAndCacheJobRunner:
             self._exif_pool = None
         self._loop.close()
 
+    def release_idle_resources(self) -> bool:
+        """Shut down the ingest and half-decode pools and the owned ExifTool processes, then
+        trim the process heap; the next job creates them again. The event loop and an injected
+        ExifTool source stay. Returns False when there was nothing to release."""
+        if not (self._diag_pool is not None or self._ingest_pool is not None
+                or (self._owns_exif_pool and self._exif_pool is not None)):
+            return False
+        if self._diag_pool is not None:
+            self._diag_pool.shutdown(wait=True)
+            self._diag_pool = None
+        if self._ingest_pool is not None:
+            self._ingest_pool.shutdown(wait=True)
+            self._ingest_pool = None
+        if self._owns_exif_pool and self._exif_pool is not None:
+            self._exif_pool.close()
+            self._exif_pool = None
+        trim_process_memory()
+        return True
+
     def run_async(self, coro: Coroutine[Any, Any, T], timeout: float | None = None) -> T:
         """Run a broker coroutine on the runner's loop and wait for it."""
         return self._loop.run(coro, timeout)
@@ -591,9 +616,12 @@ class IngestAndCacheJobRunner:
         saliency = self._ml_wide_pass(job_photos, summary, progress)
         if mode == JOB_MODE_CULL:
             photos = {jp.photo_id: self.store.get_photo(jp.photo_id) for jp in job_photos}
+            already_scored: set[int] = set()
             diagnosed = self._diagnostic_pass(job_photos, photos, saliency, summary,
-                                              progress, retry_failed)
-            self._crop_iqa_pass(job_photos, photos, diagnosed, summary, progress)
+                                              progress, retry_failed,
+                                              already_scored=already_scored)
+            self._crop_iqa_pass(job_photos, photos, diagnosed, summary, progress,
+                                already_scored=already_scored)
             shoots = sorted({p["shoot"] for p in photos.values() if p is not None})
             self._cull_pass(shoots, summary, progress)
         return [jp.photo_id for jp in job_photos]
@@ -965,13 +993,18 @@ class IngestAndCacheJobRunner:
 
     def _diagnostic_pass(self, job_photos: list[_JobPhoto], photos: dict[int, dict | None],
                          saliency: dict[int, dict[str, Any]], summary: dict,
-                         progress: _Progress, retry_failed: bool) -> list[int]:
+                         progress: _Progress, retry_failed: bool, *,
+                         already_scored: set[int] | None = None) -> list[int]:
         """Half decode + diagnostics of every photo due, files read in rel_path order by one
         SequentialRawPrefetcher thread (hw_profile.prefetch_queue files ahead) and decoded by
         up to hw_profile.raw_decode_workers threads of the runner's reusable half-decode pool.
-        Results are written from this thread. Returns the photo ids diagnosed ok."""
+        With an ml_client, each full IQA_BATCH of crops is scored on one background thread
+        meanwhile; the ids it handled (scored or failed) are added to `already_scored`, the
+        rest is left to _crop_iqa_pass. All results are written from this thread. Returns the
+        photo ids diagnosed ok."""
         items = self._diag_items(job_photos, photos, saliency, retry_failed)
         diag = summary["diagnostic"]
+        iqa = summary["crop_iqa"]
         total = len(items)
         progress("diagnose", 0, total, force=True)
         if not items:
@@ -980,10 +1013,33 @@ class IngestAndCacheJobRunner:
         results: queue.Queue[_DiagOutcome] = queue.Queue()
         ok_ids: list[int] = []
         workers = max(1, min(self.hw_profile.raw_decode_workers, total))
+        pending_iqa: list[tuple[int, str]] = []
+        iqa_futures: list[tuple[list[tuple[int, str]], Future[dict[str, Any]]]] = []
+        iqa_pool: ThreadPoolExecutor | None = None
 
         def consume(prefetcher: SequentialRawPrefetcher[_DiagItem]) -> None:
             for item, data in prefetcher:
                 results.put(self._diagnose_one(item, data, yunet, landmarker))
+
+        def _drain_iqa(block: bool = False) -> None:
+            """Persist the crop IQA batches that came back (all of them with block)."""
+            for entry in list(iqa_futures):
+                batch, fut = entry
+                if not (block or fut.done()):
+                    continue
+                iqa_futures.remove(entry)
+                try:
+                    for (pid, _), it in zip(batch, _ml_items(fut.result(), len(batch)),
+                                            strict=True):
+                        self.store.save_quality_metrics(pid, {
+                            k: it.get(k) for k in ("topiq_crop", "arniqa_crop", "liqe_score",
+                                                   "liqe_blur_prob")})
+                    iqa["scored"] += len(batch)
+                except Exception as e:  # the service down or refusing: the job goes on
+                    log.warning("async crop IQA batch of %d failed: %s", len(batch), e)
+                    iqa["errors"].append(f"{type(e).__name__}: {e}")
+                if already_scored is not None:  # failed too: _crop_iqa_pass must not retry it
+                    already_scored.update(pid for pid, _ in batch)
 
         pool = self._get_diag_pool()
         futures: list[Future[None]] = []
@@ -994,6 +1050,7 @@ class IngestAndCacheJobRunner:
                 futures = [pool.submit(consume, prefetcher) for _ in range(workers)]
                 done = 0
                 while done < total:
+                    _drain_iqa()
                     try:
                         outcome = results.get(timeout=0.5)
                     except queue.Empty:
@@ -1003,6 +1060,16 @@ class IngestAndCacheJobRunner:
                     done += 1
                     if self._persist_diag(outcome, summary):
                         ok_ids.append(outcome.item.photo_id)
+                        if self.ml_client is not None and outcome.crop_key is not None:
+                            pending_iqa.append((outcome.item.photo_id, outcome.crop_key))
+                            if len(pending_iqa) >= IQA_BATCH:
+                                full = pending_iqa[:IQA_BATCH]
+                                del pending_iqa[:IQA_BATCH]
+                                if iqa_pool is None:
+                                    iqa_pool = ThreadPoolExecutor(
+                                        max_workers=1, thread_name_prefix="rawselect-iqa-async")
+                                iqa_futures.append((full, iqa_pool.submit(
+                                    self.ml_client.infer_crop_blur_iqa, [k for _, k in full])))
                     progress("diagnose", done, total)
                 diag["bytes_read"] += prefetcher.bytes_read
         finally:
@@ -1013,6 +1080,11 @@ class IngestAndCacheJobRunner:
                     f.result()
                 except Exception as e:
                     log.error("half-decode consumer died: %s", e)
+            try:
+                _drain_iqa(block=True)
+            finally:
+                if iqa_pool is not None:
+                    iqa_pool.shutdown(wait=True)
         progress("diagnose", total, total, force=True,
                  message=f"diagnose: {len(ok_ids)}/{total} ok")
         return ok_ids
@@ -1112,17 +1184,21 @@ class IngestAndCacheJobRunner:
             return False
 
     def _crop_iqa_pass(self, job_photos: list[_JobPhoto], photos: dict[int, dict | None],
-                       diagnosed: list[int], summary: dict, progress: _Progress) -> None:
+                       diagnosed: list[int], summary: dict, progress: _Progress, *,
+                       already_scored: set[int] | None = None) -> None:
         """TOPIQ-NR / ARNIQA / LIQE-mix on the 768 px crops: those cut by this job, and older
-        ones that never got scores (rawselect-ml was down)."""
+        ones that never got scores (rawselect-ml was down). Photos in `already_scored` were
+        handled during the diagnostic pass and only count towards the progress."""
         iqa = summary["crop_iqa"]
         if self.ml_client is None:
             iqa["skipped"] = "no ml_client"
             return
-        ids = list(dict.fromkeys(diagnosed))
+        skip = already_scored or set()
+        ids = [pid for pid in dict.fromkeys(diagnosed) if pid not in skip]
         for jp in job_photos:
             p = photos.get(jp.photo_id)
-            if (jp.photo_id not in ids and p is not None and p.get("focus_crop_key")
+            if (jp.photo_id not in ids and jp.photo_id not in skip
+                    and p is not None and p.get("focus_crop_key")
                     and p.get("raw_health") == RAW_HEALTH_OK
                     and (self.store.get_quality_metrics(jp.photo_id) or {}).get(
                         "topiq_crop") is None):
@@ -1133,7 +1209,9 @@ class IngestAndCacheJobRunner:
             if photo is not None and photo.get("focus_crop_key"):
                 todo.append((pid, photo["focus_crop_key"]))
         total = len(todo)
-        progress("crop_iqa", 0, total, force=True)
+        done_base = len(skip)
+        total_all = done_base + total
+        progress("crop_iqa", done_base, total_all, force=True)
         for start in range(0, total, IQA_BATCH):
             batch = todo[start:start + IQA_BATCH]
             try:
@@ -1146,8 +1224,8 @@ class IngestAndCacheJobRunner:
             except Exception as e:
                 log.warning("crop IQA batch at %d failed: %s", start, e)
                 iqa["errors"].append(f"{type(e).__name__}: {e}")
-            progress("crop_iqa", min(start + len(batch), total), total)
-        progress("crop_iqa", total, total, force=True)
+            progress("crop_iqa", min(done_base + start + len(batch), total_all), total_all)
+        progress("crop_iqa", total_all, total_all, force=True)
 
     def _cull_pass(self, shoots: list[str], summary: dict, progress: _Progress) -> None:
         progress("cull", 0, len(shoots), force=True)
@@ -1288,8 +1366,10 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
                     poll_timeout_s: float = 5.0,
                     idle_timeout_s: float | None = None) -> int:
     """Take jobs off the broker and run them, one at a time, until max_jobs were handled,
-    nothing arrived for idle_timeout_s, or Ctrl+C. Without a store this is the production
-    worker: it builds a PostgreSQL store, a Valkey broker (unless given) and a client for
+    nothing arrived for idle_timeout_s, or Ctrl+C. After settings.worker_idle_release_s without
+    a job (0 = never) the runner's pools and ExifTool processes are released and the heap
+    trimmed; the next job recreates them. Without a store this is the production worker: it
+    builds a PostgreSQL store, a Valkey broker (unless given) and a client for
     settings.ml_service_url, and closes them on the way out. Returns the number of jobs
     handled."""
     owns_store, owns_broker = store is None, broker is None
@@ -1317,6 +1397,7 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
     runner.log_face_model_status()
     handled = 0
     idle_since = time.monotonic()
+    resources_warm = False
     log.info("worker: waiting for jobs (media_root=%s)", settings.media_root)
     try:
         while max_jobs is None or handled < max_jobs:
@@ -1329,11 +1410,19 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
                 time.sleep(2.0)
                 continue
             if job is None:
-                if idle_timeout_s is not None and time.monotonic() - idle_since >= idle_timeout_s:
+                idle_for = time.monotonic() - idle_since
+                if (resources_warm and settings.worker_idle_release_s > 0
+                        and idle_for >= settings.worker_idle_release_s):
+                    if runner.release_idle_resources():
+                        log.info("worker: idle for %.0fs, released worker pools and trimmed "
+                                 "memory", idle_for)
+                    resources_warm = False
+                if idle_timeout_s is not None and idle_for >= idle_timeout_s:
                     break
                 continue
             log.info("worker: job %s (%s) %s", job.job_id, job.job_type, job.params)
             summary = runner.run_job(job)
+            resources_warm = True
             log.info("worker: job %s %s", job.job_id, summary.get("status"))
             handled += 1
             idle_since = time.monotonic()

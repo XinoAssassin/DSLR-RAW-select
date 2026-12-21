@@ -14,6 +14,7 @@ from rawselect.common import (
     detect_effective_cpus,
     recommend_worker_profile,
     resolve_worker_profile,
+    trim_process_memory,
 )
 from rawselect.ml_service import (
     ALL_RESIDENT_GROUP,
@@ -166,12 +167,12 @@ def test_memory_on_this_machine() -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("cpus,mem,workers,exif,prefetch", [
-    (4, 8.0, 2, 2, 2),          # Intel N100 NAS
-    (16, 64.0, 8, 4, 12),       # Ryzen 7 5800 TrueNAS (measured sweet spot: cpus // 2)
+    (4, 8.0, 2, 2, 4),          # Intel N100 NAS
+    (16, 64.0, 8, 4, 24),       # Ryzen 7 5800 TrueNAS (measured sweet spot: cpus // 2)
     (16, 4.0, 2, 2, 2),         # tight-RAM container: decode workers capped by RAM
-    (64, 128.0, 16, 6, 12),     # high-core workstation
-    (8, 32.0, 4, 2, 8),
-    (2, 16.0, 2, 2, 4),
+    (64, 128.0, 16, 6, 24),     # high-core workstation
+    (8, 32.0, 4, 2, 16),
+    (2, 16.0, 2, 2, 8),
     (1, 2.0, 1, 1, 2),          # one CPU, 2 GiB: one of everything
 ])
 def test_recommend_worker_profile(cpus, mem, workers, exif, prefetch) -> None:
@@ -187,8 +188,8 @@ def test_decode_workers_follow_half_the_cpus(cpus, workers) -> None:
     assert recommend_worker_profile(cpus=cpus, memory_gib=256.0).raw_decode_workers == workers
 
 
-@pytest.mark.parametrize("mem,prefetch", [(8.0, 2), (16.0, 4), (32.0, 8), (64.0, 12),
-                                          (256.0, 12)])
+@pytest.mark.parametrize("mem,prefetch", [(2.0, 2), (4.0, 2), (8.0, 4), (16.0, 8),
+                                          (32.0, 16), (48.0, 24), (64.0, 24), (256.0, 24)])
 def test_prefetch_follows_ram(mem, prefetch) -> None:
     assert recommend_worker_profile(cpus=16, memory_gib=mem).prefetch_queue == prefetch
 
@@ -206,7 +207,7 @@ def test_recommend_detects_when_not_given() -> None:
     assert prof.effective_cpus == detect_effective_cpus()
     assert prof.raw_decode_workers >= 1 and prof.exiftool_pool_size >= 1
     assert prof.exiftool_pool_size <= prof.raw_decode_workers
-    assert 2 <= prof.prefetch_queue <= 12
+    assert 2 <= prof.prefetch_queue <= 24
 
 
 def test_settings_default_to_auto(monkeypatch) -> None:
@@ -220,6 +221,17 @@ def test_settings_default_to_auto(monkeypatch) -> None:
     monkeypatch.setenv("RAWSELECT_ML_RESIDENCY_MODE", "single")
     s = Settings()
     assert s.prefetch_queue == 3 and s.ml_residency_mode == "single"
+
+
+def test_settings_idle_release_defaults_and_env(monkeypatch) -> None:
+    for k in ("RAWSELECT_WORKER_IDLE_RELEASE_S", "RAWSELECT_ML_IDLE_UNLOAD_S"):
+        monkeypatch.delenv(k, raising=False)
+    s = Settings()
+    assert s.worker_idle_release_s == 60.0 and s.ml_idle_unload_s == 300.0
+    monkeypatch.setenv("RAWSELECT_WORKER_IDLE_RELEASE_S", "0")
+    monkeypatch.setenv("RAWSELECT_ML_IDLE_UNLOAD_S", "120.5")
+    s = Settings()
+    assert s.worker_idle_release_s == 0.0 and s.ml_idle_unload_s == 120.5
 
 
 def test_resolve_falls_back_to_recommended_when_zero() -> None:
@@ -237,7 +249,7 @@ def test_resolve_respects_explicit_overrides() -> None:
 
 def test_resolve_overrides_field_by_field() -> None:
     prof = resolve_worker_profile(Settings(raw_decode_workers=1), cpus=16, memory_gib=64.0)
-    assert (prof.raw_decode_workers, prof.exiftool_pool_size, prof.prefetch_queue) == (1, 4, 12)
+    assert (prof.raw_decode_workers, prof.exiftool_pool_size, prof.prefetch_queue) == (1, 4, 24)
     prof = resolve_worker_profile(Settings(prefetch_queue=1), cpus=16, memory_gib=64.0)
     assert (prof.raw_decode_workers, prof.exiftool_pool_size, prof.prefetch_queue) == (8, 4, 1)
 
@@ -255,6 +267,59 @@ def test_worker_runner_uses_the_resolved_profile(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# idle memory release
+# ---------------------------------------------------------------------------
+
+class _FakeLibc:
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+
+    def malloc_trim(self, pad: int) -> bool:
+        self.calls.append(pad)
+        return True
+
+
+def test_trim_process_memory_runs_here() -> None:
+    assert isinstance(trim_process_memory(), bool)
+
+
+def test_trim_process_memory_calls_malloc_trim_on_linux(monkeypatch) -> None:
+    import ctypes
+    libc, opened = _FakeLibc(), []
+
+    def cdll(name):
+        opened.append(name)
+        return libc
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", cdll)
+    assert trim_process_memory() is True
+    assert opened == ["libc.so.6"] and libc.calls == [0]
+
+
+def test_trim_process_memory_is_false_off_linux(monkeypatch) -> None:
+    import ctypes
+    opened = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: opened.append(name) or _FakeLibc())
+    assert trim_process_memory() is False
+    assert opened == []                                     # libc is not even looked for
+
+
+def test_trim_process_memory_is_false_without_malloc_trim(monkeypatch) -> None:
+    import ctypes
+
+    def no_libc(name):
+        raise OSError(f"{name}: cannot open shared object file")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", no_libc)
+    assert trim_process_memory() is False                   # musl / no libc.so.6
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: object())
+    assert trim_process_memory() is False                   # a libc without malloc_trim
+
+
+# ---------------------------------------------------------------------------
 # rawselect-ml residency tiers
 # ---------------------------------------------------------------------------
 
@@ -263,9 +328,10 @@ def test_worker_runner_uses_the_resolved_profile(tmp_path: Path) -> None:
     (4.0, "single", ()),
     (5.99, "single", ()),
     (6.0, "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,)),
-    (8.0, "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,)),      # RTX 3060 Ti
-    (13.99, "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,)),
-    (14.0, "all_resident", (ALL_RESIDENT_GROUP,)),
+    (7.49, "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,)),
+    (7.5, "all_resident", (ALL_RESIDENT_GROUP,)),
+    (7.65, "all_resident", (ALL_RESIDENT_GROUP,)),             # an 8 GB card as CUDA reports it
+    (8.0, "all_resident", (ALL_RESIDENT_GROUP,)),              # RTX 3060 Ti
     (16.0, "all_resident", (ALL_RESIDENT_GROUP,)),             # RTX 5080
     (24.0, "all_resident", (ALL_RESIDENT_GROUP,)),             # RTX 4090
 ])
@@ -310,11 +376,13 @@ def _status(app) -> dict:
 
 STATUS_KEYS = {"active_model", "device", "memory_fraction", "vram_allocated_mib",
                "vram_reserved_mib", "load_count", "unload_count", "resident_models", "models",
-               "builtin_models", "residency_tier", "vram_total_gib"}
+               "builtin_models", "residency_tier", "vram_total_gib",
+               "idle_seconds", "idle_unload_s"}
 
 
 @pytest.mark.parametrize("vram,mode,tier,groups", [
-    (8.0, "auto", "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,)),
+    (6.5, "auto", "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,)),
+    (8.0, "auto", "all_resident", (ALL_RESIDENT_GROUP,)),
     (24.0, "auto", "all_resident", (ALL_RESIDENT_GROUP,)),
     (4.0, "auto", "single", ()),
     (None, "auto", "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,)),

@@ -8,10 +8,13 @@ wins over the recommendation.
 Measured on a Ryzen 7 5800 (8C/16T, 64 GB): the half-decode diagnostic pass peaks at
 cpus // 2 workers (8 -> 3.86 img/s) and regresses beyond (12 -> 3.13 img/s).
 
+trim_process_memory() hands an idle worker's freed heap back to the OS.
+
 No torch here: rawselect.worker imports this module and must stay torch-free.
 """
 from __future__ import annotations
 
+import gc
 import os
 import sys
 from dataclasses import dataclass
@@ -25,7 +28,7 @@ _GIB = float(1 << 30)
 # cgroup memory limits at or above this mean "unlimited" (v1 reports ~2**63 rounded to pages)
 _UNLIMITED_BYTES = 1 << 50
 _MEM_PER_DECODE_WORKER_GIB = 1.5    # one 42 MP half decode + diagnostics, with headroom
-_MEM_PER_PREFETCH_SLOT_GIB = 4.0    # RAM per RAW file read ahead (~80 MB each, kept modest)
+_MEM_PER_PREFETCH_SLOT_GIB = 2.0    # RAM per RAW file read ahead (~80 MB each, ample headroom)
 
 
 def _default_cgroup_root() -> Path | None:
@@ -204,7 +207,7 @@ def recommend_worker_profile(cpus: int | None = None,
     """The worker concurrency for a machine with `cpus` logical CPUs and `memory_gib` RAM
     (detected when None): cpus // 2 decode workers (2..16; the measured sweet spot), at most one
     per 1.5 GiB; cpus // 4 ExifTool processes (2..6, never more than decode workers); one RAW
-    read ahead per 4 GiB (2..12; 6 when RAM is unknown)."""
+    read ahead per 2 GiB (2..24; 6 when RAM is unknown)."""
     eff_cpus = max(1, cpus if cpus is not None else detect_effective_cpus())
     mem = memory_gib if memory_gib is not None else detect_available_memory_gib()
     base_workers = max(1, eff_cpus) if eff_cpus <= 2 else max(2, min(16, eff_cpus // 2))
@@ -216,7 +219,7 @@ def recommend_worker_profile(cpus: int | None = None,
     exif_pool = (max(1, min(2, eff_cpus)) if eff_cpus < 4
                  else max(2, min(6, eff_cpus // 4)))
     exif_pool = min(exif_pool, max(1, raw_workers))
-    prefetch_q = 6 if mem is None else max(2, min(12, int(mem // _MEM_PER_PREFETCH_SLOT_GIB)))
+    prefetch_q = 6 if mem is None else max(2, min(24, int(mem // _MEM_PER_PREFETCH_SLOT_GIB)))
     return WorkerHardwareProfile(effective_cpus=eff_cpus, memory_gib=mem,
                                  raw_decode_workers=raw_workers, exiftool_pool_size=exif_pool,
                                  prefetch_queue=prefetch_q)
@@ -235,3 +238,22 @@ def resolve_worker_profile(settings: Settings, *, cpus: int | None = None,
                             else rec.exiftool_pool_size),
         prefetch_queue=(settings.prefetch_queue if settings.prefetch_queue > 0
                         else rec.prefetch_queue))
+
+
+# ---------------------------------------------------------------------------
+# idle memory release
+# ---------------------------------------------------------------------------
+
+def trim_process_memory() -> bool:
+    """Collect garbage and, on Linux (glibc), hand freed heap pages back to the OS with
+    malloc_trim(0), so an idle worker does not sit on the peak of its last job. Returns True
+    when malloc_trim ran; False elsewhere or when libc has no malloc_trim."""
+    gc.collect()
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+        return True
+    except Exception:
+        return False

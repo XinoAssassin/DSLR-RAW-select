@@ -241,7 +241,8 @@ def test_arw_to_dng_lifecycle_keeps_id_marks_and_high_res_preview(settings, stor
         assert runner.run_scan_job(store.create_job("scan", None)["id"])["status"] == "done"
         both = store.get_photo(pid)
         assert both["has_redundant_arw_dng_pair"]
-        assert both["pixel_rel_path"].endswith(".ARW") and both["lr_sync_rel_path"].endswith(".DNG")
+        assert both["pixel_rel_path"].endswith(".ARW")
+        assert both["lr_sync_rel_path"].endswith(".DNG")
         assert [p["id"] for p in store.list_photos(has_redundant_arw_dng=True)] == [pid]
         assert store.list_photos(has_redundant_arw_dng=False) == []
 
@@ -570,6 +571,106 @@ def test_worker_pools_are_reused_across_cull_jobs_and_shut_down_on_close(
     assert runner._diag_pool is None and runner._ingest_pool is None
     assert not any(t.is_alive() for t in pool._threads)
     assert not any(t.is_alive() for t in ingest_pools[0]._threads)
+
+
+def test_worker_loop_releases_idle_pools_and_recreates_on_next_job(
+    settings, store, broker, monkeypatch
+):
+    """After worker_idle_release_s without a job the loop shuts the ingest / half-decode pools
+    and the owned ExifTool pool down; the next job creates fresh ones."""
+    import threading
+
+    from rawselect.imaging import RawCorruptError
+
+    shoots = ("2025-05-17", "2025-05-18")
+    for n, shoot in enumerate(shoots):
+        for i in range(2):
+            _write_raw(settings.media_root / "2025" / shoot / f"_NJS02{i:02d}.ARW", 800, 600,
+                       seed=10 * n + i)
+
+    def corrupt(_data):
+        raise RawCorruptError("synthetic")
+
+    monkeypatch.setattr(runner_mod, "decode_raw_half", corrupt)
+    monkeypatch.setattr(runner_mod, "ExifToolPool", lambda size: _FakeExif())
+    settings = Settings(media_root=settings.media_root, thumbs_dir=settings.thumbs_dir,
+                        previews_dir=settings.previews_dir, exiftool_pool_size=1,
+                        raw_decode_workers=2, worker_idle_release_s=0.1)
+
+    after_job: list[tuple] = []             # (diag pool, ingest pool, exif pool) after each job
+    released_from: list[tuple] = []
+    released = threading.Event()
+    orig_run_job = IngestAndCacheJobRunner.run_job
+    orig_release = IngestAndCacheJobRunner.release_idle_resources
+
+    def spy_run_job(self, job):
+        out = orig_run_job(self, job)
+        after_job.append((self._diag_pool, self._ingest_pool, self._exif_pool))
+        return out
+
+    def spy_release(self):
+        before = (self._diag_pool, self._ingest_pool, self._exif_pool)
+        ok = orig_release(self)
+        if ok:
+            assert self._diag_pool is None and self._ingest_pool is None
+            assert self._exif_pool is None
+            released_from.append(before)
+            released.set()
+        return ok
+
+    monkeypatch.setattr(IngestAndCacheJobRunner, "run_job", spy_run_job)
+    monkeypatch.setattr(IngestAndCacheJobRunner, "release_idle_resources", spy_release)
+
+    def enqueue(shoot: str) -> str:
+        rel = f"2025/{shoot}"
+        job = store.create_job("scan", rel)
+        asyncio.run(broker.enqueue(Job("scan", {"target_dir": rel}, job_id=job["id"])))
+        return job["id"]
+
+    job_ids = [enqueue(shoots[0])]
+    outcome: dict = {}
+
+    def work():
+        try:
+            outcome["handled"] = run_worker_loop(settings, store, broker, max_jobs=2,
+                                                 poll_timeout_s=0.05)
+        except Exception as e:              # surfaced on the test thread below
+            outcome["error"] = e
+
+    worker = threading.Thread(target=work, name="test-worker-loop", daemon=True)
+    worker.start()
+    assert released.wait(timeout=60), outcome.get("error") or "no idle release"
+    job_ids.append(enqueue(shoots[1]))
+    worker.join(timeout=60)
+    assert not worker.is_alive()
+    assert "error" not in outcome, outcome.get("error")
+
+    assert outcome["handled"] == 2
+    assert [store.get_job(j)["status"] for j in job_ids] == ["done", "done"]
+    assert len(after_job) == 2 and len(released_from) == 1
+    job1, job2 = after_job
+    assert all(p is not None for p in job1) and released_from[0] == job1
+    assert all(p is not None for p in job2)
+    assert all(new is not old for new, old in zip(job2, job1, strict=True))     # recreated
+    assert not any(t.is_alive() for t in job1[0]._threads)
+    assert not any(t.is_alive() for t in job1[1]._threads)
+
+
+def test_release_idle_resources_without_open_pools_keeps_an_injected_exif_pool(
+    settings, store, broker
+):
+    class _ClosingExif(_FakeExif):
+        closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    exif = _ClosingExif()
+    with IngestAndCacheJobRunner(settings, store, broker, exif_pool=exif) as runner:
+        assert runner.release_idle_resources() is False
+        runner._exif()                              # the injected source, not a new pool
+        assert runner.release_idle_resources() is False
+        assert runner._exif_pool is exif and exif.closed == 0
 
 
 def test_capture_wall_time_preserved_across_utc_postgres_and_legacy_raw_tags():

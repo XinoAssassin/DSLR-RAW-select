@@ -621,6 +621,92 @@ def test_cull_without_ml_client_still_diagnoses_and_culls(settings, libraw):
     assert photos["_NJS0203"]["focus_crop_key"] and photos["_NJS0203"]["main_face"]
 
 
+# ---------------------------------------------------------------------------
+# crop IQA overlapping the diagnostic pass
+# ---------------------------------------------------------------------------
+
+def test_diagnose_overlaps_crop_iqa_async_batches(settings, ml, libraw, monkeypatch):
+    """The first full IQA_BATCH of crops is scored while the half decodes go on: the last two
+    diagnoses wait for that call to start, so it provably begins before the pass ends. The
+    remainder is scored by _crop_iqa_pass, and every store write stays on the job's thread."""
+    batch = runner_mod.IQA_BATCH
+    n = batch + 2
+    day = settings.media_root / REL_DIR
+    by_stem = {}
+    for i in range(n):
+        stem, tag = f"_NJS05{i:02d}", f"Q{i:02d}"
+        write_raw(day / f"{stem}.ARW", tag, textured(540, 808, seed=100 + i))
+        libraw.register(tag, textured(1200, 1800, seed=200 + i))
+        by_stem[stem] = {"capture_epoch": T0 + 10.0 * i}
+    exif = FakeExif(by_stem)
+    settings.raw_decode_workers = 2
+    store = InMemoryM0Store()
+
+    main_tid = threading.get_ident()
+    store_tids: set[int] = set()
+    orig_save = store.save_quality_metrics
+
+    def spy_save(*args, **kwargs):
+        store_tids.add(threading.get_ident())
+        return orig_save(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_quality_metrics", spy_save)
+
+    lock = threading.Lock()
+    iqa_started = threading.Event()
+    batch_sizes: list[int] = []
+    iqa_threads: list[str] = []
+    diag_done_at_first_iqa: list[int] = []
+    late_saw_iqa: list[bool] = []
+    counts = {"started": 0, "finished": 0}
+    orig_iqa = ml.infer_crop_blur_iqa
+
+    def spy_iqa(crop_keys=None, *args, **kwargs):
+        with lock:
+            batch_sizes.append(len(crop_keys))
+            iqa_threads.append(threading.current_thread().name)
+            if not diag_done_at_first_iqa:
+                diag_done_at_first_iqa.append(counts["finished"])
+        iqa_started.set()
+        return orig_iqa(crop_keys, *args, **kwargs)
+
+    monkeypatch.setattr(ml, "infer_crop_blur_iqa", spy_iqa)
+
+    with IngestAndCacheJobRunner(settings, store, InMemoryJobBroker(), exif_pool=exif,
+                                 ml_client=ml) as runner:
+        orig_diag = runner._diagnose_one
+
+        def spy_diag(item, data, yunet, landmarker):
+            with lock:
+                counts["started"] += 1
+                nth = counts["started"]
+            out = orig_diag(item, data, yunet, landmarker)
+            if nth > batch:                     # the last two: not before the batch is out
+                saw = iqa_started.wait(timeout=2.0)
+                with lock:
+                    late_saw_iqa.append(saw)
+            with lock:
+                counts["finished"] += 1
+            return out
+
+        monkeypatch.setattr(runner, "_diagnose_one", spy_diag)
+        summary = runner.run_scan_job(store.create_job("scan", REL_DIR)["id"], REL_DIR)
+
+    assert summary["status"] == "done" and summary["errors"] == [], summary
+    assert summary["diagnostic"]["ok"] == n
+    assert summary["crop_iqa"]["scored"] == n and summary["crop_iqa"]["errors"] == []
+    assert batch_sizes == [batch, 2]
+    iqa_started_before_diag_end = bool(diag_done_at_first_iqa) and diag_done_at_first_iqa[0] < n
+    assert iqa_started_before_diag_end and late_saw_iqa == [True, True]
+    assert iqa_threads[0].startswith("rawselect-iqa-async")
+    assert iqa_threads[1] == threading.current_thread().name       # the remainder: in line
+    assert store_tids == {main_tid}
+    photos = _by_stem(store)
+    assert len(photos) == n
+    for p in photos.values():
+        assert store.get_quality_metrics(p["id"])["topiq_crop"] is not None, p["stem"]
+
+
 def test_store_m2_round_trip_and_backend_guard():
     from rawselect.common import FileKind
     from rawselect.db.repos import EmbeddingBackendMismatchError
