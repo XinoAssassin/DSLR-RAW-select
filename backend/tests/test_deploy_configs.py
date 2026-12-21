@@ -70,7 +70,7 @@ def test_exactly_five_services(services: dict) -> None:
 
 def test_postgres(services: dict) -> None:
     pg = services["rawselect-postgres"]
-    assert pg["image"] == "pgvector/pgvector:pg18"
+    assert pg["image"] == "pgvector/pgvector:pg19"
     assert pg["mem_limit"] == "2g"
     assert pg["shm_size"] == "256m"
     cmd = " ".join(pg["command"])

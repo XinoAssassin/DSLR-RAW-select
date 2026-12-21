@@ -16,7 +16,7 @@ x-db-env: &db-env
 services:
   rawselect-postgres:
     container_name: rawselect-postgres
-    image: pgvector/pgvector:pg18
+    image: pgvector/pgvector:pg19
     restart: unless-stopped
     mem_limit: 2g
     shm_size: 256m

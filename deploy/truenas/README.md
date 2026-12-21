@@ -4,7 +4,7 @@ Five-container Immich-style deployment ([`docs/architecture.md`](../../docs/arch
 
 | Service | Image | GPU | Photo library `/media/dslr` | Host port |
 |---|---|---|---|---|
-| `rawselect-postgres` | `pgvector/pgvector:pg18` | – | – | – |
+| `rawselect-postgres` | `pgvector/pgvector:pg19` | – | – | – |
 | `rawselect-valkey` | `valkey/valkey:8-alpine` | – | – | – |
 | `rawselect-server` | `ghcr.io/<owner>/rawselect-cpu` / `backend/Dockerfile.cpu` | – | read-write, `_trash` moves only | `SERVER_PORT` (8780) |
 | `rawselect-worker` | `ghcr.io/<owner>/rawselect-cpu` / `backend/Dockerfile.cpu` | – | **read-only** | – |
@@ -27,7 +27,7 @@ zfs create -o recordsize=1M   -o com.sun:auto-snapshot=false highspeed/appConfig
 
 | Dataset | `recordsize` | Container path | Snapshots |
 |---|---|---|---|
-| `pgdata` | 16K (PostgreSQL 18 + pgvector on NVMe/zstd) | `/var/lib/postgresql` | **on** — the only non-rebuildable state |
+| `pgdata` | 16K (PostgreSQL 19 + pgvector on NVMe/zstd) | `/var/lib/postgresql` | **on** — the only non-rebuildable state |
 | `valkey` | 16K | `/data` | off |
 | `thumbs` | 32K (15–30 KB grid thumbnails) | `/cache/thumbs` | off — rebuildable cache |
 | `previews` | 128K (~120–350 KB previews / 1:1 crops) | `/cache/previews` | off — rebuildable cache |
