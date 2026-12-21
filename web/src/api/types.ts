@@ -235,10 +235,11 @@ export interface SetSceneCategoryResponse {
 // marks
 // ---------------------------------------------------------------------------
 
-/** At least one of the two must be given. */
+/** At least one field must be given. */
 export interface MarkRequest {
   user_pick?: UserPick | null;
   user_stars?: number | null;
+  accepted_suggestion?: boolean | null;
 }
 
 export interface MarkResponse {

@@ -342,7 +342,8 @@ class M0Store(Protocol):
                     offset: int = 0) -> list[dict]: ...
     def get_photo(self, photo_id: int) -> dict | None: ...
     def set_mark(self, photo_id: int, *, user_pick: int | None = None,
-                 user_stars: int | None = None) -> dict: ...
+                 user_stars: int | None = None,
+                 accepted_suggestion: bool | None = None) -> dict: ...
 
     # trash and the Lightroom queue
     def record_trashed_files(self, photo_id: int | None,
@@ -684,20 +685,30 @@ class PostgresM0Store:
             return self._views(conn, [row])[0] if row else None
 
     def set_mark(self, photo_id: int, *, user_pick: int | None = None,
-                 user_stars: int | None = None) -> dict:
+                 user_stars: int | None = None,
+                 accepted_suggestion: bool | None = None) -> dict:
         _validate_mark(user_pick, user_stars)
+        eff_acc = (bool(accepted_suggestion) if accepted_suggestion is not None
+                   else (False if user_pick is not None else None))
         with self._pool.connection() as conn:
             if _q_one(conn, "SELECT id FROM photos WHERE id = %s", (photo_id,)) is None:
                 raise KeyError(f"no photo {photo_id}")
             row = _q_one(conn, """
-                INSERT INTO marks (photo_id, user_pick, user_stars)
-                VALUES (%(id)s, COALESCE(%(pick)s::smallint, 0), %(stars)s::smallint)
+                INSERT INTO marks (photo_id, user_pick, user_stars, accepted_suggestion)
+                VALUES (%(id)s, COALESCE(%(pick)s::smallint, 0),
+                        NULLIF(%(stars)s::smallint, 0),
+                        COALESCE(%(acc)s::boolean, FALSE))
                 ON CONFLICT (photo_id) DO UPDATE SET
                     user_pick = COALESCE(%(pick)s::smallint, marks.user_pick),
-                    user_stars = COALESCE(%(stars)s::smallint, marks.user_stars),
+                    user_stars = CASE
+                        WHEN %(stars)s::smallint IS NULL THEN marks.user_stars
+                        WHEN %(stars)s::smallint = 0 THEN NULL
+                        ELSE %(stars)s::smallint
+                    END,
+                    accepted_suggestion = COALESCE(%(acc)s::boolean, marks.accepted_suggestion),
                     updated_at = now()
                 RETURNING user_pick, user_stars, accepted_suggestion, updated_at""",
-                {"id": photo_id, "pick": user_pick, "stars": user_stars})
+                {"id": photo_id, "pick": user_pick, "stars": user_stars, "acc": eff_acc})
             if user_pick in (0, 1):
                 LrSyncRepository(conn).cancel(photo_id)
         return _mark_view(photo_id, row)
@@ -795,8 +806,21 @@ class PostgresM0Store:
             return AnalysisRepository(conn).quality_metrics(shoot=shoot)
 
     def save_cull_decisions(self, decisions: list[CullFrameDecision]) -> int:
+        rows = [_cull_row(d) for d in decisions]
+        non_deletable_ids = [r["photo_id"] for r in rows if not r["deletable"]]
         with self._pool.connection() as conn:
-            return AnalysisRepository(conn).upsert_cull([_cull_row(d) for d in decisions])
+            count = AnalysisRepository(conn).upsert_cull(rows)
+            if non_deletable_ids:
+                released = _q_all(conn, """
+                    UPDATE marks
+                    SET user_pick = 0, accepted_suggestion = FALSE, updated_at = now()
+                    WHERE photo_id = ANY(%s) AND accepted_suggestion AND user_pick = -1
+                    RETURNING photo_id""", (non_deletable_ids,))
+                if released:
+                    lr = LrSyncRepository(conn)
+                    for r in released:
+                        lr.cancel(r["photo_id"])
+            return count
 
     def get_cull_results_for_shoot(self, shoot: str) -> dict[int, dict]:
         with self._pool.connection() as conn:
@@ -1215,7 +1239,8 @@ class InMemoryM0Store:
             return self._photo_view(photo_id) if photo_id in self._photos else None
 
     def set_mark(self, photo_id: int, *, user_pick: int | None = None,
-                 user_stars: int | None = None) -> dict:
+                 user_stars: int | None = None,
+                 accepted_suggestion: bool | None = None) -> dict:
         _validate_mark(user_pick, user_stars)
         with self._lock:
             self._photo(photo_id)
@@ -1224,7 +1249,11 @@ class InMemoryM0Store:
             if user_pick is not None:
                 mark["user_pick"] = user_pick
             if user_stars is not None:
-                mark["user_stars"] = user_stars
+                mark["user_stars"] = None if user_stars == 0 else user_stars
+            if accepted_suggestion is not None:
+                mark["accepted_suggestion"] = bool(accepted_suggestion)
+            elif user_pick is not None:
+                mark["accepted_suggestion"] = False
             mark["updated_at"] = _now()
             if user_pick in (0, 1):
                 for qid in [qid for qid, q in self._lr_queue.items()
@@ -1406,9 +1435,26 @@ class InMemoryM0Store:
     def save_cull_decisions(self, decisions: list[CullFrameDecision]) -> int:
         rows = [_cull_row(d) for d in decisions]
         with self._lock:
+            now = _now()
+            released_ids: set[int] = set()
             for r in rows:
-                self._photo(r["photo_id"])
-                self._cull[r["photo_id"]] = {**r, "updated_at": _now()}
+                pid = r["photo_id"]
+                self._photo(pid)
+                self._cull[pid] = {**r, "updated_at": now}
+                if not r["deletable"]:
+                    mark = self._marks.get(pid)
+                    if (mark is not None and mark.get("accepted_suggestion")
+                            and mark.get("user_pick") == -1):
+                        mark["user_pick"] = 0
+                        mark["accepted_suggestion"] = False
+                        mark["updated_at"] = now
+                        released_ids.add(pid)
+            if released_ids:
+                for qid in [qid for qid, q in self._lr_queue.items()
+                            if q["photo_id"] in released_ids
+                            and q["action"] == LR_ACTION_REJECT_FLAG
+                            and q["synced_at"] is None]:
+                    del self._lr_queue[qid]
         return len(rows)
 
     def get_cull_results_for_shoot(self, shoot: str) -> dict[int, dict]:

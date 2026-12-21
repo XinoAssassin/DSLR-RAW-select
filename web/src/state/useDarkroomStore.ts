@@ -846,7 +846,14 @@ export function useDarkroomStore(): DarkroomStore {
     async (photoId: number, patch: MarkRequest): Promise<boolean> => {
       const optimistic: Partial<PhotoView> = {};
       if (patch.user_pick != null) optimistic.user_pick = patch.user_pick;
-      if (patch.user_stars != null) optimistic.user_stars = patch.user_stars;
+      if (patch.user_stars != null) {
+        optimistic.user_stars = patch.user_stars === 0 ? null : patch.user_stars;
+      }
+      if (patch.accepted_suggestion != null) {
+        optimistic.accepted_suggestion = patch.accepted_suggestion;
+      } else if (patch.user_pick != null) {
+        optimistic.accepted_suggestion = false;
+      }
       if (!Object.keys(optimistic).length) return false;
 
       const before = findPhoto(photoId);
@@ -888,7 +895,7 @@ export function useDarkroomStore(): DarkroomStore {
     async (photoId: number): Promise<boolean> => {
       const p = findPhoto(photoId);
       if (!p) return false;
-      return markPhoto(photoId, { user_pick: p.deletable ? -1 : 1 });
+      return markPhoto(photoId, { user_pick: p.deletable ? -1 : 1, accepted_suggestion: true });
     },
     [findPhoto, markPhoto],
   );

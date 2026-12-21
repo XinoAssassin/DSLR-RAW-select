@@ -20,9 +20,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from rawselect.common import PreviewColorSpace, PreviewSourceKind, Settings, adobe_rgb_icc
+from rawselect.common.types import CullTier
 from rawselect.ingest import ExtractedExif
 from rawselect.queue import InMemoryJobBroker, JobEvent, JobStatus
 from rawselect.server.app import create_server_app
+from rawselect.stages import CullFrameDecision
 from rawselect.worker import IngestAndCacheJobRunner, InMemoryM0Store, PostgresM0Store
 
 SHOOT = "2025-05-17"
@@ -628,3 +630,264 @@ def test_unreject_mark_cancels_pending_lightroom_reject(settings, store, broker,
     pg_store.set_mark(1, user_pick=-1)
     assert pool.connections == 4
     assert not any("DELETE FROM lr_sync_queue" in sql for sql, _ in executed)
+
+
+def test_m4_star_reset_clears_user_stars_to_null(settings, store, broker, client, runner):
+    """M4: user_stars=0 clears user_stars back to NULL/None so model_stars is shown again."""
+    day = settings.media_root / "2025" / SHOOT
+    _write_raw(day / "_NJS0001.ARW", 400, 300, seed=1)
+
+    assert client.post("/api/v1/jobs/scan", json={"mode": "ingest_only"}).status_code == 202
+    assert _work_one(runner, broker)["status"] == "done"
+    (photo,) = client.get("/api/v1/photos").json()["items"]
+    pid = photo["id"]
+
+    store.save_cull_decisions([
+        CullFrameDecision(
+            photo_id=pid, scene_id="s1", scene_category="portrait", category_manual=False,
+            group_id=None, tier=CullTier.KEEP, deletable=False, stars=3,
+            quality_pct=0.75, reasons=[],
+        ),
+    ])
+
+    r = client.post(f"/api/v1/photos/{pid}/mark", json={"user_stars": 4})
+    assert r.status_code == 200 and r.json()["user_stars"] == 4
+    cur = client.get(f"/api/v1/photos/{pid}").json()
+    assert cur["user_stars"] == 4 and cur["model_stars"] == 3
+
+    r0 = client.post(f"/api/v1/photos/{pid}/mark", json={"user_stars": 0})
+    assert r0.status_code == 200 and r0.json()["user_stars"] is None
+    after = client.get(f"/api/v1/photos/{pid}").json()
+    assert after["user_stars"] is None and after["model_stars"] == 3
+
+    # Verify PostgresM0Store.set_mark SQL resets 0 -> NULL and handles eff_acc
+    executed: list[tuple[str, object]] = []
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self._one: dict | None = None
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql: str, params=None) -> None:
+            executed.append((sql, params))
+            if "SELECT id FROM photos" in sql:
+                self._one = {"id": 1}
+            elif "INSERT INTO marks" in sql:
+                stars = None if params["stars"] == 0 else params["stars"]
+                acc = bool(params["acc"]) if params["acc"] is not None else False
+                self._one = {
+                    "user_pick": params["pick"] if params["pick"] is not None else 0,
+                    "user_stars": stars,
+                    "accepted_suggestion": acc,
+                    "updated_at": None,
+                }
+
+        def fetchone(self):
+            return self._one
+
+    class _FakeConn:
+        def cursor(self, **kwargs):
+            return _FakeCursor()
+
+    class _FakePool:
+        def connection(self):
+            class _Ctx:
+                def __enter__(self):
+                    return _FakeConn()
+
+                def __exit__(self, *args):
+                    return False
+
+            return _Ctx()
+
+    pg_store = PostgresM0Store(_FakePool())
+
+    res = pg_store.set_mark(1, user_stars=0)
+    assert res["user_stars"] is None
+    insert_sql, insert_params = next((s, p) for s, p in executed if "INSERT INTO marks" in s)
+    assert "NULLIF(%(stars)s::smallint, 0)" in insert_sql
+    assert "WHEN %(stars)s::smallint = 0 THEN NULL" in insert_sql
+    assert insert_params == {"id": 1, "pick": None, "stars": 0, "acc": None}
+
+    executed.clear()
+    res_acc = pg_store.set_mark(1, user_pick=-1, accepted_suggestion=True)
+    assert res_acc["accepted_suggestion"] is True
+    _, params_acc = next((s, p) for s, p in executed if "INSERT INTO marks" in s)
+    assert params_acc["acc"] is True
+
+    executed.clear()
+    res_manual = pg_store.set_mark(1, user_pick=-1)
+    assert res_manual["accepted_suggestion"] is False
+    _, params_manual = next((s, p) for s, p in executed if "INSERT INTO marks" in s)
+    assert params_manual["acc"] is False
+
+
+def test_m4_accepted_suggestion_and_recull_release(settings, store, broker, client, runner):
+    """M4: accepted_suggestion flows through /mark; save_cull_decisions releases AI-accepted
+    rejects (and cancels their pending LR rejects) when deletable becomes False, while manual
+    rejects, AI-accepted keeps, and still-deletable frames stay untouched."""
+    day = settings.media_root / "2025" / SHOOT
+    _write_raw(day / "_NJS0001.ARW", 400, 300, seed=1)
+    _write_raw(day / "_NJS0002.ARW", 400, 300, seed=2)
+    _write_raw(day / "_NJS0003.ARW", 400, 300, seed=3)
+
+    assert client.post("/api/v1/jobs/scan", json={"mode": "ingest_only"}).status_code == 202
+    assert _work_one(runner, broker)["status"] == "done"
+    p1, p2, p3 = (p["id"] for p in client.get("/api/v1/photos").json()["items"])
+
+    def _decision(pid: int, *, deletable: bool) -> CullFrameDecision:
+        return CullFrameDecision(
+            photo_id=pid,
+            scene_id="s1",
+            scene_category="portrait" if deletable else "documentary",
+            category_manual=not deletable,
+            group_id=None,
+            tier=CullTier.REJECT_HARD if deletable else CullTier.KEEP,
+            deletable=deletable,
+            stars=2 if deletable else 4,
+            quality_pct=0.2 if deletable else 0.8,
+            reasons=["eyes_closed"] if deletable else [],
+        )
+
+    store.save_cull_decisions([
+        _decision(p1, deletable=True),
+        _decision(p2, deletable=True),
+        _decision(p3, deletable=False),
+    ])
+
+    # p1: AI-accepted reject; p2: manual reject; p3: AI-accepted keep
+    r1 = client.post(
+        f"/api/v1/photos/{p1}/mark", json={"user_pick": -1, "accepted_suggestion": True}
+    )
+    assert r1.status_code == 200
+    assert (r1.json()["user_pick"], r1.json()["accepted_suggestion"]) == (-1, True)
+
+    # Changing stars alone preserves accepted_suggestion=True
+    r1_stars = client.post(f"/api/v1/photos/{p1}/mark", json={"user_stars": 4})
+    assert r1_stars.status_code == 200
+    assert (r1_stars.json()["user_stars"], r1_stars.json()["accepted_suggestion"]) == (4, True)
+
+    r2 = client.post(f"/api/v1/photos/{p2}/mark", json={"user_pick": -1})
+    assert r2.status_code == 200
+    assert (r2.json()["user_pick"], r2.json()["accepted_suggestion"]) == (-1, False)
+
+    r3 = client.post(
+        f"/api/v1/photos/{p3}/mark", json={"user_pick": 1, "accepted_suggestion": True}
+    )
+    assert r3.status_code == 200
+    assert (r3.json()["user_pick"], r3.json()["accepted_suggestion"]) == (1, True)
+
+    # Enqueue LR rejects for p1 and p2
+    enq = client.post("/api/v1/lightroom/enqueue-rejects", json={"photo_ids": [p1, p2]})
+    assert enq.status_code == 200
+    assert [q["photo_id"] for q in client.get("/api/v1/lightroom/pending-rejects").json()] == [
+        p1, p2
+    ]
+
+    # Re-cull where p1 still deletable: nothing released
+    store.save_cull_decisions([
+        _decision(p1, deletable=True),
+        _decision(p2, deletable=True),
+        _decision(p3, deletable=False),
+    ])
+    p1_view = client.get(f"/api/v1/photos/{p1}").json()
+    assert (p1_view["user_pick"], p1_view["accepted_suggestion"]) == (-1, True)
+    assert [q["photo_id"] for q in client.get("/api/v1/lightroom/pending-rejects").json()] == [
+        p1, p2
+    ]
+
+    # Re-cull where p1 and p2 are no longer deletable:
+    # p1 released & LR reject cancelled; p2 manual reject & LR reject preserved; p3 keep untouched
+    store.save_cull_decisions([
+        _decision(p1, deletable=False),
+        _decision(p2, deletable=False),
+        _decision(p3, deletable=False),
+    ])
+    p1_after = client.get(f"/api/v1/photos/{p1}").json()
+    p2_after = client.get(f"/api/v1/photos/{p2}").json()
+    p3_after = client.get(f"/api/v1/photos/{p3}").json()
+    assert (p1_after["user_pick"], p1_after["accepted_suggestion"], p1_after["user_stars"]) == (
+        0, False, 4
+    )
+    assert (p2_after["user_pick"], p2_after["accepted_suggestion"]) == (-1, False)
+    assert (p3_after["user_pick"], p3_after["accepted_suggestion"]) == (1, True)
+    assert [q["photo_id"] for q in client.get("/api/v1/lightroom/pending-rejects").json()] == [p2]
+
+    # Manual pick supersedes an earlier AI-accepted suggestion
+    r3_manual = client.post(f"/api/v1/photos/{p3}/mark", json={"user_pick": 1})
+    assert r3_manual.status_code == 200 and r3_manual.json()["accepted_suggestion"] is False
+
+    # Verify PostgresM0Store.save_cull_decisions runs the release UPDATE + LR cancel in one tx
+    executed: list[tuple[str, object]] = []
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self._rows: list[dict] = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def executemany(self, sql: str, seq) -> None:
+            rows = list(seq)
+            executed.append((sql, rows))
+            self.rowcount = len(rows)
+
+        def execute(self, sql: str, params=None) -> None:
+            executed.append((sql, params))
+            if "UPDATE marks" in sql:
+                self._rows = [{"photo_id": p1}]
+                self.rowcount = 1
+            elif "DELETE FROM lr_sync_queue" in sql:
+                self.rowcount = 1
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def cursor(self, **kwargs):
+            return _FakeCursor()
+
+    class _FakePool:
+        def __init__(self) -> None:
+            self.connections = 0
+
+        def connection(self):
+            pool = self
+
+            class _Ctx:
+                def __enter__(self):
+                    pool.connections += 1
+                    return _FakeConn()
+
+                def __exit__(self, *args):
+                    return False
+
+            return _Ctx()
+
+    pool = _FakePool()
+    pg_store = PostgresM0Store(pool)
+
+    # All deletable -> no UPDATE marks query
+    pg_store.save_cull_decisions([_decision(p1, deletable=True)])
+    assert pool.connections == 1
+    assert not any("UPDATE marks" in sql for sql, _ in executed)
+
+    # Non-deletable -> UPDATE marks + DELETE FROM lr_sync_queue for released photo_ids in same tx
+    executed.clear()
+    pg_store.save_cull_decisions([_decision(p1, deletable=False), _decision(p2, deletable=True)])
+    assert pool.connections == 2
+    update_sql, update_params = next((s, p) for s, p in executed if "UPDATE marks" in s)
+    assert "accepted_suggestion AND user_pick = -1" in update_sql
+    assert update_params == ([p1],)
+    cancel_calls = [(s, p) for s, p in executed if "DELETE FROM lr_sync_queue" in s]
+    assert len(cancel_calls) == 1 and cancel_calls[0][1][0] == p1

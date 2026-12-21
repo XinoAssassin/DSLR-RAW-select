@@ -114,6 +114,7 @@ class SceneCategoryRequest(BaseModel):
 class MarkRequest(BaseModel):
     user_pick: int | None = Field(default=None, ge=-1, le=1, description="1 keep, -1 reject")
     user_stars: int | None = Field(default=None, ge=0, le=5)
+    accepted_suggestion: bool | None = None
 
 
 class TrashRequest(BaseModel):
@@ -861,11 +862,13 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
 
     @app.post("/api/v1/photos/{photo_id}/mark")
     def mark_photo(photo_id: int, body: MarkRequest, store: StoreDep) -> dict:
-        if body.user_pick is None and body.user_stars is None:
-            raise HTTPException(400, "nothing to set: give user_pick and/or user_stars")
+        if body.user_pick is None and body.user_stars is None and body.accepted_suggestion is None:
+            raise HTTPException(
+                400, "nothing to set: give user_pick, user_stars and/or accepted_suggestion")
         try:
             return store.set_mark(photo_id, user_pick=body.user_pick,
-                                  user_stars=body.user_stars)
+                                  user_stars=body.user_stars,
+                                  accepted_suggestion=body.accepted_suggestion)
         except KeyError as e:
             raise HTTPException(404, f"no photo {photo_id}") from e
         except ValueError as e:

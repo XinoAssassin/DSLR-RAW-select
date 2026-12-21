@@ -110,8 +110,8 @@ beforeEach(() => {
   vi.mocked(api.markPhoto).mockImplementation(async (photoId: number, body: MarkRequest) => ({
     photo_id: photoId,
     user_pick: body.user_pick ?? 0,
-    user_stars: body.user_stars ?? null,
-    accepted_suggestion: false,
+    user_stars: body.user_stars ? body.user_stars : null,
+    accepted_suggestion: body.accepted_suggestion ?? false,
     updated_at: null,
   }));
   vi.mocked(api.setSceneCategory).mockResolvedValue({
@@ -215,7 +215,9 @@ describe("darkroom hotkeys", () => {
     await waitFor(() => expect(api.markPhoto).toHaveBeenLastCalledWith(1, { user_stars: 4 }));
     // photo 1 is a suggested delete: accepting it rejects
     press("a");
-    await waitFor(() => expect(api.markPhoto).toHaveBeenLastCalledWith(1, { user_pick: -1 }));
+    await waitFor(() =>
+      expect(api.markPhoto).toHaveBeenLastCalledWith(1, { user_pick: -1, accepted_suggestion: true }),
+    );
     press("k");
     await waitFor(() => expect(api.setSceneCategory).toHaveBeenCalledWith(SHOOT, "s1", "documentary"));
 
@@ -226,6 +228,36 @@ describe("darkroom hotkeys", () => {
     press("ArrowLeft");
     expect(screen.getByTestId("grid-photo-1")).toHaveAttribute("aria-selected", "true");
     expect(api.markPhoto).toHaveBeenCalledTimes(6);
+  });
+
+  it("clears user_stars back to model_stars on pressing 0 and sends accepted_suggestion on A", async () => {
+    await renderApp();
+
+    const tile1 = () => screen.getByTestId("grid-photo-1");
+    expect(within(tile1()).getByTitle("模型星级")).toHaveTextContent("3★");
+
+    press("4");
+    await waitFor(() => expect(api.markPhoto).toHaveBeenLastCalledWith(1, { user_stars: 4 }));
+    expect(within(tile1()).getByTitle("我的星级")).toHaveTextContent("4★");
+
+    press("0");
+    await waitFor(() => expect(api.markPhoto).toHaveBeenLastCalledWith(1, { user_stars: 0 }));
+    expect(within(tile1()).getByTitle("模型星级")).toHaveTextContent("3★");
+
+    // photo 1 is deletable -> A sends reject + accepted_suggestion
+    press("a");
+    await waitFor(() =>
+      expect(api.markPhoto).toHaveBeenLastCalledWith(1, { user_pick: -1, accepted_suggestion: true }),
+    );
+
+    // photo 3 is keep (not deletable) -> A sends keep + accepted_suggestion
+    press("ArrowRight");
+    press("ArrowRight");
+    expect(screen.getByTestId("grid-photo-3")).toHaveAttribute("aria-selected", "true");
+    press("a");
+    await waitFor(() =>
+      expect(api.markPhoto).toHaveBeenLastCalledWith(3, { user_pick: 1, accepted_suggestion: true }),
+    );
   });
 
   it("toggles zen mode with Tab, hiding and restoring both rails", async () => {
