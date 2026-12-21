@@ -24,7 +24,7 @@ import numpy as np
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from ..common.paths import normalize_rel_dir
+from ..common.paths import infer_shoot_name, normalize_rel_dir
 from ..common.types import CullTier, FileKind, PreviewSourceKind
 from ..db.repos import (
     CULL_COLUMNS,
@@ -1059,7 +1059,7 @@ class InMemoryM0Store:
                 return None
             photo_id = next(self._photo_ids)
             self._photos[photo_id] = {
-                "id": photo_id, "shoot": shoot or plan.rel_dir.rsplit("/", 1)[-1] or "root",
+                "id": photo_id, "shoot": shoot or infer_shoot_name(plan.rel_dir),
                 "rel_dir": plan.rel_dir, "stem": plan.stem, "capture_time": None,
                 "capture_wall_time": None,
                 "capture_epoch": None, "orient": 0, "preview_cs": None,

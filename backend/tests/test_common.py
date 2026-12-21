@@ -151,8 +151,19 @@ def test_split_logical_key_outside_root(path):
 
 def test_infer_shoot_name():
     assert infer_shoot_name("2025/2025-05-17") == "2025-05-17"
+    assert infer_shoot_name("2024/2024-03-01") == "2024-03-01"
     assert infer_shoot_name("2025-05-17") == "2025-05-17"
+    assert infer_shoot_name("2025") == "2025"
     assert infer_shoot_name("") == "root"
+    assert infer_shoot_name("2025/20250517_portrait") == "20250517_portrait"
+    assert infer_shoot_name("2025/2025-05-17/selected") == "2025-05-17_selected"
+    assert infer_shoot_name("2024/misc") == "2024_misc"
+    assert infer_shoot_name("2025/misc") == "2025_misc"
+    assert infer_shoot_name("2024/misc") != infer_shoot_name("2025/misc")
+    assert infer_shoot_name("2025/b") == "2025_b"
+    assert infer_shoot_name("Trips/Japan") == "Trips_Japan"
+    assert infer_shoot_name("Trips/2025-05-01 Kyoto") == "Trips_2025-05-01 Kyoto"
+    assert infer_shoot_name(r"2024\misc") == "2024_misc"
 
 
 def test_sharded_cache_relpath_and_sha():

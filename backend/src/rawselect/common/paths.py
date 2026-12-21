@@ -5,6 +5,7 @@ the same row resolves on the container mount, a Windows share or a macOS volume.
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path, PurePath
 
 
@@ -62,9 +63,23 @@ def split_logical_key(media_root: Path, file_path: Path) -> tuple[str, str, str]
 
 
 def infer_shoot_name(rel_dir: str) -> str:
-    """Last segment of rel_dir ('2025/2025-05-17' -> '2025-05-17'), or 'root'."""
-    parts = normalize_rel_dir(rel_dir).split("/")
-    return parts[-1] or "root"
+    """Disambiguated shoot identifier for rel_dir with no '/' characters, or 'root'.
+
+    Drops a redundant leading 4-digit year segment when the second segment already begins
+    with that same year ('2025/2025-05-17' -> '2025-05-17'), then joins remaining path
+    segments with '_' ('2024/misc' -> '2024_misc', '2025/2025-05-17/selected' ->
+    '2025-05-17_selected')."""
+    parts = [p for p in normalize_rel_dir(rel_dir).split("/") if p]
+    if not parts:
+        return "root"
+    if len(parts) == 1:
+        return parts[0]
+    if (
+        re.fullmatch(r"(?:19|20)\d{2}", parts[0])
+        and re.match(rf"^{parts[0]}(?:$|[-_. ]|\d{{4}})", parts[1])
+    ):
+        parts = parts[1:]
+    return "_".join(parts)
 
 
 def sharded_cache_relpath(sha256_hex: str, suffix: str = "", ext: str = "jpg") -> str:

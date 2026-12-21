@@ -22,6 +22,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from ..common.paths import infer_shoot_name
 from ..common.types import FileKind, PreviewSourceKind, StageStatus
 
 LR_ACTION_REJECT_FLAG = "reject_flag"
@@ -489,7 +490,7 @@ class PhotoRepository(_Repo):
                 """INSERT INTO photos (shoot, rel_dir, stem) VALUES (%s, %s, %s)
                    ON CONFLICT (rel_dir, stem) DO UPDATE SET updated_at = now()
                    RETURNING id""",
-                (shoot or plan.rel_dir.rsplit("/", 1)[-1] or "root", plan.rel_dir, plan.stem))
+                (shoot or infer_shoot_name(plan.rel_dir), plan.rel_dir, plan.stem))
             photo_id = row["id"]
         if not plan.has_file_changes:
             return photo_id

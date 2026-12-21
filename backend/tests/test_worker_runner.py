@@ -328,7 +328,7 @@ def test_rescan_of_a_subdir_marks_only_files_gone_from_it(settings, store, broke
         assert summary["missing_marked"] == 1 and summary["groups"] == 0
     active = {p["rel_dir"]: [f["is_present"] for f in p["files"]] for p in store.list_photos()}
     assert active == {"2025/b": [True]}
-    assert [s["shoot"] for s in store.list_shoots()] == ["b"]
+    assert [s["shoot"] for s in store.list_shoots()] == ["2025_b"]
     assert store.folder_progress_counts() == {"2025/b": {"indexed_count": 1, "culled_count": 1}}
     with_missing = {
         p["rel_dir"]: [f["is_present"] for f in p["files"]]
@@ -828,3 +828,24 @@ def test_store_missing_photos_hidden_from_cull_and_search(settings, store, broke
     assert store.folder_progress_counts() == {REL_DIR: {"indexed_count": 1, "culled_count": 0}}
     assert [f["id"] for f in store.list_cull_frames(SHOOT)] == [pid2]
     assert [h["id"] for h in store.search_by_embedding("siglip2_b16", [1.0, 0.0])] == [pid2]
+
+
+def test_cross_year_generic_subfolders_get_distinct_shoots(settings, store, broker):
+    """M5 regression: generic subfolder names under distinct parent folders keep distinct
+    disambiguated shoot names and distinct HDR export paths."""
+    _write_raw(settings.media_root / "2024" / "misc" / "_A0001.ARW", 400, 300, seed=1)
+    _write_raw(settings.media_root / "2025" / "misc" / "_A0001.ARW", 400, 300, seed=2)
+    with IngestAndCacheJobRunner(settings, store, broker, exif_pool=_FakeExif()) as runner:
+        runner.run_scan_job(store.create_job("scan", None)["id"], mode="ingest_only")
+
+    shoots = {(s["shoot"], s["photo_count"]) for s in store.list_shoots()}
+    assert shoots == {("2024_misc", 1), ("2025_misc", 1)}
+
+    photos = {p["rel_dir"]: p for p in store.list_photos()}
+    assert photos["2024/misc"]["shoot"] == "2024_misc"
+    assert photos["2025/misc"]["shoot"] == "2025_misc"
+    hdr_paths = {rel: runner_mod.hdr_export_relpath(p) for rel, p in photos.items()}
+    assert hdr_paths == {
+        "2024/misc": "2024_misc/_A0001_hdr.jpg",
+        "2025/misc": "2025_misc/_A0001_hdr.jpg",
+    }
