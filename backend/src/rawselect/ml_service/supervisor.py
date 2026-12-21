@@ -33,6 +33,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 
 from rawselect.common import (
     Settings,
@@ -74,13 +75,19 @@ class MlSubprocessManager:
         settings: Settings,
         *,
         child_cmd_factory: Callable[[int], list[str]] | None = None,
-        startup_timeout_s: float = 60.0,
+        startup_timeout_s: float = 120.0,
         stop_timeout_s: float = 10.0,
+        unhealthy_after_failures: int = 3,
     ) -> None:
         self.settings = settings
         self._child_cmd_factory = child_cmd_factory or _default_child_cmd
         self.startup_timeout_s = startup_timeout_s
         self.stop_timeout_s = stop_timeout_s
+        # After this many back-to-back failed child startups (e.g. CUDA/torch permanently
+        # broken) `GET /health` turns 503 so the Docker healthcheck surfaces it.
+        self.unhealthy_after_failures = unhealthy_after_failures
+        self.consecutive_spawn_failures: int = 0
+        self.last_spawn_error: str | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._proc: asyncio.subprocess.Process | None = None
         self._port: int | None = None
@@ -156,19 +163,21 @@ class MlSubprocessManager:
             if old_client is not None:
                 with contextlib.suppress(Exception):
                     await old_client.aclose()
+            # A stop cancelled mid-reap can leave a still-running proc here; finish reaping it.
             with contextlib.suppress(Exception):
-                await old_proc.wait()
+                await self._reap_proc(old_proc)
 
         port = _pick_free_port()
         cmd = self._child_cmd_factory(port)
-        proc = await asyncio.create_subprocess_exec(*cmd, env=self._child_env())
+        proc: asyncio.subprocess.Process | None = None
         client = httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{port}",
             timeout=httpx.Timeout(600.0, connect=10.0),
             trust_env=False,
         )
-        deadline = time.monotonic() + self.startup_timeout_s
         try:
+            proc = await asyncio.create_subprocess_exec(*cmd, env=self._child_env())
+            deadline = time.monotonic() + self.startup_timeout_s
             while True:
                 if proc.returncode is not None:
                     raise RuntimeError(
@@ -187,11 +196,16 @@ class MlSubprocessManager:
                         f"within {self.startup_timeout_s:.1f}s"
                     )
                 await asyncio.sleep(0.05)
-        except BaseException:
+        except BaseException as e:
+            # Cancellation is not evidence of a broken child; only real errors count.
+            if isinstance(e, Exception):
+                self.consecutive_spawn_failures += 1
+                self.last_spawn_error = f"{type(e).__name__}: {e}"
             with contextlib.suppress(Exception):
                 await client.aclose()
-            with contextlib.suppress(Exception):
-                await self._reap_proc(proc)
+            if proc is not None:
+                with contextlib.suppress(Exception):
+                    await self._reap_proc(proc)
             raise
 
         self._proc = proc
@@ -199,6 +213,8 @@ class MlSubprocessManager:
         self._client = client
         self._last_used = time.monotonic()
         self.spawn_count += 1
+        self.consecutive_spawn_failures = 0
+        self.last_spawn_error = None
         log.info("rawselect-ml: started inference child (pid=%s, port=%d)", proc.pid, port)
         return client, port
 
@@ -230,7 +246,6 @@ class MlSubprocessManager:
         if self._proc is None and self._client is None:
             return False
         proc, client = self._proc, self._client
-        self._proc = None
         self._port = None
         self._client = None
         self._last_used = None
@@ -239,7 +254,14 @@ class MlSubprocessManager:
                 await client.aclose()
         pid = proc.pid if proc is not None else None
         if proc is not None:
-            await self._reap_proc(proc)
+            # Shielded, and `self._proc` stays set until the child has actually exited: if the
+            # caller (e.g. the idle watchdog during lifespan shutdown) is cancelled mid-reap, the
+            # SIGTERM -> SIGKILL escalation still runs and `shutdown()` can still find the proc.
+            try:
+                await asyncio.shield(self._reap_proc(proc))
+            finally:
+                if proc.returncode is not None and self._proc is proc:
+                    self._proc = None
         self.stop_count += 1
 
         cache_dirs = self._cache_dirs()
@@ -252,7 +274,7 @@ class MlSubprocessManager:
         evicted = await run_in_threadpool(_reclaim)
         log.info(
             "rawselect-ml: stopped inference child (pid=%s, reason=%s), "
-            "evicted %d cached model file(s)",
+            "advised POSIX_FADV_DONTNEED on %d cached model file(s)",
             pid,
             reason,
             evicted,
@@ -287,6 +309,24 @@ class MlSubprocessManager:
         async with self._lifecycle_lock:
             await self._stop_locked(reason="shutdown")
 
+    async def forward_if_alive(
+        self,
+        method: str,
+        path: str,
+        *,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response | None:
+        """Send a request to the running child; never spawns. `None` if the child is gone."""
+        client = self._client
+        if not self.is_alive or client is None:
+            return None
+        try:
+            return await client.request(method, path, content=content, headers=headers)
+        except httpx.HTTPError as e:
+            log.warning("rawselect-ml: %s %s to live child failed: %s", method, path, e)
+            return None
+
     async def probe_child_status(self) -> dict[str, Any] | None:
         """Best-effort `GET /status` against a running child; never spawns a sleeping child."""
         client = self._client
@@ -305,7 +345,7 @@ def create_ml_supervisor_app(
     settings: Settings | None = None,
     *,
     child_cmd_factory: Callable[[int], list[str]] | None = None,
-    startup_timeout_s: float = 60.0,
+    startup_timeout_s: float = 120.0,
     stop_timeout_s: float = 10.0,
 ) -> FastAPI:
     """Build the lightweight HTTP supervisor FastAPI app for `rawselect-ml`."""
@@ -348,11 +388,13 @@ def create_ml_supervisor_app(
         content_type = request.headers.get("content-type")
         if content_type:
             headers["content-type"] = content_type
+        query = request.url.query
+        target = f"{path}?{query}" if query else path
         try:
             async with supervisor.acquire_child() as (client, _port):
                 resp = await client.request(
                     method,
-                    path,
+                    target,
                     content=body,
                     headers=headers,
                 )
@@ -371,7 +413,18 @@ def create_ml_supervisor_app(
         )
 
     @app.get("/health")
-    async def health() -> dict[str, Any]:
+    async def health() -> Any:
+        if supervisor.consecutive_spawn_failures >= supervisor.unhealthy_after_failures:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "consecutive_spawn_failures": supervisor.consecutive_spawn_failures,
+                    "last_spawn_error": supervisor.last_spawn_error,
+                    "child_alive": False,
+                    "child_pid": None,
+                },
+            )
         alive = supervisor.is_alive
         return {
             "status": "ok",
@@ -391,6 +444,8 @@ def create_ml_supervisor_app(
             "child_pid": supervisor.child_pid,
             "spawn_count": supervisor.spawn_count,
             "stop_count": supervisor.stop_count,
+            "consecutive_spawn_failures": supervisor.consecutive_spawn_failures,
+            "last_spawn_error": supervisor.last_spawn_error,
             "idle_unload_s": settings.ml_idle_unload_s,
             "idle_seconds": supervisor.idle_seconds(),
         }
@@ -416,7 +471,20 @@ def create_ml_supervisor_app(
     async def unload(request: Request) -> Any:
         stopped, busy = await supervisor.force_stop()
         if busy:
-            return await _forward(request, "POST", "/unload")
+            # The child is mid-request: ask it to drop models, but never respawn a dead child.
+            headers: dict[str, str] = {}
+            content_type = request.headers.get("content-type")
+            if content_type:
+                headers["content-type"] = content_type
+            resp = await supervisor.forward_if_alive(
+                "POST", "/unload", content=await request.body(), headers=headers
+            )
+            if resp is not None:
+                return Response(
+                    content=resp.content,
+                    status_code=resp.status_code,
+                    media_type=resp.headers.get("content-type", "application/json"),
+                )
         return {
             "unloaded": "subprocess" if stopped else None,
             "active_model": None,

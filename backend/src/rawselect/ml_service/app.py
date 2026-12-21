@@ -26,7 +26,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from rawselect.common import Settings, advise_dontneed_fd, get_settings, normalize_rel_dir
+from rawselect.common import Settings, get_settings, normalize_rel_dir
 
 from .gpu_manager import (
     ALL_RESIDENT_GROUP,
@@ -169,9 +169,7 @@ class MlRuntime:
         for key in batch.keys:
             path = self._resolve_key(key)
             try:
-                with open(path, "rb") as fh:
-                    blobs.append(fh.read())
-                    advise_dontneed_fd(fh.fileno())
+                blobs.append(path.read_bytes())
             except FileNotFoundError:
                 raise HTTPException(404, f"preview not found: {key}") from None
             except OSError as e:

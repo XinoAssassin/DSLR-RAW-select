@@ -44,9 +44,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        if self.path == "/health":
+        path, _, query = self.path.partition("?")
+        if path == "/health":
             self._send(200, {"status": "ok", "active_model": None, "device": "stub"})
-        elif self.path == "/status":
+        elif path == "/status":
             self._send(200, {
                 "active_model": "dinov2_s",
                 "device": "stub:0",
@@ -62,38 +63,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "vram_total_gib": 8.0,
                 "child_idle_env": os.environ.get("RAWSELECT_ML_IDLE_UNLOAD_S"),
             })
-        elif self.path == "/probe":
-            self._send(200, {"stub": True, "pid": os.getpid()})
+        elif path == "/probe":
+            self._send(200, {"stub": True, "pid": os.getpid(), "query": query})
         else:
             self._send(404, {"detail": "not found"})
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-        if self.path == "/unload":
+        path, _, query = self.path.partition("?")
+        if path == "/unload":
             self._send(200, {"unloaded": "dinov2_s", "pid": os.getpid()})
             return
-        if self.path == "/v1/infer/crash":
+        if path == "/v1/infer/crash":
             os._exit(1)
-        if self.path == "/v1/infer/slow":
+        if path == "/v1/infer/slow":
             delay = float((body.get("params") or {}).get("delay", 0.35))
             time.sleep(delay)
             self._send(200, {"model_key": "slow", "pid": os.getpid(), "result": {"ok": True}})
             return
-        if self.path == "/v1/infer/missing":
+        if path == "/v1/infer/missing":
             self._send(404, {"detail": "no inference handler for 'missing'"})
             return
-        if self.path.startswith("/v1/infer/"):
-            model_key = self.path.split("/")[-1]
+        if path.startswith("/v1/infer/"):
+            model_key = path.split("/")[-1]
             self._send(200, {
                 "model_key": model_key,
                 "device": "stub:0",
                 "duration_ms": 1.0,
                 "result": {"pid": os.getpid(), "keys": body.get("keys", []),
-                           "params": body.get("params", {})},
+                           "params": body.get("params", {}), "query": query},
             })
             return
-        if self.path == "/v1/embed-text":
+        if path == "/v1/embed-text":
             queries = body.get("queries", [])
             self._send(200, {
                 "model": body.get("model", "siglip2_b16"),
@@ -102,7 +104,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "vectors": [[1.0, 0.0] for _ in queries],
             })
             return
-        if self.path == "/v1/decode-check":
+        if path == "/v1/decode-check":
             self._send(200, {"backend": "stub", "count": len(body.get("keys", [])),
                              "pid": os.getpid()})
             return
@@ -216,7 +218,7 @@ def test_idle_watchdog_reaps_child_evicts_cache_and_respawns_on_next_request(
 
     models_dir = tmp_path / "models"
     models_dir.mkdir()
-    settings = Settings(previews_dir=tmp_path, models_dir=models_dir, ml_idle_unload_s=0.2)
+    settings = Settings(previews_dir=tmp_path, models_dir=models_dir, ml_idle_unload_s=0.5)
     app = create_ml_supervisor_app(settings, child_cmd_factory=_factory(stub_script))
     with TestClient(app) as tc:
         client = MlServiceClient(http=tc)
@@ -225,11 +227,11 @@ def test_idle_watchdog_reaps_child_evicts_cache_and_respawns_on_next_request(
         assert app.state.supervisor.is_alive
 
         # A request longer than ml_idle_unload_s must NOT be killed mid-flight
-        slow = client.infer("slow", params={"delay": 0.4})
+        slow = client.infer("slow", params={"delay": 0.7})
         assert slow["pid"] == pid1 and slow["result"] == {"ok": True}
         assert app.state.supervisor.spawn_count == 1 and app.state.supervisor.stop_count == 0
 
-        # Once idle for > 0.2s, watchdog stops & reaps the child and evicts model page cache
+        # Once idle for > 0.5s, watchdog stops & reaps the child and evicts model page cache
         deadline = time.monotonic() + 3.0
         while app.state.supervisor.is_alive and time.monotonic() < deadline:
             time.sleep(0.03)
@@ -265,7 +267,111 @@ def test_unexpected_child_crash_recovers_on_next_request(tmp_path: Path, stub_sc
             client.infer("crash", ["a.jpg"])
         assert ei.value.status_code == 503
 
+        # Wait until the supervisor observes the exit (on Windows the venv launcher outlives
+        # the crashed interpreter briefly, so the proc's returncode lags the 503)
+        deadline = time.monotonic() + 3.0
+        while app.state.supervisor.is_alive and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert not app.state.supervisor.is_alive
+
         # Next request automatically detects dead child and spawns a fresh one
         pid2 = client.infer("dinov2_s", ["b.jpg"])["result"]["pid"]
         assert pid2 != pid1
         assert app.state.supervisor.spawn_count == 2
+
+
+def test_repeated_startup_failures_turn_health_503_and_recover(
+    tmp_path: Path, stub_script: Path
+):
+    state = {"fail": True}
+
+    def factory(port: int) -> list[str]:
+        if state["fail"]:
+            return [sys.executable, "-c", "import sys; sys.exit(1)"]
+        return [sys.executable, str(stub_script), str(port)]
+
+    settings = Settings(previews_dir=tmp_path, models_dir=tmp_path / "models",
+                        ml_idle_unload_s=30.0)
+    app = create_ml_supervisor_app(settings, child_cmd_factory=factory)
+    with TestClient(app) as tc:
+        client = MlServiceClient(http=tc)
+        for n in (1, 2, 3):
+            with pytest.raises(MlServiceError) as ei:
+                client.infer("dinov2_s", ["a.jpg"])
+            assert ei.value.status_code == 503
+            st = client.status()
+            assert st["consecutive_spawn_failures"] == n
+            assert st["last_spawn_error"].startswith("RuntimeError:")
+            assert "exited during startup" in st["last_spawn_error"]
+            h = tc.get("/health")
+            if n < 3:
+                assert h.status_code == 200 and h.json()["status"] == "ok"
+            else:
+                assert h.status_code == 503
+                body = h.json()
+                assert body["status"] == "unhealthy"
+                assert body["consecutive_spawn_failures"] == 3
+                assert body["child_alive"] is False and body["child_pid"] is None
+                assert "exited during startup" in body["last_spawn_error"]
+        assert app.state.supervisor.spawn_count == 0
+
+        # A successful spawn resets the counter and health recovers
+        state["fail"] = False
+        client.infer("dinov2_s", ["a.jpg"])
+        h = tc.get("/health")
+        assert h.status_code == 200 and h.json()["child_alive"] is True
+        st = client.status()
+        assert st["consecutive_spawn_failures"] == 0 and st["last_spawn_error"] is None
+
+
+def test_unload_while_busy_never_spawns_a_child(tmp_path: Path, stub_script: Path):
+    settings = Settings(previews_dir=tmp_path, models_dir=tmp_path / "models",
+                        ml_idle_unload_s=30.0)
+    app = create_ml_supervisor_app(settings, child_cmd_factory=_factory(stub_script))
+    sup = app.state.supervisor
+    with TestClient(app) as tc:
+        client = MlServiceClient(http=tc)
+
+        # Busy with a live child: /unload is relayed to the child, which keeps running
+        pid1 = client.infer("dinov2_s", ["a.jpg"])["result"]["pid"]
+        sup._active_requests += 1
+        try:
+            u = client.unload()
+        finally:
+            sup._active_requests -= 1
+        assert u["unloaded"] == "dinov2_s" and u["pid"] == pid1
+        assert sup.is_alive and sup.spawn_count == 1 and sup.stop_count == 0
+
+        # Child dies between force_stop() reporting "busy" and the relay: no respawn
+        with pytest.raises(MlServiceError):
+            client.infer("crash", ["a.jpg"])
+        deadline = time.monotonic() + 3.0
+        while sup.is_alive and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert not sup.is_alive
+
+        async def busy_force_stop() -> tuple[bool, bool]:
+            return False, True
+
+        sup.force_stop = busy_force_stop
+        u = client.unload()
+        assert u["unloaded"] is None and u["child_alive"] is False
+        assert u["device"] == "sleeping"
+        assert not sup.is_alive and sup.spawn_count == 1
+
+
+def test_forward_preserves_query_string(tmp_path: Path, stub_script: Path):
+    settings = Settings(previews_dir=tmp_path, models_dir=tmp_path / "models",
+                        ml_idle_unload_s=30.0)
+    app = create_ml_supervisor_app(settings, child_cmd_factory=_factory(stub_script))
+    with TestClient(app) as tc:
+        r = tc.get("/probe", params={"verbose": "1", "tag": "日落"})
+        assert r.status_code == 200
+        assert r.json()["query"] == "verbose=1&tag=%E6%97%A5%E8%90%BD"
+
+        r = tc.post("/v1/infer/dinov2_s?trace=abc", json={"keys": ["a.jpg"]})
+        assert r.status_code == 200
+        res = r.json()
+        assert res["model_key"] == "dinov2_s" and res["result"]["query"] == "trace=abc"
+
+        assert tc.get("/probe").json()["query"] == ""
