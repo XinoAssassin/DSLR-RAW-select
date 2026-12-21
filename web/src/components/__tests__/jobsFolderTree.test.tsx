@@ -224,14 +224,70 @@ describe("JobsDrawer folder tree", () => {
     const all = within(drawer).getByRole("button", { name: /一键入队全部未处理/ });
     expect(all).toBeDisabled();
 
-    // an ingest_only pass may still have work for culled folders: the server decides
+    // a culled folder is already indexed too, so ingest_only with skipDone stays disabled;
+    // manual split scan still surfaces the server's all-done answer as info
     fireEvent.click(within(drawer).getByRole("radio", { name: /仅归档索引/ }));
-    expect(all).toBeEnabled();
-    fireEvent.click(all);
+    expect(all).toBeDisabled();
+    fireEvent.click(within(drawer).getByRole("button", { name: /开始扫描入队/ }));
 
     const toast = (await screen.findByText("全部 1 个目录已处理完成，无需重复入队")).closest("[role]") as HTMLElement;
     expect(toast).toHaveAttribute("role", "status");
     expect(screen.queryByText("提交扫描失败")).not.toBeInTheDocument();
+  });
+
+  it("adapts pending folder counts and button disablement when switching between cull and ingest_only", async () => {
+    const drawer = await openDrawer();
+    const y2024 = await within(drawer).findByTestId("year-2024");
+    const all = within(drawer).getByRole("button", { name: /一键入队全部未处理/ });
+
+    // LIBRARY has 1 culled (2025), 1 indexed + 4 new/partial (2024), 1 new (其他)
+    expect(y2024).toHaveTextContent("5 场 · 620 张 · 未处理 5");
+    expect(within(drawer).getByText("7 场 · 4,140 张 · 未处理 6")).toBeInTheDocument();
+    expect(all).toHaveTextContent("（6 个目录）");
+    expect(within(y2024).getByRole("button", { name: "整年入队" })).toBeEnabled();
+    expect(all).toBeEnabled();
+
+    // Switching to ingest_only excludes already-indexed folders (2024/2024-03-02)
+    fireEvent.click(within(drawer).getByRole("radio", { name: /仅归档索引/ }));
+    expect(y2024).toHaveTextContent("5 场 · 620 张 · 未处理 4");
+    expect(within(drawer).getByText("7 场 · 4,140 张 · 未处理 5")).toBeInTheDocument();
+    expect(all).toHaveTextContent("（5 个目录）");
+    expect(within(y2024).getByRole("button", { name: "整年入队" })).toBeEnabled();
+    expect(all).toBeEnabled();
+
+    // Switch back to cull restores full cull pending counts
+    fireEvent.click(within(drawer).getByRole("radio", { name: /完整废片初筛/ }));
+    expect(y2024).toHaveTextContent("5 场 · 620 张 · 未处理 5");
+    expect(within(drawer).getByText("7 场 · 4,140 张 · 未处理 6")).toBeInTheDocument();
+    expect(all).toHaveTextContent("（6 个目录）");
+  });
+
+  it("disables year and bulk enqueue buttons in ingest_only mode when every folder is at least indexed", async () => {
+    vi.mocked(api.listLibraryFolders).mockResolvedValue(
+      library([
+        yearGroup("2025", [folder("2025/2025-05-17", { status: "culled" })]),
+        yearGroup("2024", [folder("2024/2024-03-02", { status: "indexed" })]),
+      ]),
+    );
+    const drawer = await openDrawer();
+    const y2024 = await within(drawer).findByTestId("year-2024");
+    const yearBtn = within(y2024).getByRole("button", { name: "整年入队" });
+    const all = within(drawer).getByRole("button", { name: /一键入队全部未处理/ });
+
+    // In cull mode, the indexed 2024 folder still needs culling
+    expect(y2024).toHaveTextContent("1 场 · 100 张 · 未处理 1");
+    expect(within(drawer).getByText("2 场 · 200 张 · 未处理 1")).toBeInTheDocument();
+    expect(all).toHaveTextContent("（1 个目录）");
+    expect(yearBtn).toBeEnabled();
+    expect(all).toBeEnabled();
+
+    // In ingest_only mode with skipDone checked, indexed + culled means 0 pending
+    fireEvent.click(within(drawer).getByRole("radio", { name: /仅归档索引/ }));
+    expect(y2024).toHaveTextContent("1 场 · 100 张 · 未处理 0");
+    expect(within(drawer).getByText("2 场 · 200 张 · 未处理 0")).toBeInTheDocument();
+    expect(all).toHaveTextContent("（0 个目录）");
+    expect(yearBtn).toBeDisabled();
+    expect(all).toBeDisabled();
   });
 
   it("queues a whole year split by date", async () => {
@@ -397,6 +453,45 @@ describe("JobsDrawer queue cancellation", () => {
 });
 
 describe("JobsDrawer live SSE queue handling", () => {
+  it("renders hdr_export jobs with HDR 导出 badge and 批量 Ultra HDR target instead of 初筛 / 全库", async () => {
+    vi.mocked(api.listJobs).mockResolvedValue([
+      job("hdr-job-1", {
+        job_type: "hdr_export",
+        target_dir: null,
+        mode: "cull",
+        status: "running",
+        stage_current: "hdr_export",
+        done_count: 2,
+        total_count: 5,
+      }),
+    ]);
+    const drawer = await openDrawer();
+    const knownRow = await within(drawer).findByTestId("job-hdr-job-1");
+    expect(within(knownRow).getByText("HDR 导出")).toBeInTheDocument();
+    const target = within(knownRow).getByText("批量 Ultra HDR");
+    expect(target).toHaveAttribute("title", "批量 Ultra HDR");
+    expect(within(knownRow).queryByText("初筛")).not.toBeInTheDocument();
+    expect(within(knownRow).queryByText("全库")).not.toBeInTheDocument();
+
+    // Unhydrated SSE event with stage === "hdr_export" also shows HDR 导出 / 批量 Ultra HDR
+    act(() => {
+      emitJobEvent({
+        job_id: "hdr-live-9999",
+        status: "running",
+        stage: "hdr_export",
+        done: 1,
+        total: 3,
+        message: "",
+        job_status: "running",
+      });
+    });
+    const freshRow = await within(drawer).findByTestId("job-hdr-live-9999");
+    expect(within(freshRow).getByText("HDR 导出")).toBeInTheDocument();
+    expect(within(freshRow).getByText("批量 Ultra HDR")).toBeInTheDocument();
+    expect(within(freshRow).queryByText("初筛")).not.toBeInTheDocument();
+    expect(within(freshRow).queryByText("全库")).not.toBeInTheDocument();
+  });
+
   it("labels unhydrated SSE events with their short job id rather than 全库, while real full-library jobs keep 全库", async () => {
     vi.mocked(api.listJobs).mockResolvedValue([
       job("full-lib-1234", { status: "running", target_dir: null }),

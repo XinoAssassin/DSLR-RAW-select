@@ -74,8 +74,15 @@ function yearIsDirectory(y: LibraryYearGroup): boolean {
   return y.folders.length > 0 && y.folders.every((f) => f.rel_dir.startsWith(`${y.year}/`));
 }
 
+/** Whether a folder still has work left under `m` when skipping completed folders. */
+function isFolderPendingForMode(f: LibraryFolderItem, m: JobMode): boolean {
+  if (m === "ingest_only") return f.status !== "indexed" && f.status !== "culled";
+  return f.status !== "culled";
+}
+
 interface QueueRow {
   id: string;
+  jobType: string | null;
   status: JobStatus;
   mode: JobMode | null;
   targetDir: string | null;
@@ -179,6 +186,7 @@ export function JobsDrawer() {
       const ev = liveJobEvents[j.id];
       return {
         id: j.id,
+        jobType: j.job_type,
         status: ev?.job_status ?? j.status,
         mode: j.mode,
         targetDir: j.target_dir,
@@ -196,6 +204,7 @@ export function JobsDrawer() {
       .filter((ev) => !known.has(ev.job_id))
       .map<QueueRow>((ev) => ({
         id: ev.job_id,
+        jobType: null,
         status: ev.job_status,
         mode: null,
         targetDir: null,
@@ -280,10 +289,18 @@ export function JobsDrawer() {
       return next;
     });
 
-  /** With "skip done" a cull has nothing to queue once no folder is pending. */
-  const nothingPending = (pending: number) => skipDone && mode === "cull" && pending === 0;
-  const allCount = tree ? (skipDone ? tree.pending_folders : tree.total_folders) : 0;
-  const allDisabled = busy !== null || !tree || tree.total_folders === 0 || nothingPending(tree.pending_folders);
+  const yearPendingCount = (y: LibraryYearGroup) =>
+    mode === "cull" ? y.pending_count : y.folders.filter((f) => isFolderPendingForMode(f, mode)).length;
+  const totalPendingFolders = tree
+    ? mode === "cull"
+      ? tree.pending_folders
+      : tree.years.reduce((sum, y) => sum + y.folders.filter((f) => isFolderPendingForMode(f, mode)).length, 0)
+    : 0;
+
+  /** With "skip done" a scan has nothing to queue once no folder is pending for the chosen mode. */
+  const nothingPending = (pending: number) => skipDone && pending === 0;
+  const allCount = tree ? (skipDone ? totalPendingFolders : tree.total_folders) : 0;
+  const allDisabled = busy !== null || !tree || tree.total_folders === 0 || nothingPending(totalPendingFolders);
 
   return (
     <div className="fixed inset-0 z-40 flex justify-end">
@@ -406,12 +423,13 @@ export function JobsDrawer() {
             ) : (
               <>
                 <p className="exif-mono text-[10px] text-ink-muted">
-                  {formatCount(tree.total_folders)} 场 · {formatCount(tree.total_files)} 张 · 未处理 {formatCount(tree.pending_folders)}
+                  {formatCount(tree.total_folders)} 场 · {formatCount(tree.total_files)} 张 · 未处理 {formatCount(totalPendingFolders)}
                 </p>
                 <ul className="space-y-1">
                   {tree.years.map((y) => {
                     const open = expandedYears.has(y.year);
                     const isDir = yearIsDirectory(y);
+                    const yearPending = yearPendingCount(y);
                     return (
                       <li key={y.year} data-testid={`year-${y.year}`} className="rounded-[2px] border border-hairline bg-surface/60">
                         <div className="flex items-center gap-1.5 py-1 pl-1.5 pr-1">
@@ -428,12 +446,12 @@ export function JobsDrawer() {
                             )}
                             <span className="exif-mono text-[12px] text-ink-primary">{y.year}</span>
                             <span className="exif-mono truncate text-[10px] text-ink-muted">
-                              {formatCount(y.folder_count)} 场 · {formatCount(y.file_count)} 张 · 未处理 {formatCount(y.pending_count)}
+                              {formatCount(y.folder_count)} 场 · {formatCount(y.file_count)} 张 · 未处理 {formatCount(yearPending)}
                             </span>
                           </button>
                           <button
                             type="button"
-                            disabled={busy !== null || !isDir || nothingPending(y.pending_count)}
+                            disabled={busy !== null || !isDir || nothingPending(yearPending)}
                             title={isDir ? `按日期拆分入队 ${y.year} 下的目录` : "这些目录不在同一年份目录下，请逐个扫描"}
                             onClick={() => void scanYear(y)}
                             className={`h-6 ${SMALL_BUTTON}`}
@@ -564,14 +582,16 @@ export function JobsDrawer() {
                 {rows.map((r) => {
                   const st = STATUS_META[r.status];
                   const pct = r.total > 0 ? Math.min(100, (100 * r.done) / r.total) : r.status === "done" ? 100 : 0;
-                  const targetLabel = r.targetDir ?? (r.known ? "全库" : `任务 ${r.id.slice(0, 8)}`);
+                  const isHdrExport = r.jobType === "hdr_export" || (!r.known && r.stage === "hdr_export");
+                  const modeBadge = isHdrExport ? "HDR 导出" : r.mode ? MODE_LABEL[r.mode] : null;
+                  const targetLabel = r.targetDir ?? (isHdrExport ? "批量 Ultra HDR" : r.known ? "全库" : `任务 ${r.id.slice(0, 8)}`);
                   return (
                     <li key={r.id} data-testid={`job-${r.id}`} className="space-y-1.5 rounded-[2px] border border-hairline bg-surface/60 p-2.5">
                       <div className="flex items-center gap-1.5">
                         <span className={`rounded-[2px] border px-1.5 text-[10px] leading-4 ${st.tone}`}>{st.label}</span>
-                        {r.mode && (
+                        {modeBadge && (
                           <span className="rounded-[2px] border border-hairline px-1.5 text-[10px] leading-4 text-ink-secondary">
-                            {MODE_LABEL[r.mode]}
+                            {modeBadge}
                           </span>
                         )}
                         <span className="exif-mono min-w-0 flex-1 truncate text-[11px] text-ink-primary" title={targetLabel}>
