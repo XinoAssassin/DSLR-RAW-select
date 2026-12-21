@@ -404,6 +404,135 @@ def test_exif_goes_in_before_the_mpf_offsets():
     assert hdr.parse_ultrahdr_jpeg(bare)[0] == primary
 
 
+def test_non_tiff_raw_synthesizes_capture_exif_and_preserves_ultrahdr(tmp_path: Path):
+    cr3 = tmp_path / "IMG_0001.CR3"
+    cr3.write_bytes(b"\x00\x00\x00\x18ftypcrx " + b"\x00" * 32)
+    fallback_meta = {
+        "camera_make": "Canon",
+        "camera_model": "Canon EOS R5",
+        "lens_model": "RF50mm F1.2 L USM",
+        "shutter_s": 1.0 / 250.0,
+        "f_number": 1.4,
+        "iso": 800,
+        "exposure_bias": -0.7,
+        "focal_length_mm": 50.0,
+        "focal_35mm": 50.0,
+        "capture_time": "2025-05-17T14:03:22.450000+08:00",
+        "gps_lat": -33.8687,
+        "gps_lon": -70.6693,
+        "gps_alt": -12.5,
+    }
+    exif_bytes = hdr.read_capture_exif(cr3, 1600, 1067, fallback_meta=fallback_meta)
+    assert exif_bytes is not None and exif_bytes.startswith(b"Exif\x00\x00")
+
+    h, s = hdr.tonemap_dual_renditions(_scene(64, 96), 2.0)
+    jpeg, meta = hdr.encode_ultrahdr_jpeg(s, h, exif=exif_bytes)
+    primary, gainmap, parsed = hdr.parse_ultrahdr_jpeg(jpeg)
+    assert parsed == meta and primary + gainmap == jpeg
+
+    with Image.open(io.BytesIO(jpeg)) as im:
+        ex = im.getexif()
+        assert ex[0x010F] == "Canon"
+        assert ex[0x0110] == "Canon EOS R5"
+        assert ex[0x0112] == 1
+        assert ex[0x0131] == "rawselect"
+        assert ex[0x0132] == "2025:05:17 14:03:22"
+
+        sub = ex.get_ifd(0x8769)
+        assert sub[0x9003] == "2025:05:17 14:03:22"
+        assert sub[0x9004] == "2025:05:17 14:03:22"
+        assert sub[0x9011] == "+08:00"
+        assert sub[0x9012] == "+08:00"
+        assert sub[0x9291] == "45"
+        assert sub[0x9292] == "45"
+        assert sub[0xA434] == "RF50mm F1.2 L USM"
+        assert float(sub[0x829A]) == pytest.approx(1.0 / 250.0, rel=1e-5)
+        assert float(sub[0x829D]) == pytest.approx(1.4, rel=1e-4)
+        assert sub[0x8827] == 800
+        assert float(sub[0x9204]) == pytest.approx(-0.7, abs=1e-3)
+        assert float(sub[0x920A]) == pytest.approx(50.0, rel=1e-4)
+        assert sub[0xA405] == 50
+        assert sub[0xA001] == 0xFFFF
+        assert sub[0xA002] == 1600
+        assert sub[0xA003] == 1067
+
+        gps = ex.get_ifd(0x8825)
+        assert gps[0x0001] == "S"
+        lat_dms = tuple(float(v) for v in gps[0x0002])
+        assert lat_dms[0] == 33.0 and lat_dms[1] == 52.0
+        assert lat_dms[2] == pytest.approx(7.32, abs=1e-3)
+        assert gps[0x0003] == "W"
+        lon_dms = tuple(float(v) for v in gps[0x0004])
+        assert lon_dms[0] == 70.0 and lon_dms[1] == 40.0
+        assert lon_dms[2] == pytest.approx(9.48, abs=1e-3)
+        assert gps[0x0005] == b"\x01"
+        assert float(gps[0x0006]) == pytest.approx(12.5, abs=1e-3)
+
+
+def test_synthesize_capture_exif_edge_cases_and_tiff_precedence(tmp_path: Path, monkeypatch):
+    cr3 = tmp_path / "EMPTY.CR3"
+    cr3.write_bytes(b"\x00\x00\x00\x18ftypcrx ")
+    assert hdr.read_capture_exif(cr3, 1600, 1067) is None
+    assert hdr.read_capture_exif(cr3, 1600, 1067, fallback_meta=None) is None
+    assert hdr.read_capture_exif(cr3, 1600, 1067, fallback_meta={}) is None
+    assert hdr.synthesize_capture_exif(
+        {"raw_width": 6000, "raw_height": 4000, "gps_lat": 0.0, "gps_lon": 0.0},
+        1600, 1067,
+    ) is None
+
+    # UTC "Z" offset, positive NE GPS + positive altitude, high ISO clamped to EXIF SHORT
+    ex_bytes = hdr.synthesize_capture_exif({
+        "camera_make": "FUJIFILM",
+        "iso": 102400,
+        "capture_time_iso": "2025-06-01T09:15:00.000Z",
+        "gps_lat": 35.6762,
+        "gps_lon": 139.6503,
+        "gps_alt": 42.25,
+    }, 800, 600)
+    assert ex_bytes is not None
+    parsed = Image.Exif()
+    parsed.load(ex_bytes)
+    assert parsed[0x010F] == "FUJIFILM"
+    sub = parsed.get_ifd(0x8769)
+    assert sub[0x8827] == 65535
+    assert sub[0x9003] == "2025:06:01 09:15:00"
+    assert sub[0x9011] == "+00:00"
+    assert 0x9291 not in sub
+    gps = parsed.get_ifd(0x8825)
+    assert gps[0x0001] == "N" and gps[0x0003] == "E"
+    assert gps[0x0005] == b"\x00" and float(gps[0x0006]) == pytest.approx(42.25, abs=1e-3)
+
+    # Direct TIFF header takes precedence over fallback_meta
+    tiff_raw = tmp_path / "REAL_TIFF.ARW"
+    src_ex = Image.Exif()
+    src_ex[0x010F] = "SONY"
+    tiff_raw.write_bytes(src_ex.tobytes()[6:])   # bare TIFF header (no Exif\0\0)
+    direct = hdr.read_capture_exif(tiff_raw, 1200, 800, fallback_meta={"camera_make": "Canon"})
+    assert direct is not None
+    got = Image.Exif()
+    got.load(direct)
+    assert got[0x010F] == "SONY"
+
+    # render_hdr_from_path threads fallback_exif when copy_exif=True and skips when False
+    monkeypatch.setattr(
+        hdr, "decode_linear_raw",
+        lambda *_a, **_kw: hdr.DecodedLinearRaw(
+            linear_p3=_scene(64, 96), width=96, height=64,
+            base_gain=1.0, peak_linear=8.0, is_half=True,
+        ),
+    )
+    out_with, _ = hdr.render_hdr_from_path(
+        cr3, fallback_exif={"camera_make": "Canon", "camera_model": "EOS R6"},
+    )
+    with Image.open(io.BytesIO(out_with)) as im:
+        assert im.getexif()[0x010F] == "Canon"
+        assert im.getexif()[0x0110] == "EOS R6"
+    out_without, _ = hdr.render_hdr_from_path(
+        cr3, copy_exif=False, fallback_exif={"camera_make": "Canon"},
+    )
+    assert not _payloads(hdr.parse_ultrahdr_jpeg(out_without)[0], 0xE1, b"Exif\0\0")
+
+
 def test_parse_rejects_plain_and_damaged_jpegs(ultrahdr):
     ok, plain = cv2.imencode(".jpg", np.zeros((16, 16, 3), np.uint8))
     with pytest.raises(ValueError, match="MPF"):

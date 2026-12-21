@@ -26,6 +26,7 @@ from .hdr import (
     read_capture_exif,
     render_hdr_from_path,
     render_hdr_jpeg,
+    synthesize_capture_exif,
     tonemap_dual_renditions,
 )
 from .raw_decoder import (
@@ -73,5 +74,6 @@ __all__ = [
     "render_preview_from_half",
     "store_focus_crop",
     "store_model_preview_bgr",
+    "synthesize_capture_exif",
     "tonemap_dual_renditions",
 ]

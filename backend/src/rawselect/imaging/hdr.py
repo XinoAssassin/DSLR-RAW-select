@@ -22,6 +22,8 @@ import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
+from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -798,24 +800,147 @@ _EXIF_SUB_TAGS = (
 )
 
 
-def read_capture_exif(raw_path: Path, width: int, height: int) -> bytes | None:
-    """b"Exif\\0\\0" + TIFF with the capture tags of `raw_path` (camera, lens, exposure,
-    dates, GPS) for the exported JPEG: Orientation 1 (the pixels are upright), ColorSpace
-    'uncalibrated' (the ICC profile says Display P3), the output's pixel size. No maker notes,
-    no serial numbers. None when the RAW has no readable TIFF header: EXIF is best effort and
-    never fails an export."""
-    from PIL import Image
+_ISO_CAPTURE_RE = re.compile(
+    r"^\s*(\d{4})[-:](\d{2})[-:](\d{2})[T ](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d+))?"
+    r"(?:([Zz])|([+-])(\d{2}):?(\d{2}))?\s*$"
+)
+
+
+def _clean_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        s = value.strip()
+        return s or None
+    return None
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _parse_iso_capture_time(value: Any) -> tuple[str, str | None, str | None] | None:
+    """ISO 8601 capture timestamp -> (EXIF 'YYYY:MM:DD HH:MM:SS', subsec, offset)."""
+    if isinstance(value, datetime):
+        text = value.isoformat()
+    elif isinstance(value, str):
+        text = value
+    else:
+        return None
+    m = _ISO_CAPTURE_RE.match(text)
+    if not m:
+        return None
+    yr, mo, dy, hr, mi, sc, frac, z, sign, oh, om = m.groups()
+    exif_dt = f"{yr}:{mo}:{dy} {hr}:{mi}:{sc}"
+    subsec = frac.rstrip("0") if frac else None
+    if subsec == "":
+        subsec = None
+    if z:
+        offset = "+00:00"
+    elif sign:
+        offset = f"{sign}{oh}:{om}"
+    else:
+        offset = None
+    return exif_dt, subsec, offset
+
+
+def synthesize_capture_exif(meta: Mapping[str, Any] | None, width: int,
+                            height: int) -> bytes | None:
+    """b"Exif\\0\\0" + TIFF synthesized from an EXIF metadata mapping (store's EXIF_COLUMNS +
+    capture_time, or an ExtractedExif-like dict) for non-TIFF RAW formats such as .CR3/.RAF.
+    Returns None when no camera/capture/GPS tags are present or on serialization failure."""
+    if not meta:
+        return None
+    from PIL import Image, TiffImagePlugin
+
+    ifd_rational = TiffImagePlugin.IFDRational
+
+    def to_rational(v: float, max_denom: int = 1_000_000) -> Any | None:
+        frac = Fraction(v).limit_denominator(max_denom)
+        if abs(frac.numerator) > 0x7FFFFFFF or not (1 <= frac.denominator <= 0x7FFFFFFF):
+            return None
+        return ifd_rational(frac.numerator, frac.denominator)
+
+    def to_dms(deg_abs: float) -> tuple[Any, Any, Any]:
+        total_sec = round(abs(deg_abs) * 3600.0, 4)
+        d = int(total_sec // 3600)
+        rem = total_sec - d * 3600
+        m = int(rem // 60)
+        s = round(rem - m * 60, 4)
+        if s >= 60.0:
+            s = 0.0
+            m += 1
+            if m >= 60:
+                m = 0
+                d += 1
+        return (ifd_rational(d, 1), ifd_rational(m, 1), to_rational(s, 10_000))
 
     try:
-        src = Image.Exif()
-        with open(raw_path, "rb") as fp, warnings.catch_warnings():
-            warnings.simplefilter("ignore")         # "Corrupt EXIF data" on odd headers
-            src.load_from_fp(fp)
-            ifd0, sub, gps = dict(src), dict(src.get_ifd(0x8769)), dict(src.get_ifd(0x8825))
-        top = {t: ifd0[t] for t in _EXIF_IFD0_TAGS if ifd0.get(t) is not None}
-        capture = {t: sub[t] for t in _EXIF_SUB_TAGS if sub.get(t) is not None}
+        top: dict[int, Any] = {}
+        capture: dict[int, Any] = {}
+        gps: dict[int, Any] = {}
+
+        if (make := _clean_str(meta.get("camera_make"))) is not None:
+            top[0x010F] = make
+        if (model := _clean_str(meta.get("camera_model"))) is not None:
+            top[0x0110] = model
+
+        if (lens := _clean_str(meta.get("lens_model"))) is not None:
+            capture[0xA434] = lens
+        if (shutter := _finite_float(meta.get("shutter_s"))) is not None and shutter > 0:
+            if (r := to_rational(shutter, 1_000_000)) is not None:
+                capture[0x829A] = r
+        if (fnum := _finite_float(meta.get("f_number"))) is not None and fnum > 0:
+            if (r := to_rational(fnum, 10_000)) is not None:
+                capture[0x829D] = r
+        if (iso_f := _finite_float(meta.get("iso"))) is not None and iso_f > 0:
+            if (iso_i := int(round(iso_f))) > 0:
+                capture[0x8827] = min(iso_i, 65535)
+        if (bias := _finite_float(meta.get("exposure_bias"))) is not None:
+            if (r := to_rational(bias, 1_000)) is not None:
+                capture[0x9204] = r
+        if (focal := _finite_float(meta.get("focal_length_mm"))) is not None and focal > 0:
+            if (r := to_rational(focal, 10_000)) is not None:
+                capture[0x920A] = r
+        if (fl35_f := _finite_float(meta.get("focal_35mm"))) is not None and fl35_f > 0:
+            if (fl35_i := int(round(fl35_f))) > 0:
+                capture[0xA405] = min(fl35_i, 65535)
+
+        raw_ct = meta.get("capture_time") or meta.get("capture_time_iso")
+        if (parsed_ct := _parse_iso_capture_time(raw_ct)) is not None:
+            exif_dt, subsec, offset = parsed_ct
+            top[0x0132] = exif_dt
+            capture[0x9003] = exif_dt
+            capture[0x9004] = exif_dt
+            if subsec:
+                capture[0x9291] = subsec
+                capture[0x9292] = subsec
+            if offset:
+                capture[0x9011] = offset
+                capture[0x9012] = offset
+
+        lat = _finite_float(meta.get("gps_lat"))
+        lon = _finite_float(meta.get("gps_lon"))
+        if (lat is not None and lon is not None
+                and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+                and not (lat == 0.0 and lon == 0.0)):
+            gps[0x0001] = "N" if lat >= 0 else "S"
+            gps[0x0002] = to_dms(lat)
+            gps[0x0003] = "E" if lon >= 0 else "W"
+            gps[0x0004] = to_dms(lon)
+            if (alt := _finite_float(meta.get("gps_alt"))) is not None:
+                if (alt_r := to_rational(abs(alt), 1_000)) is not None:
+                    gps[0x0005] = b"\x01" if alt < 0 else b"\x00"
+                    gps[0x0006] = alt_r
+
         if not (top or capture or gps):
             return None
+
         out = Image.Exif()
         out.update(top)
         out[0x0112] = 1
@@ -826,13 +951,56 @@ def read_capture_exif(raw_path: Path, width: int, height: int) -> bytes | None:
         if gps:
             out.get_ifd(0x8825).update(gps)
         data = out.tobytes()
-    except Exception as e:                  # Pillow raises a zoo of types on odd headers
-        log.debug("capture EXIF not copied from %s: %s", raw_path, e)
+    except Exception as e:
+        log.debug("capture EXIF synthesis failed: %s", e)
         return None
     if len(data) + 2 > 0xFFFF:
-        log.debug("capture EXIF of %s too large for one APP1 segment", raw_path)
+        log.debug("synthesized capture EXIF too large for one APP1 segment")
         return None
     return data
+
+
+def read_capture_exif(raw_path: Path, width: int, height: int, *,
+                      fallback_meta: Mapping[str, Any] | None = None) -> bytes | None:
+    """b"Exif\\0\\0" + TIFF with the capture tags of `raw_path` (camera, lens, exposure,
+    dates, GPS) for the exported JPEG: Orientation 1 (the pixels are upright), ColorSpace
+    'uncalibrated' (the ICC profile says Display P3), the output's pixel size. No maker notes,
+    no serial numbers. Falls back to `synthesize_capture_exif(fallback_meta, width, height)`
+    when the RAW has no readable TIFF header (e.g. .CR3/.RAF/.RW2/.ORF): EXIF is best effort
+    and never fails an export."""
+    from PIL import Image
+
+    data: bytes | None = None
+    try:
+        src = Image.Exif()
+        with open(raw_path, "rb") as fp, warnings.catch_warnings():
+            warnings.simplefilter("ignore")         # "Corrupt EXIF data" on odd headers
+            src.load_from_fp(fp)
+            ifd0, sub, gps = dict(src), dict(src.get_ifd(0x8769)), dict(src.get_ifd(0x8825))
+        top = {t: ifd0[t] for t in _EXIF_IFD0_TAGS if ifd0.get(t) is not None}
+        capture = {t: sub[t] for t in _EXIF_SUB_TAGS if sub.get(t) is not None}
+        if top or capture or gps:
+            out = Image.Exif()
+            out.update(top)
+            out[0x0112] = 1
+            out[0x0131] = "rawselect"
+            exif_ifd = out.get_ifd(0x8769)
+            exif_ifd.update(capture)
+            exif_ifd.update({0xA001: 0xFFFF, 0xA002: int(width), 0xA003: int(height)})
+            if gps:
+                out.get_ifd(0x8825).update(gps)
+            candidate = out.tobytes()
+            if len(candidate) + 2 > 0xFFFF:
+                log.debug("capture EXIF of %s too large for one APP1 segment", raw_path)
+            else:
+                data = candidate
+    except Exception as e:                  # Pillow raises a zoo of types on odd headers
+        log.debug("capture EXIF not copied from %s: %s", raw_path, e)
+    if data is not None:
+        return data
+    if fallback_meta is not None:
+        return synthesize_capture_exif(fallback_meta, width, height)
+    return None
 
 
 def render_hdr_jpeg(linear_raw: DecodedLinearRaw, recipe: HdrRecipe | None = None, *,
@@ -851,11 +1019,43 @@ def render_hdr_jpeg(linear_raw: DecodedLinearRaw, recipe: HdrRecipe | None = Non
 def render_hdr_from_path(raw_path: Path, recipe: HdrRecipe | None = None, *,
                          half_size: bool = False, max_long_side: int | None = None,
                          target_mean_srgb: float | None = None, quality: int = 92,
-                         copy_exif: bool = True) -> tuple[bytes, GainMapMetadata]:
+                         copy_exif: bool = True,
+                         fallback_exif: Mapping[str, Any] | None = None
+                         ) -> tuple[bytes, GainMapMetadata]:
     """decode_linear_raw + render_hdr_jpeg. With copy_exif the capture EXIF/GPS of the RAW
     goes into the primary before the MPF offsets are fixed (read_capture_exif): no exiftool
     pass runs on the finished file, so the gain map can never be stripped from it."""
     decoded = decode_linear_raw(raw_path, half_size=half_size, max_long_side=max_long_side,
                                 target_mean_srgb=target_mean_srgb)
-    exif = read_capture_exif(raw_path, decoded.width, decoded.height) if copy_exif else None
+    exif = (read_capture_exif(raw_path, decoded.width, decoded.height,
+                              fallback_meta=fallback_exif)
+            if copy_exif else None)
     return render_hdr_jpeg(decoded, recipe, quality=quality, exif=exif)
+
+
+__all__ = [
+    "BASE_GAIN_RANGE",
+    "GAIN_MAP_OFFSET",
+    "HDR_KNEE",
+    "HDR_PRESETS",
+    "MID_GREY",
+    "M_REC2020_TO_P3",
+    "P3_LUMA",
+    "RECIPE_RANGES",
+    "SDR_KNEE",
+    "DecodedLinearRaw",
+    "GainMapMetadata",
+    "HdrRecipe",
+    "apply_scene_adjustments",
+    "compute_gain_map",
+    "decode_linear_raw",
+    "encode_ultrahdr_jpeg",
+    "parse_ultrahdr_jpeg",
+    "read_capture_exif",
+    "render_hdr_from_path",
+    "render_hdr_jpeg",
+    "srgb_eotf",
+    "srgb_oetf",
+    "synthesize_capture_exif",
+    "tonemap_dual_renditions",
+]

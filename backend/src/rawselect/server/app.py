@@ -934,10 +934,11 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
         slot = request.app.state.hdr_full_render
         if not slot.acquire(timeout=HDR_FULL_RENDER_WAIT_S):
             raise HTTPException(503, "another full-resolution HDR render is running")
+        fallback_exif = {**(photo.get("exif") or {}), "capture_time": photo.get("capture_time")}
         try:
             jpeg, meta = hdr_engine.render_hdr_from_path(
                 path, recipe, half_size=half_size, target_mean_srgb=mean_prev,
-                quality=quality, copy_exif=True)
+                quality=quality, copy_exif=True, fallback_exif=fallback_exif)
         except (OSError, RawDecodeError) as e:
             raise _render_http_error(e) from e
         finally:

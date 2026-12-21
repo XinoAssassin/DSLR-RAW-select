@@ -658,9 +658,10 @@ class IngestAndCacheJobRunner:
         src = resolve_media_file(Path(self.settings.media_root), photo["pixel_rel_path"])
         recipe = hdr_recipe_from_row(self.store.get_hdr_recipe(photo_id))
         mean_prev = (self.store.get_quality_metrics(photo_id) or {}).get("mean_prev")
+        fallback_exif = {**(photo.get("exif") or {}), "capture_time": photo.get("capture_time")}
         jpeg, _meta = hdr_engine.render_hdr_from_path(
             src, recipe, half_size=False, target_mean_srgb=_opt_float(mean_prev),
-            quality=quality, copy_exif=True)
+            quality=quality, copy_exif=True, fallback_exif=fallback_exif)
         rel = hdr_export_relpath(photo)
         dest = root.joinpath(*rel.split("/"))
         dest.parent.mkdir(parents=True, exist_ok=True)
