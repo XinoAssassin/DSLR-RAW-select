@@ -528,7 +528,9 @@ describe("InspectorPanel", () => {
     await waitFor(() => expect(api.markPhoto).toHaveBeenCalledWith(1, { user_stars: 0 }));
 
     fireEvent.click(screen.getByRole("button", { name: /采纳 AI 建议/ }));
-    await waitFor(() => expect(api.markPhoto).toHaveBeenCalledWith(1, { user_pick: -1 }));
+    await waitFor(() =>
+      expect(api.markPhoto).toHaveBeenCalledWith(1, { user_pick: -1, accepted_suggestion: true }),
+    );
   });
 
   it("switches the scene category", async () => {
