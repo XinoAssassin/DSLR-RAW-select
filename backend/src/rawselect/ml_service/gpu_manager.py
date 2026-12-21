@@ -3,7 +3,8 @@
 Guardrails carried over from tools/ and HANDOVER.md §1 / §8.12:
 - models that cannot coexist are freed before the next loads; which ones may coexist is a
   residency tier picked from total VRAM (select_ml_residency_policy: one at a time under
-  6 GiB, the wide pair on an 8 GB RTX 3060 Ti, everything from 14 GiB);
+  6 GiB, the wide pair from 6 GiB, everything from 7.5 GiB, which an 8 GB RTX 3060 Ti
+  reports as 7.65 GiB);
 - a per-process VRAM cap, so a mistake raises instead of spilling into system RAM;
 - transformer IQA inputs capped at 1024 px long side (MUSIQ on 8K tried to allocate 39 GB);
 - nvJPEG pixels differ from libjpeg-turbo (0.19 levels mean, max 41 at chroma edges), so every
@@ -19,6 +20,7 @@ import os
 import platform
 import sys
 import threading
+import time
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
@@ -136,6 +138,18 @@ def probe_compute_environment() -> dict[str, Any]:
 # model residency
 # ---------------------------------------------------------------------------
 
+def _trim_process_memory() -> None:
+    """Collect garbage and, on glibc, return freed heap pages to the OS so dropped CPU weights
+    and host buffers leave the process RSS. Never raises."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
 def _apply_alloc_conf() -> None:
     """Add expandable_segments to PYTORCH_CUDA_ALLOC_CONF. Only read when the CUDA caching
     allocator starts, so this must run before the first CUDA allocation in the process."""
@@ -150,7 +164,9 @@ WIDE_CO_RESIDENT_GROUP = frozenset({"dinov2_s", "siglip2_b16"})
 # ... plus crop_blur_iqa (TOPIQ + ARNIQA + LIQE, peaks ~4.2 GiB)
 ALL_RESIDENT_GROUP = frozenset({"dinov2_s", "siglip2_b16", "crop_blur_iqa"})
 _SINGLE_BELOW_GIB = 6.0             # below this not even the wide pair stays beside crop IQA
-_ALL_RESIDENT_FROM_GIB = 14.0       # 16-24 GB cards keep everything loaded
+# all three: ~1.77 GiB of weights, ~4.8 GiB peak with activations on an RTX 3060 Ti (7.65 GiB),
+# inside its 0.80 cap of 6.12 GiB, so 8 GB cards and up keep everything loaded
+_ALL_RESIDENT_FROM_GIB = 7.5
 
 
 def detect_gpu_vram_gib(device: str | None = None) -> float | None:
@@ -176,8 +192,9 @@ def detect_gpu_vram_gib(device: str | None = None) -> float | None:
 def select_ml_residency_policy(vram_gib: float | None, mode: str = "auto",
                                ) -> tuple[str, tuple[frozenset[str], ...]]:
     """(tier, co_resident_groups for GpuModelManager). "auto" picks by total VRAM: under 6 GiB
-    one model at a time, under 14 GiB the wide pair co-resident, else all three; unknown VRAM
-    (CPU) gets the wide pair, which costs nothing in system RAM worth saving."""
+    one model at a time (single), 6 to under 7.5 GiB the wide pair co-resident
+    (wide_co_resident), from 7.5 GiB all three (all_resident; an 8 GB card reports ~7.65 GiB);
+    unknown VRAM (CPU) gets the wide pair, which costs nothing in system RAM worth saving."""
     mode = mode.strip().lower()
     if mode not in ML_RESIDENCY_MODES:
         raise ValueError(f"unknown ml_residency_mode {mode!r}; expected one of "
@@ -219,6 +236,8 @@ class GpuModelManager:
             frozenset(g) for g in co_resident_groups if g)
         self.load_count = 0
         self.unload_count = 0
+        self._last_used: float | None = None      # monotonic time a model was last held
+        self._active_uses: int = 0
 
     @property
     def device(self) -> str:
@@ -265,6 +284,7 @@ class GpuModelManager:
         with self._lock:
             if model_key in self._models:
                 self._model_key = model_key
+                self._last_used = time.monotonic()
                 return self._models[model_key]
             evict = [k for k in self._models if not self._can_coexist(k, model_key)]
             if evict:
@@ -273,6 +293,7 @@ class GpuModelManager:
             self._models[model_key] = model
             self._model_key = model_key
             self.load_count += 1
+            self._last_used = time.monotonic()
             return model
 
     @contextmanager
@@ -280,7 +301,45 @@ class GpuModelManager:
         """acquire() and hold the lock until the block ends, so a concurrent request for another
         model waits instead of evicting a model that is still running."""
         with self._lock:
-            yield self.acquire(model_key, loader)
+            model = self.acquire(model_key, loader)
+            self._active_uses += 1
+            self._last_used = time.monotonic()
+            try:
+                yield model
+            finally:
+                self._active_uses -= 1
+                self._last_used = time.monotonic() if self._models else None
+
+    def idle_seconds(self) -> float | None:
+        """Seconds since a resident model was last held: 0.0 while one is in use, None when
+        nothing is resident."""
+        with self._lock:
+            if not self._models or self._last_used is None:
+                return None
+            if self._active_uses > 0:
+                return 0.0
+            return round(max(0.0, time.monotonic() - self._last_used), 1)
+
+    def unload_if_idle(self, idle_s: float) -> tuple[str, ...]:
+        """Free every resident model once none has been held for idle_s seconds; returns the
+        keys freed (empty if idle_s <= 0, nothing is resident or a model is in use)."""
+        with self._lock:
+            if (idle_s <= 0 or not self._models or self._active_uses > 0
+                    or self._last_used is None):
+                return ()
+            if time.monotonic() - self._last_used < idle_s:
+                return ()
+            keys = tuple(self._models)
+            self._release()
+            return keys
+
+    def evict_others(self, keep_key: str) -> int:
+        """Free every resident model except keep_key (CUDA OOM retry); returns how many."""
+        with self._lock:
+            others = [k for k in self._models if k != keep_key]
+            if others:
+                self._release_keys(others)
+            return len(others)
 
     def _release_keys(self, keys: Sequence[str]) -> str | None:
         prev_active = self._model_key
@@ -294,10 +353,13 @@ class GpuModelManager:
             return None
         if self._model_key not in self._models:
             self._model_key = next(reversed(self._models), None)
-        gc.collect()
+        if not self._models:
+            self._last_used = None
+        gc.collect()                    # collect freed tensors before CUDA releases their blocks
         if self._device is not None and self._device.startswith("cuda"):
             import torch
             torch.cuda.empty_cache()
+        _trim_process_memory()
         return prev_active
 
     def _release(self) -> str | None:

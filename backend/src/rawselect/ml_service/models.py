@@ -269,9 +269,18 @@ class HfSiglip2Backend:
             self.dtype = torch.bfloat16
         else:
             self.dtype = torch.float32
-        self.model = AutoModel.from_pretrained(SIGLIP2_HF_NAME, dtype=self.dtype)
+        # the local HF cache first: a plain from_pretrained asks huggingface.co on every reload;
+        # only the first load (nothing cached yet, OSError) goes online
+        try:
+            self.model = AutoModel.from_pretrained(SIGLIP2_HF_NAME, dtype=self.dtype,
+                                                   local_files_only=True)
+        except OSError:
+            self.model = AutoModel.from_pretrained(SIGLIP2_HF_NAME, dtype=self.dtype)
         self.model = self.model.to(device).eval()
-        self.proc = AutoProcessor.from_pretrained(SIGLIP2_HF_NAME)
+        try:
+            self.proc = AutoProcessor.from_pretrained(SIGLIP2_HF_NAME, local_files_only=True)
+        except OSError:
+            self.proc = AutoProcessor.from_pretrained(SIGLIP2_HF_NAME)
         self.dim = int(self.model.config.vision_config.hidden_size)
 
     def encode_images(self, imgs: list[torch.Tensor]) -> torch.Tensor:

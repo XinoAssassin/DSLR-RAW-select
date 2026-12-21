@@ -9,15 +9,19 @@ import ast
 import base64
 import dataclasses
 import os
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
 import torch
+from fastapi.testclient import TestClient
 
 from rawselect.common import Settings
 from rawselect.ml_service import (
+    ALL_RESIDENT_GROUP,
     BACKEND_CPU,
     BACKEND_NVJPEG,
     BUILTIN_MODEL_KEYS,
@@ -26,6 +30,7 @@ from rawselect.ml_service import (
     PORTRAIT_AWARE_PROMPTS,
     SCENE_CATEGORIES,
     SIGLIP2_B16,
+    WIDE_CO_RESIDENT_GROUP,
     GpuModelManager,
     InferenceHandler,
     MlServiceClient,
@@ -37,9 +42,11 @@ from rawselect.ml_service import (
     register_builtin_models,
     register_inference_handler,
     saliency_summary,
+    select_ml_residency_policy,
     siglip2_handler,
     unregister_inference_handler,
 )
+from rawselect.ml_service.models import SIGLIP2_HF_NAME, HfSiglip2Backend
 
 HAS_CUDA = torch.cuda.is_available()
 REPO = Path(__file__).resolve().parents[2]
@@ -396,6 +403,180 @@ def test_crop_blur_iqa_batching_rejects_tiny_crops_and_passes_missing_blur_head(
         with pytest.raises(MlServiceError) as ei:
             client.infer_crop_blur_iqa(inline_jpegs_b64=[crops[0], _b64(_textured(160, 400))])
         assert ei.value.status_code == 422 and "[1]" in str(ei.value.detail)
+
+
+# ===========================================================================
+# residency, CUDA OOM retry, idle unload
+# ===========================================================================
+
+def test_residency_policy_keeps_all_three_on_an_8gb_card():
+    assert select_ml_residency_policy(7.65, "auto") == ("all_resident", (ALL_RESIDENT_GROUP,))
+    assert select_ml_residency_policy(6.0, "auto") == (
+        "wide_co_resident", (WIDE_CO_RESIDENT_GROUP,))
+    assert select_ml_residency_policy(4.0, "auto") == ("single", ())
+
+
+class OutOfMemoryError(RuntimeError):
+    """Named like torch.cuda.OutOfMemoryError, which run_held matches by type name."""
+
+
+def _oom_app(tmp_path: Path, oom_when):
+    """dinov2_s loads a plain object; crop_blur_iqa raises OutOfMemoryError while
+    oom_when(manager, call_number) is true."""
+    mgr = GpuModelManager(co_resident_groups=(ALL_RESIDENT_GROUP,))
+    calls: list[tuple[str, ...]] = []
+
+    def crop_infer(model, ctx):
+        calls.append(mgr.resident_models)
+        if oom_when(mgr, len(calls)):
+            raise OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB")
+        return {"ok": True}
+
+    handlers = {DINOV2_S: InferenceHandler(load=lambda d: object(),
+                                           infer=lambda m, ctx: {"ok": True}),
+                CROP_BLUR_IQA: InferenceHandler(load=lambda d: object(), infer=crop_infer)}
+    app = create_ml_app(Settings(previews_dir=tmp_path), manager=mgr, handlers=handlers,
+                        register_builtins=False)
+    return mgr, MlServiceClient.for_app(app), calls
+
+
+def test_cuda_oom_evicts_co_resident_models_and_retries_once(tmp_path):
+    mgr, client, calls = _oom_app(tmp_path, lambda m, n: DINOV2_S in m.resident_models)
+    with client:
+        client.infer(DINOV2_S)
+        r = client.infer(CROP_BLUR_IQA)
+        assert r["result"] == {"ok": True}
+        assert calls == [(DINOV2_S, CROP_BLUR_IQA), (CROP_BLUR_IQA,)]
+        st = client.status()
+        assert st["resident_models"] == [CROP_BLUR_IQA] and st["active_model"] == CROP_BLUR_IQA
+        assert mgr.load_count == 2 and mgr.unload_count == 1      # crop IQA was kept, not reloaded
+
+
+def test_cuda_oom_on_the_retry_unloads_everything_and_returns_503(tmp_path):
+    mgr, client, calls = _oom_app(tmp_path, lambda m, n: True)
+    with client:
+        client.infer(DINOV2_S)
+        with pytest.raises(MlServiceError) as ei:
+            client.infer(CROP_BLUR_IQA)
+        assert ei.value.status_code == 503 and "out of GPU memory" in str(ei.value.detail)
+        assert len(calls) == 2                                    # one retry, no more
+        assert client.status()["resident_models"] == [] and mgr.unload_count == 2
+
+
+def test_cuda_oom_with_nothing_to_evict_unloads_and_returns_503(tmp_path):
+    mgr, client, calls = _oom_app(tmp_path, lambda m, n: True)
+    with client:
+        with pytest.raises(MlServiceError) as ei:
+            client.infer(CROP_BLUR_IQA)
+        assert ei.value.status_code == 503
+        assert len(calls) == 1                                    # alone already: no retry
+        assert client.status()["resident_models"] == [] and mgr.unload_count == 1
+
+
+def test_other_errors_are_not_retried(tmp_path):
+    mgr = GpuModelManager()
+    calls = []
+
+    def boom(model, ctx):
+        calls.append(1)
+        raise ValueError("bad input")
+
+    handlers = {DINOV2_S: InferenceHandler(load=lambda d: object(), infer=boom)}
+    app = create_ml_app(Settings(previews_dir=tmp_path), manager=mgr, handlers=handlers,
+                        register_builtins=False)
+    with MlServiceClient.for_app(app) as client:
+        with pytest.raises(MlServiceError) as ei:
+            client.infer(DINOV2_S)
+        assert ei.value.status_code == 500 and len(calls) == 1
+        assert client.status()["resident_models"] == [DINOV2_S]
+
+
+def test_idle_watchdog_unloads_models_after_ml_idle_unload_s(tmp_path):
+    mgr = GpuModelManager()
+    handler = InferenceHandler(load=lambda d: object(), infer=lambda m, ctx: {"ok": True})
+    app = create_ml_app(Settings(previews_dir=tmp_path, ml_idle_unload_s=0.15), manager=mgr,
+                        handlers={DINOV2_S: handler}, register_builtins=False)
+    # MlServiceClient.for_app does not enter the TestClient, so the lifespan would not run
+    with TestClient(app) as tc:
+        client = MlServiceClient(http=tc)
+        st = client.status()
+        assert st["idle_unload_s"] == 0.15 and st["idle_seconds"] is None
+        client.infer(DINOV2_S)
+        st = client.status()
+        assert st["resident_models"] == [DINOV2_S]
+        assert isinstance(st["idle_seconds"], float) and st["idle_seconds"] < 0.15
+
+        # held models are never idle, however long the inference runs
+        with mgr.use(DINOV2_S, handler.load):
+            assert mgr.idle_seconds() == 0.0
+            assert mgr.unload_if_idle(0.01) == ()
+            time.sleep(0.35)
+            assert mgr.resident_models == (DINOV2_S,)
+        t0 = time.monotonic()
+        while mgr.resident_models and time.monotonic() - t0 < 1.0:
+            time.sleep(0.02)
+        waited = time.monotonic() - t0
+        assert mgr.resident_models == ()
+        assert 0.1 <= waited < 1.0, waited                        # idle_s + one tick, ~0.2 s
+        st = client.status()
+        assert st["resident_models"] == [] and st["unload_count"] == 1
+        assert st["idle_seconds"] is None and st["active_model"] is None
+    assert mgr.unload_if_idle(0) == () and mgr.idle_seconds() is None
+
+
+# ===========================================================================
+# SigLIP 2 loads from the local HF cache first
+# ===========================================================================
+
+class _FakeHfModel:
+    config = SimpleNamespace(vision_config=SimpleNamespace(hidden_size=768))
+
+    def to(self, device):
+        return self
+
+    def eval(self):
+        return self
+
+
+def _fake_from_pretrained(calls: list, cached: bool, make):
+    def from_pretrained(name, **kwargs):
+        calls.append((name, kwargs))
+        if kwargs.get("local_files_only") and not cached:
+            raise OSError(f"{name} is not in the local cache")
+        return make()
+    return from_pretrained
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_siglip2_backend_tries_the_local_hf_cache_first(monkeypatch, cached):
+    import transformers
+    model_calls: list = []
+    proc_calls: list = []
+    proc = object()
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained",
+                        _fake_from_pretrained(model_calls, cached, _FakeHfModel))
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained",
+                        _fake_from_pretrained(proc_calls, cached, lambda: proc))
+    be = HfSiglip2Backend("cpu")
+    assert be.dtype == torch.float32 and be.dim == 768 and be.proc is proc
+    local_model = (SIGLIP2_HF_NAME, {"dtype": torch.float32, "local_files_only": True})
+    local_proc = (SIGLIP2_HF_NAME, {"local_files_only": True})
+    if cached:
+        assert model_calls == [local_model] and proc_calls == [local_proc]
+    else:
+        assert model_calls == [local_model, (SIGLIP2_HF_NAME, {"dtype": torch.float32})]
+        assert proc_calls == [local_proc, (SIGLIP2_HF_NAME, {})]
+
+
+def test_siglip2_backend_does_not_swallow_other_load_errors(monkeypatch):
+    import transformers
+
+    def broken(name, **kwargs):
+        raise ValueError("corrupt config")
+
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained", broken)
+    with pytest.raises(ValueError, match="corrupt config"):
+        HfSiglip2Backend("cpu")
 
 
 # ===========================================================================

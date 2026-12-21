@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     gpu_memory_fraction: float = 0.80
     # rawselect-ml model residency: auto (by GPU VRAM) | single | wide_co_resident | all_resident
     ml_residency_mode: str = "auto"
+    # idle resource release (0 disables): worker tears down decode/ExifTool pools and trims RAM;
+    # ml unloads resident GPU models and releases CUDA cache / host RAM
+    worker_idle_release_s: float = 60.0
+    ml_idle_unload_s: float = 300.0
     iqa_max_long_side: int = 1024     # transformer IQA on 8K inputs tried to allocate 39 GB
     prefer_nvjpeg: bool = True
     log_level: str = "INFO"

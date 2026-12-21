@@ -9,17 +9,21 @@ models.py and are registered on app creation unless register_builtins=False.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import contextlib
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from rawselect.common import Settings, get_settings, normalize_rel_dir
@@ -214,11 +218,15 @@ def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager 
     lowest-precedence handlers; nothing is loaded until the first request for one.
 
     The default manager's residency follows settings.ml_residency_mode; "auto" picks by total
-    VRAM (select_ml_residency_policy): under 6 GiB one model at a time; under 14 GiB dinov2_s
+    VRAM (select_ml_residency_policy): under 6 GiB one model at a time; under 7.5 GiB dinov2_s
     (99 MiB) and siglip2_b16 (748 MiB) co-resident so wide-pass batches and live semantic
-    search never thrash, both evicted before crop_blur_iqa (~4.2 GiB) loads; from 14 GiB all
-    three stay loaded. A caller-built manager keeps its own groups; /status reports the tier
-    they amount to."""
+    search never thrash, both evicted before crop_blur_iqa (920 MiB weights) loads; from
+    7.5 GiB (an 8 GB RTX 3060 Ti reports 7.65) all three stay loaded, ~4.8 GiB peak. A CUDA OOM
+    with other models resident evicts them and retries once. A caller-built manager keeps its
+    own groups; /status reports the tier they amount to.
+
+    With settings.ml_idle_unload_s > 0 a watchdog, running for the app's lifespan, frees every
+    resident model (VRAM, CUDA cache, host RAM) once none has been used for that long."""
     settings = settings or get_settings()
     if manager is None:
         vram_total_gib = detect_gpu_vram_gib()
@@ -238,21 +246,67 @@ def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager 
     if register_builtins:
         from .models import register_builtin_models  # models.py imports this module
         register_builtin_models(rt.register_builtin_handler)
-    app = FastAPI(title="rawselect-ml", version="0.1.0")
+    idle_unload_s = settings.ml_idle_unload_s
+
+    async def idle_watchdog() -> None:
+        interval = min(30.0, max(0.05, idle_unload_s / 2.0))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                unloaded = await run_in_threadpool(manager.unload_if_idle, idle_unload_s)
+            except Exception:
+                log.exception("rawselect-ml: idle unload failed")
+                continue
+            if unloaded:
+                log.info("rawselect-ml: idle for %.0fs, unloaded %s", idle_unload_s,
+                         ", ".join(unloaded))
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        task = asyncio.create_task(idle_watchdog()) if idle_unload_s > 0 else None
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    app = FastAPI(title="rawselect-ml", version="0.1.0", lifespan=lifespan)
     app.state.runtime = rt
 
+    def _is_oom(e: BaseException) -> bool:
+        return type(e).__name__ == "OutOfMemoryError"            # torch.cuda.OutOfMemoryError
+
     def run_held(model_key: str, handler: InferenceHandler, fn: Callable[[Any], Any]) -> Any:
-        """fn(model) with model_key resident and held; errors mapped to HTTP statuses."""
+        """fn(model) with model_key resident and held; errors mapped to HTTP statuses. A CUDA
+        OOM while other models are co-resident evicts them and retries once; otherwise (or if
+        the retry runs out of memory too) everything is unloaded and the answer is 503."""
         try:
             with manager.use(model_key, handler.load) as model:
                 return fn(model)
         except HTTPException:
             raise
         except Exception as e:
-            if type(e).__name__ == "OutOfMemoryError":       # torch.cuda.OutOfMemoryError
+            if not _is_oom(e):
+                raise HTTPException(500, f"{model_key} failed: {type(e).__name__}: {e}") from None
+            if manager.evict_others(model_key) == 0:
                 manager.unload_all()
                 raise HTTPException(503, f"out of GPU memory in {model_key}: {e}") from None
-            raise HTTPException(500, f"{model_key} failed: {type(e).__name__}: {e}") from None
+            log.warning("rawselect-ml: OOM in %s while co-resident; evicted other models and "
+                        "retrying once", model_key)
+        # retry outside the except block: the first traceback (and the tensors its frames hold)
+        # is released by now
+        try:
+            with manager.use(model_key, handler.load) as model:
+                return fn(model)
+        except HTTPException:
+            raise
+        except Exception as e2:
+            if _is_oom(e2):
+                manager.unload_all()
+                raise HTTPException(503, f"out of GPU memory in {model_key}: {e2}") from None
+            raise HTTPException(500, f"{model_key} failed: {type(e2).__name__}: {e2}") from None
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -267,7 +321,9 @@ def create_ml_app(settings: Settings | None = None, *, manager: GpuModelManager 
     def status() -> dict[str, Any]:
         return {**manager.status(), "resident_models": list(manager.resident_models),
                 "models": rt.model_keys(), "builtin_models": rt.builtin_model_keys(),
-                "residency_tier": residency_tier, "vram_total_gib": vram_total_gib}
+                "residency_tier": residency_tier, "vram_total_gib": vram_total_gib,
+                "idle_unload_s": settings.ml_idle_unload_s,
+                "idle_seconds": manager.idle_seconds()}
 
     @app.post("/unload")
     def unload() -> dict[str, Any]:
