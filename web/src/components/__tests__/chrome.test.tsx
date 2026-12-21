@@ -295,6 +295,62 @@ describe("TopBar", () => {
     await renderInStore(<TopBar />);
     expect(screen.getByTestId("cleanup-count")).toHaveTextContent("2");
   });
+
+  it("immediately updates the pending LR counter when the active photo is picked or unflagged", async () => {
+    setPhotos([makePhoto(1, { user_pick: -1 }), makePhoto(2, { user_pick: -1 })]);
+    vi.mocked(api.listPendingLrRejects).mockResolvedValue([
+      {
+        id: 10,
+        photo_id: 1,
+        target_rel_path: `2025/${SHOOT}/DSC01001.ARW`,
+        action: "reject",
+        queued_at: "2026-12-06T10:00:00Z",
+        synced_at: null,
+      },
+      {
+        id: 11,
+        photo_id: 2,
+        target_rel_path: `2025/${SHOOT}/DSC01002.ARW`,
+        action: "reject",
+        queued_at: "2026-12-06T10:00:00Z",
+        synced_at: null,
+      },
+    ]);
+
+    function SelectSecond() {
+      const { setActivePhotoId } = useDarkroom();
+      return <button onClick={() => setActivePhotoId(2)}>select-2</button>;
+    }
+
+    await renderInStore(
+      <>
+        <SelectSecond />
+        <TopBar />
+        <InspectorPanel />
+      </>,
+      2,
+    );
+
+    const cleanupBtn = screen.getByRole("button", { name: /清理 \/ 同步/ });
+    await waitFor(() => expect(cleanupBtn).toHaveAttribute("title", "已标废 2 张 · Lightroom 待同步 2 张"));
+    expect(screen.getByTestId("cleanup-count")).toHaveTextContent("2");
+    expect(api.listPendingLrRejects).toHaveBeenCalledTimes(1);
+
+    const marks = screen.getByRole("group", { name: "标记" });
+    fireEvent.click(within(marks).getByRole("button", { name: /保留/ }));
+    await waitFor(() => expect(api.markPhoto).toHaveBeenCalledWith(1, { user_pick: 1 }));
+    await waitFor(() => expect(cleanupBtn).toHaveAttribute("title", "已标废 1 张 · Lightroom 待同步 1 张"));
+    expect(screen.getByTestId("cleanup-count")).toHaveTextContent("1");
+    expect(api.listPendingLrRejects).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText("select-2"));
+    await waitFor(() => expect(probe().dataset.active).toBe("2"));
+    fireEvent.click(within(screen.getByRole("group", { name: "标记" })).getByRole("button", { name: /未定/ }));
+    await waitFor(() => expect(api.markPhoto).toHaveBeenCalledWith(2, { user_pick: 0 }));
+    await waitFor(() => expect(cleanupBtn).toHaveAttribute("title", "已标废 0 张 · Lightroom 待同步 0 张"));
+    expect(screen.queryByTestId("cleanup-count")).not.toBeInTheDocument();
+    expect(api.listPendingLrRejects).toHaveBeenCalledTimes(1);
+  });
 });
 
 // ---------------------------------------------------------------------------

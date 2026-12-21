@@ -698,6 +698,8 @@ class PostgresM0Store:
                     updated_at = now()
                 RETURNING user_pick, user_stars, accepted_suggestion, updated_at""",
                 {"id": photo_id, "pick": user_pick, "stars": user_stars})
+            if user_pick in (0, 1):
+                LrSyncRepository(conn).cancel(photo_id)
         return _mark_view(photo_id, row)
 
     # -- trash and the Lightroom queue ------------------------------------------------
@@ -1224,6 +1226,11 @@ class InMemoryM0Store:
             if user_stars is not None:
                 mark["user_stars"] = user_stars
             mark["updated_at"] = _now()
+            if user_pick in (0, 1):
+                for qid in [qid for qid, q in self._lr_queue.items()
+                            if q["photo_id"] == photo_id and q["action"] == LR_ACTION_REJECT_FLAG
+                            and q["synced_at"] is None]:
+                    del self._lr_queue[qid]
             return _mark_view(photo_id, mark)
 
     # -- trash and the Lightroom queue ------------------------------------------------

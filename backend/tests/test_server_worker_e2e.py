@@ -23,7 +23,7 @@ from rawselect.common import PreviewColorSpace, PreviewSourceKind, Settings, ado
 from rawselect.ingest import ExtractedExif
 from rawselect.queue import InMemoryJobBroker, JobEvent, JobStatus
 from rawselect.server.app import create_server_app
-from rawselect.worker import IngestAndCacheJobRunner, InMemoryM0Store
+from rawselect.worker import IngestAndCacheJobRunner, InMemoryM0Store, PostgresM0Store
 
 SHOOT = "2025-05-17"
 REL_DIR = f"2025/{SHOOT}"
@@ -509,3 +509,122 @@ def test_h3_externally_unlinked_files_hidden_from_active_api_views(
     folders = client.get("/api/v1/library/folders").json()
     folder = folders["years"][0]["folders"][0]
     assert folder["file_count"] == 1 and folder["indexed_count"] == 1
+
+
+def test_unreject_mark_cancels_pending_lightroom_reject(settings, store, broker, client, runner):
+    """M1: marking user_pick=1 (P) or user_pick=0 (U) cancels pending lr_sync_queue rejects,
+    while star-only or user_pick=-1 marks leave them intact and acked rows stay untouched."""
+    day = settings.media_root / "2025" / SHOOT
+    _write_raw(day / "_NJS0001.ARW", 400, 300, seed=1)
+    _write_raw(day / "_NJS0002.ARW", 400, 300, seed=2)
+
+    assert client.post("/api/v1/jobs/scan", json={"mode": "ingest_only"}).status_code == 202
+    assert _work_one(runner, broker)["status"] == "done"
+    p1, p2 = (p["id"] for p in client.get("/api/v1/photos").json()["items"])
+
+    enq = client.post("/api/v1/lightroom/enqueue-rejects", json={"photo_ids": [p1, p2]})
+    assert enq.status_code == 200
+    assert [q["photo_id"] for q in enq.json()["queued"]] == [p1, p2]
+    pending = client.get("/api/v1/lightroom/pending-rejects").json()
+    assert [q["photo_id"] for q in pending] == [p1, p2]
+    p2_qid = next(q["id"] for q in pending if q["photo_id"] == p2)
+
+    # Updating stars only keeps p1 pending
+    assert client.post(f"/api/v1/photos/{p1}/mark", json={"user_stars": 3}).status_code == 200
+    pending_ids = [q["photo_id"] for q in client.get("/api/v1/lightroom/pending-rejects").json()]
+    assert pending_ids == [p1, p2]
+
+    # Marking p1 as user_pick=1 (P) cancels p1 while p2 remains pending
+    assert client.post(f"/api/v1/photos/{p1}/mark", json={"user_pick": 1}).status_code == 200
+    assert [q["photo_id"] for q in client.get("/api/v1/lightroom/pending-rejects").json()] == [p2]
+
+    # Re-enqueueing p1 and marking user_pick=0 (U) also cancels p1
+    re_enq = client.post("/api/v1/lightroom/enqueue-rejects", json={"photo_ids": [p1]})
+    assert re_enq.status_code == 200
+    pending_set = {q["photo_id"] for q in client.get("/api/v1/lightroom/pending-rejects").json()}
+    assert pending_set == {p1, p2}
+    assert client.post(f"/api/v1/photos/{p1}/mark", json={"user_pick": 0}).status_code == 200
+    assert [q["photo_id"] for q in client.get("/api/v1/lightroom/pending-rejects").json()] == [p2]
+
+    # Acking p2 then marking p2 as user_pick=1 succeeds cleanly and leaves the acked row intact
+    ack = client.post("/api/v1/lightroom/ack-rejects", json={"ids": [p2_qid]})
+    assert ack.status_code == 200 and ack.json() == {"acked": 1}
+    assert client.post(f"/api/v1/photos/{p2}/mark", json={"user_pick": 1}).status_code == 200
+    assert client.get("/api/v1/lightroom/pending-rejects").json() == []
+    assert store._lr_queue[p2_qid]["synced_at"] is not None
+
+    # Verify PostgresM0Store.set_mark SQL behavior on a fake connection pool
+    executed: list[tuple[str, object]] = []
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self._one: dict | None = None
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql: str, params=None) -> None:
+            executed.append((sql, params))
+            if "SELECT id FROM photos" in sql:
+                self._one = {"id": 1}
+            elif "INSERT INTO marks" in sql:
+                pick = params["pick"] if params["pick"] is not None else 0
+                self._one = {
+                    "user_pick": pick,
+                    "user_stars": params["stars"],
+                    "accepted_suggestion": False,
+                    "updated_at": None,
+                }
+            elif "DELETE FROM lr_sync_queue" in sql:
+                self.rowcount = 1
+
+        def fetchone(self):
+            return self._one
+
+    class _FakeConn:
+        def cursor(self, **kwargs):
+            return _FakeCursor()
+
+    class _FakePool:
+        def __init__(self) -> None:
+            self.connections = 0
+
+        def connection(self):
+            pool = self
+
+            class _Ctx:
+                def __enter__(self):
+                    pool.connections += 1
+                    return _FakeConn()
+
+                def __exit__(self, *args):
+                    return False
+
+            return _Ctx()
+
+    pool = _FakePool()
+    pg_store = PostgresM0Store(pool)
+
+    executed.clear()
+    pg_store.set_mark(1, user_pick=1)
+    assert pool.connections == 1
+    assert any("DELETE FROM lr_sync_queue" in sql for sql, _ in executed)
+
+    executed.clear()
+    pg_store.set_mark(1, user_pick=0)
+    assert pool.connections == 2
+    assert any("DELETE FROM lr_sync_queue" in sql for sql, _ in executed)
+
+    executed.clear()
+    pg_store.set_mark(1, user_stars=4)
+    assert pool.connections == 3
+    assert not any("DELETE FROM lr_sync_queue" in sql for sql, _ in executed)
+
+    executed.clear()
+    pg_store.set_mark(1, user_pick=-1)
+    assert pool.connections == 4
+    assert not any("DELETE FROM lr_sync_queue" in sql for sql, _ in executed)

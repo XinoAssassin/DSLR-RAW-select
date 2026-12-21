@@ -862,6 +862,11 @@ export function useDarkroomStore(): DarkroomStore {
             accepted_suggestion: res.accepted_suggestion,
           });
         }
+        if (res.user_pick !== -1) {
+          setPendingLrRejects((list) =>
+            list.some((r) => r.photo_id === photoId) ? list.filter((r) => r.photo_id !== photoId) : list,
+          );
+        }
         return true;
       } catch (e) {
         // only the newest mark of a photo may roll it back
