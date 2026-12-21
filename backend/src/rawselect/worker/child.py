@@ -11,6 +11,7 @@ import argparse
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 
@@ -25,10 +26,18 @@ from rawselect.worker_supervisor import IPC_TOKEN_ENV, recv_frame, send_frame
 log = logging.getLogger(__name__)
 
 
+def _raise_system_exit(_signum: int, _frame: object) -> None:
+    raise SystemExit(0)
+
+
 def run_worker_child(ipc_port: int) -> int:
     configure_console_utf8()
     settings = get_settings()
     setup_logging(settings.log_level, service="worker")
+    # The supervisor terminates a busy child with SIGTERM (to its process group on POSIX):
+    # unwind through `finally` so pools, ExifTool and connections shut down cleanly.
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _raise_system_exit)
 
     token = os.environ.get(IPC_TOKEN_ENV, "")
     if not token:

@@ -54,9 +54,20 @@ class WorkerChildCrashedError(RuntimeError):
         self.returncode = returncode
 
 
+class WorkerChildStartError(WorkerChildCrashedError):
+    """Raised when the worker child cannot be spawned, connect back, or authenticate."""
+
+
+class WorkerShutdownInterruptedError(RuntimeError):
+    """Raised when a supervisor shutdown is requested while waiting for a job result."""
+
+
 # ---------------------------------------------------------------------------
 # length-prefixed UTF-8 JSON framing over loopback TCP
 # ---------------------------------------------------------------------------
+
+_STOP_POLL_S = 0.25
+
 
 def send_frame(sock: socket.socket, payload: dict[str, Any]) -> None:
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -65,10 +76,23 @@ def send_frame(sock: socket.socket, payload: dict[str, Any]) -> None:
     sock.sendall(_FRAME_HEADER.pack(len(raw)) + raw)
 
 
-def _recv_exact(sock: socket.socket, n: int, *, allow_clean_eof: bool = False) -> bytes | None:
+def _recv_exact(
+    sock: socket.socket,
+    n: int,
+    *,
+    allow_clean_eof: bool = False,
+    stop_event: threading.Event | None = None,
+) -> bytes | None:
     buf = bytearray()
     while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+        if stop_event is not None and stop_event.is_set():
+            raise WorkerShutdownInterruptedError("shutdown requested while awaiting IPC frame")
+        try:
+            chunk = sock.recv(n - len(buf))
+        except TimeoutError:
+            if stop_event is None:
+                raise
+            continue    # poll tick: re-check stop_event, keep the partial buffer
         if not chunk:
             if allow_clean_eof and not buf:
                 return None
@@ -77,14 +101,31 @@ def _recv_exact(sock: socket.socket, n: int, *, allow_clean_eof: bool = False) -
     return bytes(buf)
 
 
-def recv_frame(sock: socket.socket, *, max_bytes: int = _MAX_FRAME_BYTES) -> dict[str, Any] | None:
-    header = _recv_exact(sock, _FRAME_HEADER.size, allow_clean_eof=True)
-    if header is None:
-        return None
-    (size,) = _FRAME_HEADER.unpack(header)
-    if size > max_bytes:
-        raise ValueError(f"IPC frame size {size} exceeds limit {max_bytes}")
-    body = _recv_exact(sock, size)
+def recv_frame(
+    sock: socket.socket,
+    *,
+    max_bytes: int = _MAX_FRAME_BYTES,
+    stop_event: threading.Event | None = None,
+) -> dict[str, Any] | None:
+    """Read one frame. With `stop_event`, the socket is polled so that setting the event
+    interrupts a blocking wait with `WorkerShutdownInterruptedError`."""
+    prev_timeout = sock.gettimeout()
+    if stop_event is not None:
+        sock.settimeout(_STOP_POLL_S)
+    try:
+        header = _recv_exact(
+            sock, _FRAME_HEADER.size, allow_clean_eof=True, stop_event=stop_event
+        )
+        if header is None:
+            return None
+        (size,) = _FRAME_HEADER.unpack(header)
+        if size > max_bytes:
+            raise ValueError(f"IPC frame size {size} exceeds limit {max_bytes}")
+        body = _recv_exact(sock, size, stop_event=stop_event)
+    finally:
+        if stop_event is not None:
+            with contextlib.suppress(OSError):
+                sock.settimeout(prev_timeout)
     assert body is not None
     obj = json.loads(body.decode("utf-8"))
     if not isinstance(obj, dict):
@@ -149,6 +190,23 @@ class WorkerChildManager:
         env[IPC_TOKEN_ENV] = token
         return env
 
+    @staticmethod
+    def _signal_child(proc: subprocess.Popen[bytes], *, kill: bool) -> None:
+        """On POSIX, signal the child's whole process group (it is a session leader, see
+        `ensure_started`) so ExifTool `-stay_open` grandchildren do not outlive it."""
+        if os.name == "posix":
+            sig = signal.SIGKILL if kill else signal.SIGTERM
+            try:
+                os.killpg(proc.pid, sig)
+                return
+            except OSError:    # includes ProcessLookupError; fall back to the child alone
+                pass
+        with contextlib.suppress(OSError):
+            if kill:
+                proc.kill()
+            else:
+                proc.terminate()
+
     def _terminate_and_reap(self, proc: subprocess.Popen[bytes], *, graceful_wait_s: float) -> int:
         if proc.poll() is None:
             if graceful_wait_s > 0:
@@ -156,13 +214,11 @@ class WorkerChildManager:
                     return proc.wait(timeout=graceful_wait_s)
                 except subprocess.TimeoutExpired:
                     pass
-            with contextlib.suppress(OSError):
-                proc.terminate()
+            self._signal_child(proc, kill=False)
             try:
                 return proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
-                    proc.kill()
+                self._signal_child(proc, kill=True)
                 return proc.wait()
         return proc.wait()
 
@@ -195,7 +251,9 @@ class WorkerChildManager:
             server.settimeout(0.2)
 
             cmd = self._child_cmd_factory(port)
-            proc = subprocess.Popen(cmd, env=self._child_env(token))
+            proc = subprocess.Popen(
+                cmd, env=self._child_env(token), start_new_session=os.name == "posix"
+            )
 
             deadline = time.monotonic() + self.startup_timeout_s
             while conn is None:
@@ -231,15 +289,18 @@ class WorkerChildManager:
             if ready is None or ready.get("type") != "ready":
                 raise RuntimeError(f"worker child did not become ready (got {ready!r})")
             conn.settimeout(None)
-        except BaseException:
+        except BaseException as e:
             with contextlib.suppress(OSError):
                 server.close()
             if conn is not None:
                 with contextlib.suppress(OSError):
                     conn.close()
+            rc: int | None = None
             if proc is not None:
                 with contextlib.suppress(Exception):
-                    self._terminate_and_reap(proc, graceful_wait_s=0.0)
+                    rc = self._terminate_and_reap(proc, graceful_wait_s=0.0)
+            if isinstance(e, Exception) and not isinstance(e, WorkerChildStartError):
+                raise WorkerChildStartError(rc, f"worker child failed to start: {e}") from e
             raise
 
         self._proc = proc
@@ -247,13 +308,26 @@ class WorkerChildManager:
         self.spawn_count += 1
         log.info("worker: started worker child (pid=%s)", proc.pid)
 
-    def run_job(self, job: Job) -> dict[str, Any]:
+    def run_job(
+        self, job: Job, *, stop_event: threading.Event | None = None
+    ) -> dict[str, Any]:
+        """Run `job` in the child. Raises `WorkerChildStartError` if the child cannot start,
+        `WorkerChildCrashedError` if it dies mid-job, and `WorkerShutdownInterruptedError`
+        (after terminating the child) if `stop_event` is set while awaiting the result."""
         self.ensure_started()
         assert self._conn is not None and self._proc is not None
         pid = self._proc.pid
         try:
             send_frame(self._conn, {"type": "run", "job": json.loads(job.to_json())})
-            reply = recv_frame(self._conn)
+            reply = recv_frame(self._conn, stop_event=stop_event)
+        except WorkerShutdownInterruptedError:
+            # The child is busy and will not read a shutdown frame; terminate it right away
+            # so the supervisor exits inside the container stop grace period.
+            self.stop(reason="shutdown", graceful_wait_s=0.0)
+            raise WorkerShutdownInterruptedError(
+                f"worker child (pid={pid}) terminated: shutdown requested while running job "
+                f"{job.job_id}"
+            ) from None
         except (EOFError, OSError, ValueError) as e:
             rc = self._cleanup_dead()
             raise WorkerChildCrashedError(
@@ -273,7 +347,7 @@ class WorkerChildManager:
             )
         return dict(reply["summary"])
 
-    def stop(self, *, reason: str = "idle") -> bool:
+    def stop(self, *, reason: str = "idle", graceful_wait_s: float | None = None) -> bool:
         if self._proc is None and self._conn is None:
             return False
         proc, conn = self._proc, self._conn
@@ -287,7 +361,10 @@ class WorkerChildManager:
             with contextlib.suppress(OSError):
                 conn.close()
         if proc is not None:
-            self._terminate_and_reap(proc, graceful_wait_s=self.stop_timeout_s)
+            self._terminate_and_reap(
+                proc,
+                graceful_wait_s=self.stop_timeout_s if graceful_wait_s is None else graceful_wait_s,
+            )
         self.stop_count += 1
         trim_process_memory()
         log.info("worker: stopped worker child (pid=%s, reason=%s)", pid, reason)
@@ -370,9 +447,14 @@ def run_worker_supervisor(
     startup_timeout_s: float = 30.0,
     stop_timeout_s: float = 10.0,
     child_manager: WorkerChildManager | None = None,
+    stop_event: threading.Event | None = None,
 ) -> int:
     """Supervise `rawselect-worker`: dequeue jobs in a tiny parent process and execute them in
-    a reusable child process that exits cleanly once idle for `settings.worker_idle_release_s`."""
+    a reusable child process that exits cleanly once idle for `settings.worker_idle_release_s`.
+
+    Setting `stop_event` (or SIGTERM, when called from the main thread) stops the loop: a job
+    popped during the stop is re-enqueued, and a running job's child is terminated and the job
+    is marked failed."""
     owns_broker = broker is None
     should_migrate = (
         run_migrations
@@ -394,7 +476,15 @@ def run_worker_supervisor(
         stop_timeout_s=stop_timeout_s,
     )
     loop = _LoopThread()
-    stop_requested = threading.Event()
+    stop_requested = stop_event if stop_event is not None else threading.Event()
+
+    def _fail_job(job_id: str, message: str) -> None:
+        with contextlib.suppress(Exception):
+            loop.run(broker.publish(JobEvent(job_id, JobStatus.FAILED, message=message)),
+                     timeout=10)
+        if owns_broker:
+            _mark_job_failed_db(settings.db_url, job_id, message)
+
     prev_sigterm = None
     installed_sigterm = False
     if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
@@ -430,19 +520,27 @@ def run_worker_supervisor(
                 if idle_timeout_s is not None and idle_for >= idle_timeout_s:
                     break
                 continue
+            if stop_requested.is_set():
+                # Shutdown arrived while dequeue was blocking: hand the job back untouched.
+                try:
+                    loop.run(broker.enqueue(job), timeout=5)
+                    log.info("worker: shutdown requested; re-enqueued job %s", job.job_id)
+                except Exception as e:
+                    log.error("worker: failed to re-enqueue job %s on shutdown: %s",
+                              job.job_id, e)
+                break
             log.info("worker: dispatching job %s (%s) %s", job.job_id, job.job_type, job.params)
             try:
-                summary = manager.run_job(job)
+                summary = manager.run_job(job, stop_event=stop_requested)
                 log.info("worker: job %s %s", job.job_id, summary.get("status"))
-            except WorkerChildCrashedError as e:
+            except WorkerShutdownInterruptedError as e:
+                log.warning("%s", e)
+                _fail_job(job.job_id, "interrupted by worker shutdown")
+                handled += 1
+                break
+            except WorkerChildCrashedError as e:    # includes WorkerChildStartError
                 log.error("%s", e)
-                with contextlib.suppress(Exception):
-                    loop.run(
-                        broker.publish(JobEvent(job.job_id, JobStatus.FAILED, message=str(e))),
-                        timeout=10,
-                    )
-                if owns_broker:
-                    _mark_job_failed_db(settings.db_url, job.job_id, str(e))
+                _fail_job(job.job_id, str(e))
             handled += 1
             idle_since = time.monotonic()
     except KeyboardInterrupt:
