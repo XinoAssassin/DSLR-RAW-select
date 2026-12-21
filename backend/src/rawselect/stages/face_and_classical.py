@@ -31,6 +31,7 @@ from rawselect.imaging.raw_decoder import crop_focus_patch_1to1
 YUNET_NAMES = ("yunet.onnx", "face_detection_yunet_2023mar.onnx")
 LANDMARKER_NAMES = ("face_landmarker.task",)
 REPO_TMP = Path(__file__).resolve().parents[4] / "tmp"
+BUNDLED_MODELS_DIR = Path("/app/models")
 
 FACE_DET_LONG = 1920       # YuNet input long side (the half decode is ~3984 px on the A7R3)
 FACE_DET_SCORE = 0.75      # YuNet confidence floor (blocks <0.75 wall/fence/ear hallucinations)
@@ -96,11 +97,21 @@ class PreviewExposureResult:
 
 # --------------------------------------------------------------------------- model files
 
-def find_model_file(names: tuple[str, ...], explicit: Path | None = None) -> Path | None:
-    """explicit path, else settings.models_dir, repo tmp/, %TEMP% -- the first that exists."""
+def find_model_file(
+    names: tuple[str, ...],
+    explicit: Path | None = None,
+    *,
+    models_dir: Path | None = None,
+) -> Path | None:
+    """explicit path, else models_dir (or settings.models_dir), /app/models, repo tmp/, %TEMP%."""
     if explicit is not None:
         return Path(explicit) if Path(explicit).is_file() else None
-    dirs = [get_settings().models_dir, REPO_TMP, Path(tempfile.gettempdir())]
+    dirs = [
+        models_dir if models_dir is not None else get_settings().models_dir,
+        BUNDLED_MODELS_DIR,
+        REPO_TMP,
+        Path(tempfile.gettempdir()),
+    ]
     for d in dirs:
         for n in names:
             p = Path(d) / n

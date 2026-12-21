@@ -261,3 +261,97 @@ def test_github_workflows_cover_ci_and_ghcr_builds() -> None:
     assert by_name["cpu"]["context"] == "."
     assert by_name["ml"]["dockerfile"] == "backend/Dockerfile.ml"
     assert by_name["ml"]["context"] == "backend"
+
+
+def test_dockerfile_cpu_bundles_face_models_with_sha256() -> None:
+    text = _read(BACKEND / "Dockerfile.cpu")
+    yunet_sha = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+    landmarker_sha = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+    assert "/app/models/yunet.onnx" in text
+    assert "/app/models/face_landmarker.task" in text
+    assert yunet_sha in text
+    assert landmarker_sha in text
+    assert "sha256sum -c" in text
+    assert text.index("/app/models/yunet.onnx") < text.index("COPY backend/pyproject.toml")
+
+
+def test_find_model_file_prefers_models_dir_and_falls_back_to_bundled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    from rawselect.stages import face_and_classical
+
+    models_dir = tmp_path / "cache_models"
+    bundled_dir = tmp_path / "bundled_models"
+    repo_tmp = tmp_path / "repo_tmp"
+    sys_tmp = tmp_path / "sys_tmp"
+    for d in (models_dir, bundled_dir, repo_tmp, sys_tmp):
+        d.mkdir()
+
+    monkeypatch.setattr(face_and_classical, "BUNDLED_MODELS_DIR", bundled_dir)
+    monkeypatch.setattr(face_and_classical, "REPO_TMP", repo_tmp)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(sys_tmp))
+
+    assert face_and_classical.find_model_file(("yunet.onnx",), models_dir=models_dir) is None
+
+    bundled_file = bundled_dir / "yunet.onnx"
+    bundled_file.write_bytes(b"bundled")
+    assert (
+        face_and_classical.find_model_file(("yunet.onnx",), models_dir=models_dir)
+        == bundled_file
+    )
+
+    override_file = models_dir / "yunet.onnx"
+    override_file.write_bytes(b"override")
+    assert (
+        face_and_classical.find_model_file(("yunet.onnx",), models_dir=models_dir)
+        == override_file
+    )
+
+
+def test_worker_runner_logs_face_model_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import tempfile
+
+    from rawselect.common.config import Settings
+    from rawselect.queue import InMemoryJobBroker
+    from rawselect.stages import face_and_classical
+    from rawselect.worker import IngestAndCacheJobRunner, InMemoryM0Store
+
+    models_dir = tmp_path / "cache_models"
+    bundled_dir = tmp_path / "bundled_models"
+    repo_tmp = tmp_path / "repo_tmp"
+    sys_tmp = tmp_path / "sys_tmp"
+    for d in (models_dir, bundled_dir, repo_tmp, sys_tmp):
+        d.mkdir()
+
+    monkeypatch.setattr(face_and_classical, "BUNDLED_MODELS_DIR", bundled_dir)
+    monkeypatch.setattr(face_and_classical, "REPO_TMP", repo_tmp)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(sys_tmp))
+
+    settings = Settings(media_root=tmp_path, models_dir=models_dir)
+
+    with (
+        caplog.at_level(logging.INFO, logger="rawselect.worker.runner"),
+        IngestAndCacheJobRunner(settings, InMemoryM0Store(), InMemoryJobBroker()) as runner,
+    ):
+        (bundled_dir / "yunet.onnx").write_bytes(b"yunet")
+        caplog.clear()
+        yunet, landmarker = runner.log_face_model_status()
+        assert yunet == bundled_dir / "yunet.onnx"
+        assert landmarker is None
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "MISSING" in warnings[0].message
+
+        (bundled_dir / "face_landmarker.task").write_bytes(b"landmarker")
+        caplog.clear()
+        yunet, landmarker = runner.log_face_model_status()
+        assert yunet == bundled_dir / "yunet.onnx"
+        assert landmarker == bundled_dir / "face_landmarker.task"
+        infos = [r for r in caplog.records if r.levelno == logging.INFO]
+        assert any("face diagnostics ready" in r.message for r in infos)
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

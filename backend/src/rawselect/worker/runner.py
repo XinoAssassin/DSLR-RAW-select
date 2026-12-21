@@ -475,12 +475,23 @@ class IngestAndCacheJobRunner:
         return self._diag_pool
 
     def _model_file(self, names: tuple[str, ...]) -> Path | None:
-        """A face model in settings.models_dir, else wherever find_model_file looks."""
-        for n in names:
-            p = Path(self.settings.models_dir) / n
-            if p.is_file():
-                return p
-        return find_model_file(names)
+        """A face model in settings.models_dir, else bundled /app/models or temp dirs."""
+        return find_model_file(names, models_dir=Path(self.settings.models_dir))
+
+    def log_face_model_status(self) -> tuple[Path | None, Path | None]:
+        """Log face diagnostic model readiness on startup and return the resolved paths."""
+        yunet = self._model_file(YUNET_NAMES)
+        landmarker = self._model_file(LANDMARKER_NAMES)
+        if yunet is not None and landmarker is not None:
+            log.info("worker: face diagnostics ready (yunet=%s, landmarker=%s)", yunet, landmarker)
+        else:
+            log.warning(
+                "worker: missing face diagnostic model(s) (yunet=%s, landmarker=%s); "
+                "portrait face/blink culling will be disabled or degraded",
+                yunet or "MISSING",
+                landmarker or "MISSING",
+            )
+        return (yunet, landmarker)
 
     # -- jobs --------------------------------------------------------------------
 
@@ -1287,6 +1298,7 @@ def run_worker_loop(settings: Settings, store: M0Store | None = None,
              "%d ExifTool processes, prefetch %d", hw.effective_cpus,
              "unknown" if hw.memory_gib is None else f"{hw.memory_gib:.1f} GiB",
              hw.raw_decode_workers, hw.exiftool_pool_size, hw.prefetch_queue)
+    runner.log_face_model_status()
     handled = 0
     idle_since = time.monotonic()
     log.info("worker: waiting for jobs (media_root=%s)", settings.media_root)
