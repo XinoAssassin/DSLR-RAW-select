@@ -823,12 +823,14 @@ def create_server_app(settings: Settings | None = None, store: M0Store | None = 
     def list_photos(store: StoreDep, shoot: str | None = None, tier: str | None = None,
                     deletable: bool | None = None, has_companion_non_raw: bool | None = None,
                     has_redundant_arw_dng: bool | None = None, include_trashed: bool = False,
+                    include_missing: bool = False,
                     limit: Annotated[int, Query(ge=1, le=1000)] = 200,
                     offset: Annotated[int, Query(ge=0)] = 0) -> dict:
         items = store.list_photos(shoot=shoot, tier=tier, deletable=deletable,
                                   has_companion_non_raw=has_companion_non_raw,
                                   has_redundant_arw_dng=has_redundant_arw_dng,
-                                  include_trashed=include_trashed, limit=limit, offset=offset)
+                                  include_trashed=include_trashed,
+                                  include_missing=include_missing, limit=limit, offset=offset)
         return {"items": items, "limit": limit, "offset": offset,
                 "next_offset": offset + len(items) if len(items) == limit else None}
 

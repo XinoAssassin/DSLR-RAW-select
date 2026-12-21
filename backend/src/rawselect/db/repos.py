@@ -419,6 +419,12 @@ _UPSERT_EXIF = f"""
     ON CONFLICT (photo_id) DO UPDATE SET
         {", ".join(f"{c} = EXCLUDED.{c}" for c in _EXIF_COLS)}, raw_tags = EXCLUDED.raw_tags"""
 
+_HAS_PRESENT_PIXEL = (
+    "EXISTS (SELECT 1 FROM photo_files f "
+    "WHERE f.photo_id = p.id AND f.is_present AND f.trash_orig_rel_path IS NULL "
+    f"AND f.file_kind = ANY(ARRAY['{FileKind.RAW_NATIVE.value}', '{FileKind.DNG.value}']))"
+)
+
 
 class PhotoRepository(_Repo):
     def get(self, photo_id: int) -> PhotoRow | None:
@@ -499,7 +505,11 @@ class PhotoRepository(_Repo):
             # a reject queued against the ARW follows the photo to its DNG
             p = plan.preferred_lr_sync_rel_path
             self._exec(_RETARGET_PENDING, (p, photo_id, p))
-        self._exec("UPDATE photos SET updated_at = now() WHERE id = %s", (photo_id,))
+        if plan.preferred_pixel_file is not None:
+            self._exec("UPDATE photos SET in_trash = FALSE, updated_at = now() WHERE id = %s",
+                       (photo_id,))
+        else:
+            self._exec("UPDATE photos SET updated_at = now() WHERE id = %s", (photo_id,))
         return photo_id
 
     def mark_missing_under(self, target_rel_dir: str, seen_rel_paths: Iterable[str], *,
@@ -888,9 +898,9 @@ class AnalysisRepository(_Repo):
     def cull_frames(self, shoot: str) -> list[dict[str, Any]]:
         """What the cull engine needs from photos, for the shoot's photos in the library."""
         return self._all(
-            """SELECT id, capture_epoch, raw_health, diagnostic_source_kind, tone_family
-               FROM photos WHERE shoot = %s AND NOT in_trash
-               ORDER BY capture_epoch NULLS LAST, id""", (shoot,))
+            f"""SELECT p.id, p.capture_epoch, p.raw_health, p.diagnostic_source_kind, p.tone_family
+               FROM photos p WHERE p.shoot = %s AND NOT p.in_trash AND {_HAS_PRESENT_PIXEL}
+               ORDER BY p.capture_epoch NULLS LAST, p.id""", (shoot,))
 
     # -- shoot_opts ------------------------------------------------------------------------
 
@@ -931,11 +941,12 @@ class AnalysisRepository(_Repo):
         over photos in the library; category and tier filter on cull_results."""
         dim, literal = halfvec_literal(query_vec)
         return self._all(
-            """SELECT e.photo_id, 1 - (e.vec <=> %(q)s::halfvec) AS score
+            f"""SELECT e.photo_id, 1 - (e.vec <=> %(q)s::halfvec) AS score
                FROM embeddings e
                JOIN photos p ON p.id = e.photo_id
                LEFT JOIN cull_results c ON c.photo_id = e.photo_id
                WHERE e.model = %(model)s AND e.dim = %(dim)s AND NOT p.in_trash
+                 AND {_HAS_PRESENT_PIXEL}
                  AND (%(shoot)s::text IS NULL OR p.shoot = %(shoot)s::text)
                  AND (%(cat)s::text IS NULL OR c.scene_category = %(cat)s::text)
                  AND (%(tier)s::text IS NULL OR c.tier = %(tier)s::text)

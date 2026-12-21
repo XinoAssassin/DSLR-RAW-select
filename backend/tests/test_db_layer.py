@@ -887,6 +887,24 @@ def test_apply_plan_without_changes_or_without_a_raw_writes_nothing():
     assert conn.log == []
 
 
+def test_apply_plan_clears_in_trash_only_when_pixel_file_is_present():
+    conn = FakeConn(_photo_handler())
+    trashed_row = file_row(ARW, rel_path=f"_trash/{ARW.rel_path}",
+                           is_present=False, trash_orig_rel_path=ARW.rel_path)
+    reappeared = plan_photo_reconciliation(
+        photo_row("raw_native", in_trash=True), [trashed_row], [ARW])
+    assert PhotoRepository(conn).apply_plan(reappeared) == 7
+    assert conn.ran("UPDATE photos SET in_trash = FALSE, updated_at = now() WHERE id = %s") == [
+        (7,)
+    ]
+
+    conn_missing = FakeConn(_photo_handler())
+    all_gone = plan_photo_reconciliation(photo_row("raw_native"), [file_row(ARW)], [])
+    assert PhotoRepository(conn_missing).apply_plan(all_gone) == 7
+    assert conn_missing.ran("UPDATE photos SET updated_at = now() WHERE id = %s") == [(7,)]
+    assert conn_missing.ran("UPDATE photos SET in_trash = FALSE") == []
+
+
 def test_reconcile_looks_the_photo_up_by_rel_dir_and_stem():
     def handler(sql, p):
         if sql.startswith("SELECT") and "FROM photos WHERE rel_dir = %s AND stem = %s" in sql:

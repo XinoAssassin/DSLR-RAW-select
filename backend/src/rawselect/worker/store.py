@@ -338,7 +338,8 @@ class M0Store(Protocol):
     def list_photos(self, *, shoot: str | None = None, tier: str | None = None,
                     deletable: bool | None = None, has_companion_non_raw: bool | None = None,
                     has_redundant_arw_dng: bool | None = None, include_trashed: bool = False,
-                    limit: int = 200, offset: int = 0) -> list[dict]: ...
+                    include_missing: bool = False, limit: int = 200,
+                    offset: int = 0) -> list[dict]: ...
     def get_photo(self, photo_id: int) -> dict | None: ...
     def set_mark(self, photo_id: int, *, user_pick: int | None = None,
                  user_stars: int | None = None) -> dict: ...
@@ -549,18 +550,19 @@ class PostgresM0Store:
 
     def folder_progress_counts(
             self, rel_dir_prefix: str | None = None) -> dict[str, dict[str, int]]:
-        """{rel_dir: {indexed_count, culled_count}} of the photos not in the trash, under
-        rel_dir_prefix (itself included) or the whole library. Indexed = has a preview or was
-        ingested; culled = has a cull_results row. One grouped query."""
+        """{rel_dir: {indexed_count, culled_count}} of the photos in the library (not in trash
+        and with a present pixel file), under rel_dir_prefix (itself included) or the whole
+        library. Indexed = has a preview or was ingested; culled = has a cull_results row.
+        One grouped query."""
         prefix = normalize_rel_dir(rel_dir_prefix or "")
         with self._pool.connection() as conn:
-            rows = _q_all(conn, """
+            rows = _q_all(conn, f"""
                 SELECT p.rel_dir,
                        count(*) FILTER (WHERE p.preview_orig_key IS NOT NULL
                                            OR p.status = 'ingested') AS indexed_count,
                        count(cr.photo_id) AS culled_count
                 FROM photos p LEFT JOIN cull_results cr ON cr.photo_id = p.id
-                WHERE NOT p.in_trash
+                WHERE NOT p.in_trash AND {_HAS_PIXEL}
                   AND (%(p)s::text = '' OR p.rel_dir = %(p)s::text
                        OR starts_with(p.rel_dir, %(p)s::text || '/'))
                 GROUP BY p.rel_dir""", {"p": prefix})
@@ -595,12 +597,13 @@ class PostgresM0Store:
 
     def list_shoots(self) -> list[dict]:
         with self._pool.connection() as conn:
-            rows = _q_all(conn, """
-                SELECT shoot, count(*) AS photo_count,
-                       count(preview_orig_key) AS preview_count,
-                       min(capture_epoch) AS first_capture_epoch,
-                       max(capture_epoch) AS last_capture_epoch
-                FROM photos WHERE NOT in_trash GROUP BY shoot ORDER BY shoot""")
+            rows = _q_all(conn, f"""
+                SELECT p.shoot, count(*) AS photo_count,
+                       count(p.preview_orig_key) AS preview_count,
+                       min(p.capture_epoch) AS first_capture_epoch,
+                       max(p.capture_epoch) AS last_capture_epoch
+                FROM photos p WHERE NOT p.in_trash AND {_HAS_PIXEL}
+                GROUP BY p.shoot ORDER BY p.shoot""")
         return [{**r, "photo_count": int(r["photo_count"]),
                  "preview_count": int(r["preview_count"])} for r in rows]
 
@@ -647,7 +650,8 @@ class PostgresM0Store:
     def list_photos(self, *, shoot: str | None = None, tier: str | None = None,
                     deletable: bool | None = None, has_companion_non_raw: bool | None = None,
                     has_redundant_arw_dng: bool | None = None, include_trashed: bool = False,
-                    limit: int = 200, offset: int = 0) -> list[dict]:
+                    include_missing: bool = False, limit: int = 200,
+                    offset: int = 0) -> list[dict]:
         cols = ", ".join(f"p.{c}" for c in _PG_PHOTO_SELECT_COLUMNS)
         with self._pool.connection() as conn:
             photos = _q_all(conn, f"""
@@ -657,6 +661,7 @@ class PostgresM0Store:
                   AND (%(del)s::boolean IS NULL
                        OR COALESCE(c.deletable, FALSE) = %(del)s::boolean)
                   AND (%(trash)s::boolean OR NOT p.in_trash)
+                  AND (%(trash)s::boolean OR %(missing)s::boolean OR {_HAS_PIXEL})
                   AND (%(comp)s::boolean IS NULL
                        OR ({_HAS_PIXEL} AND {_HAS_COMPANION}) = %(comp)s::boolean)
                   AND (%(pair)s::boolean IS NULL
@@ -664,8 +669,9 @@ class PostgresM0Store:
                 ORDER BY p.rel_dir, p.capture_epoch NULLS LAST, p.stem
                 LIMIT %(limit)s OFFSET %(offset)s""",
                 {"shoot": shoot, "tier": tier, "del": deletable, "trash": include_trashed,
-                 "comp": has_companion_non_raw, "pair": has_redundant_arw_dng,
-                 "limit": max(0, int(limit)), "offset": max(0, int(offset))})
+                 "missing": include_missing, "comp": has_companion_non_raw,
+                 "pair": has_redundant_arw_dng, "limit": max(0, int(limit)),
+                 "offset": max(0, int(offset))})
             return self._views(conn, photos)
 
     def get_photo(self, photo_id: int) -> dict | None:
@@ -701,6 +707,11 @@ class PostgresM0Store:
         touched: set[int] = set()
         with self._pool.connection() as conn:
             for orig, trash in moved_pairs:
+                stale = _q_all(conn, """
+                    DELETE FROM photo_files
+                    WHERE rel_path = %(trash)s AND trash_orig_rel_path IS NOT NULL
+                    RETURNING photo_id""", {"trash": trash})
+                touched.update(r["photo_id"] for r in stale)
                 touched.update(r["photo_id"] for r in _q_all(conn, """
                     UPDATE photo_files SET rel_path = %(trash)s, trash_orig_rel_path = %(orig)s,
                         is_present = FALSE, updated_at = now()
@@ -1022,6 +1033,12 @@ class InMemoryM0Store:
     def _files_of(self, photo_id: int) -> list[dict[str, Any]]:
         return [f for f in self._files.values() if f["photo_id"] == photo_id]
 
+    def _has_present_pixel(self, photo_id: int) -> bool:
+        return any(
+            _in_library(f) and f["file_kind"] in _PIXEL_KINDS
+            for f in self._files_of(photo_id)
+        )
+
     def reconcile_scanned_group(
             self, group: LogicalPhotoGroup) -> tuple[int, LogicalPhotoReconcilePlan]:
         records = _group_records(group)
@@ -1067,6 +1084,8 @@ class InMemoryM0Store:
                        mtime_epoch=f.mtime_epoch, is_present=True)
         if plan.preferred_lr_sync_rel_path:
             self._retarget_pending(photo_id, plan.preferred_lr_sync_rel_path)
+        if plan.preferred_pixel_file is not None:
+            self._photos[photo_id]["in_trash"] = False
         return photo_id
 
     def _retarget_pending(self, photo_id: int, target: str) -> None:
@@ -1094,7 +1113,8 @@ class InMemoryM0Store:
         out: dict[str, dict[str, int]] = {}
         with self._lock:
             for pid, p in self._photos.items():
-                if p["in_trash"] or not (p["rel_dir"] == prefix or _under(p["rel_dir"], prefix)):
+                if (p["in_trash"] or not self._has_present_pixel(pid)
+                        or not (p["rel_dir"] == prefix or _under(p["rel_dir"], prefix))):
                     continue
                 c = out.setdefault(p["rel_dir"], {"indexed_count": 0, "culled_count": 0})
                 c["indexed_count"] += bool(p["preview_orig_key"]
@@ -1152,8 +1172,8 @@ class InMemoryM0Store:
     def list_shoots(self) -> list[dict]:
         with self._lock:
             by_shoot: dict[str, list[dict]] = {}
-            for p in self._photos.values():
-                if not p["in_trash"]:
+            for pid, p in self._photos.items():
+                if not p["in_trash"] and self._has_present_pixel(pid):
                     by_shoot.setdefault(p["shoot"], []).append(p)
         out = []
         for shoot in sorted(by_shoot):
@@ -1168,12 +1188,15 @@ class InMemoryM0Store:
     def list_photos(self, *, shoot: str | None = None, tier: str | None = None,
                     deletable: bool | None = None, has_companion_non_raw: bool | None = None,
                     has_redundant_arw_dng: bool | None = None, include_trashed: bool = False,
-                    limit: int = 200, offset: int = 0) -> list[dict]:
+                    include_missing: bool = False, limit: int = 200,
+                    offset: int = 0) -> list[dict]:
         with self._lock:
             ps = sorted(self._photos.values(), key=lambda p: (
                 p["rel_dir"], p["capture_epoch"] is None, p["capture_epoch"] or 0.0, p["stem"]))
             views = [self._photo_view(p["id"]) for p in ps
                      if (include_trashed or not p["in_trash"])
+                     and (include_trashed or include_missing
+                          or self._has_present_pixel(p["id"]))
                      and (shoot is None or p["shoot"] == shoot)]
         views = [v for v in views
                  if (tier is None or v["tier"] == tier)
@@ -1218,6 +1241,10 @@ class InMemoryM0Store:
         with self._lock:
             touched: set[int] = set()
             for orig, trash in moved_pairs:
+                stale = self._files.get(trash)
+                if stale is not None and stale.get("trash_orig_rel_path") is not None:
+                    self._files.pop(trash)
+                    touched.add(stale["photo_id"])
                 row = self._files.get(orig)
                 if (row is None or row["trash_orig_rel_path"] is not None
                         or (photo_id is not None and row["photo_id"] != photo_id)):
@@ -1386,7 +1413,7 @@ class InMemoryM0Store:
         cols = ("id", "capture_epoch", "raw_health", "diagnostic_source_kind", "tone_family")
         with self._lock:
             ps = [self._photos[pid] for pid in self._shoot_ids(shoot)
-                  if not self._photos[pid]["in_trash"]]
+                  if not self._photos[pid]["in_trash"] and self._has_present_pixel(pid)]
             ps.sort(key=lambda p: (p["capture_epoch"] is None, p["capture_epoch"] or 0.0,
                                    p["id"]))
             return [{c: p[c] for c in cols} for p in ps]
@@ -1422,6 +1449,7 @@ class InMemoryM0Store:
                 p = self._photos[pid]
                 cull = self._cull.get(pid) or {}
                 if (m != model or row["dim"] != q.size or p["in_trash"]
+                        or not self._has_present_pixel(pid)
                         or (shoot is not None and p["shoot"] != shoot)
                         or (category is not None and cull.get("scene_category") != category)
                         or (tier is not None and cull.get("tier") != tier)):

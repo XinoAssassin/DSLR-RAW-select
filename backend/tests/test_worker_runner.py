@@ -326,8 +326,15 @@ def test_rescan_of_a_subdir_marks_only_files_gone_from_it(settings, store, broke
         assert summary["missing_marked"] == 0
         summary = runner.run_scan_job(store.create_job("scan", "2025/a")["id"], "2025/a")
         assert summary["missing_marked"] == 1 and summary["groups"] == 0
-    present = {p["rel_dir"]: [f["is_present"] for f in p["files"]] for p in store.list_photos()}
-    assert present == {"2025/a": [False], "2025/b": [True]}
+    active = {p["rel_dir"]: [f["is_present"] for f in p["files"]] for p in store.list_photos()}
+    assert active == {"2025/b": [True]}
+    assert [s["shoot"] for s in store.list_shoots()] == ["b"]
+    assert store.folder_progress_counts() == {"2025/b": {"indexed_count": 1, "culled_count": 1}}
+    with_missing = {
+        p["rel_dir"]: [f["is_present"] for f in p["files"]]
+        for p in store.list_photos(include_missing=True)
+    }
+    assert with_missing == {"2025/a": [False], "2025/b": [True]}
 
 
 # ---------------------------------------------------------------------------
@@ -730,3 +737,94 @@ def test_capture_wall_time_preserved_across_utc_postgres_and_legacy_raw_tags():
     mem.save_exif(pid, exif)
     assert mem.get_photo(pid)["capture_time"] == "2025-05-17T14:03:22.450000+08:00"
     assert mem._photos[pid]["capture_wall_time"] == "2025-05-17T14:03:22.450000+08:00"
+
+
+def test_postgres_record_trashed_files_clears_stale_trash_row_before_update():
+    """H3 regression: PostgresM0Store.record_trashed_files deletes any stale trashed row
+    occupying `trash` before updating `orig -> trash`, preventing UniqueViolation after _trash/
+    is emptied externally on the NAS."""
+    import contextlib
+
+    queries: list[tuple[str, tuple | dict]] = []
+
+    class _FakeCursor:
+        def __init__(self):
+            self._rows: list[dict] = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            flat = " ".join(sql.split())
+            queries.append((flat, params))
+            self._rows = []
+            if flat.startswith("DELETE FROM photo_files WHERE rel_path = %(trash)s"):
+                self._rows = [{"photo_id": 7}]
+            elif flat.startswith("UPDATE photo_files SET rel_path = %(trash)s"):
+                self._rows = [{"photo_id": 7}]
+            elif flat.startswith("UPDATE photos p SET updated_at = now(), in_trash ="):
+                self.rowcount = 1
+            self.rowcount = self.rowcount or len(self._rows)
+
+        def fetchall(self):
+            return self._rows
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    class _FakeConn:
+        def cursor(self, **_kw):
+            return _FakeCursor()
+
+    class _FakePool:
+        @contextlib.contextmanager
+        def connection(self):
+            yield _FakeConn()
+
+    pg_store = PostgresM0Store(_FakePool())
+    orig = f"{REL_DIR}/_NJS0001.ARW"
+    trash = f"_trash/{orig}"
+    pg_store.record_trashed_files(7, [(orig, trash)])
+
+    assert len(queries) == 3
+    del_sql, del_params = queries[0]
+    upd_sql, upd_params = queries[1]
+    ref_sql, ref_params = queries[2]
+    assert del_sql == (
+        "DELETE FROM photo_files "
+        "WHERE rel_path = %(trash)s AND trash_orig_rel_path IS NOT NULL RETURNING photo_id"
+    )
+    assert del_params == {"trash": trash}
+    assert upd_sql.startswith("UPDATE photo_files SET rel_path = %(trash)s")
+    assert upd_params == {"trash": trash, "orig": orig, "pid": 7}
+    assert ref_sql.startswith("UPDATE photos p SET updated_at = now(), in_trash =")
+    assert ref_params == ([7],)
+
+
+def test_store_missing_photos_hidden_from_cull_and_search(settings, store, broker):
+    """H3 regression: all-missing photos are excluded from active views (list_photos,
+    list_shoots, folder_progress_counts, list_cull_frames, search_by_embedding) while
+    remaining queryable via get_photo and list_photos(include_missing=True)."""
+    a = _write_raw(settings.media_root / REL_DIR / "_NJS0001.ARW", 400, 300, seed=1)
+    _write_raw(settings.media_root / REL_DIR / "_NJS0002.ARW", 400, 300, seed=2)
+    with IngestAndCacheJobRunner(settings, store, broker, exif_pool=_FakeExif()) as runner:
+        runner.run_scan_job(store.create_job("scan", None)["id"], mode="ingest_only")
+        by_stem = {p["stem"]: p["id"] for p in store.list_photos()}
+        pid1, pid2 = by_stem["_NJS0001"], by_stem["_NJS0002"]
+        store.save_embeddings("siglip2_b16", "1", "cpu_cv2", 2,
+                              [(pid1, [1.0, 0.0]), (pid2, [0.9, 0.1])])
+
+        a.unlink()
+        runner.run_scan_job(store.create_job("scan", REL_DIR)["id"], REL_DIR, mode="ingest_only")
+
+    assert [p["id"] for p in store.list_photos()] == [pid2]
+    assert [p["id"] for p in store.list_photos(include_missing=True)] == [pid1, pid2]
+    assert store.get_photo(pid1) is not None
+    assert [s["photo_count"] for s in store.list_shoots()] == [1]
+    assert store.folder_progress_counts() == {REL_DIR: {"indexed_count": 1, "culled_count": 0}}
+    assert [f["id"] for f in store.list_cull_frames(SHOOT)] == [pid2]
+    assert [h["id"] for h in store.search_by_embedding("siglip2_b16", [1.0, 0.0])] == [pid2]

@@ -416,3 +416,96 @@ def test_server_and_worker_auto_migrate_before_create_pool(settings, monkeypatch
     assert run_worker_loop(settings, store=None, broker=InMemoryJobBroker(),
                            poll_timeout_s=0.01, idle_timeout_s=0.02) == 0
     assert calls[:2] == [f"migrate:{settings.db_url}", f"pool:{settings.db_url}"]
+
+
+def test_h3_empty_trash_reappear_and_retrash_succeeds(settings, store, broker, client, runner):
+    """H3 regression: emptying _trash/ on NAS, recreating the same relative path, rescanning
+    clears in_trash=False, and soft-deleting a second time returns HTTP 200 without collision."""
+    day = settings.media_root / "2025" / SHOOT
+    arw = _write_raw(day / "_NJS0001.ARW", 1616, 1080, seed=1)
+    jpg = day / "_NJS0001.JPG"
+    jpg.write_bytes(_jpeg(400, 300, seed=1))
+
+    # 1. Initial scan
+    r = client.post("/api/v1/jobs/scan", json={"mode": "ingest_only"})
+    assert r.status_code == 202
+    assert _work_one(runner, broker)["status"] == "done"
+    (photo,) = client.get("/api/v1/photos").json()["items"]
+    pid = photo["id"]
+    assert photo["in_trash"] is False
+
+    # 2. First soft-delete of ARW + companion JPG
+    r = client.post("/api/v1/trash/move", json={"photo_id": pid, "rel_paths": [ARW_REL, JPG_REL]})
+    assert r.status_code == 200, r.text
+    assert r.json()["photo"]["in_trash"] is True
+    assert client.get("/api/v1/photos").json()["items"] == []
+    assert client.get("/api/v1/shoots").json() == []
+
+    # 3. User externally empties _trash/ on NAS
+    trash_arw = settings.media_root / "_trash" / ARW_REL
+    trash_jpg = settings.media_root / "_trash" / JPG_REL
+    assert trash_arw.is_file() and trash_jpg.is_file()
+    trash_arw.unlink()
+    trash_jpg.unlink()
+
+    # 4. New files with the same relative path reappear on disk -> rescan
+    _write_raw(arw, 1616, 1080, seed=2)
+    jpg.write_bytes(_jpeg(400, 300, seed=2))
+    r = client.post("/api/v1/jobs/scan", json={"target_dir": REL_DIR, "mode": "ingest_only"})
+    assert r.status_code == 202
+    assert _work_one(runner, broker)["status"] == "done"
+
+    reappeared = client.get(f"/api/v1/photos/{pid}").json()
+    assert reappeared["in_trash"] is False
+    assert [p["id"] for p in client.get("/api/v1/photos").json()["items"]] == [pid]
+    shoots = client.get("/api/v1/shoots").json()
+    assert len(shoots) == 1 and shoots[0]["photo_count"] == 1
+
+    # 5. Second soft-delete of the same relative paths succeeds cleanly (HTTP 200, no 500)
+    r2 = client.post("/api/v1/trash/move", json={"photo_id": pid, "rel_paths": [ARW_REL, JPG_REL]})
+    assert r2.status_code == 200, r2.text
+    after2 = r2.json()["photo"]
+    assert after2["in_trash"] is True
+    assert {f["rel_path"]: f["trash_orig_rel_path"] for f in after2["files"]} == {
+        f"_trash/{ARW_REL}": ARW_REL,
+        f"_trash/{JPG_REL}": JPG_REL,
+    }
+    assert trash_arw.is_file() and trash_jpg.is_file()
+    assert client.get("/api/v1/photos").json()["items"] == []
+
+
+def test_h3_externally_unlinked_files_hidden_from_active_api_views(
+    settings, store, broker, client, runner
+):
+    """H3 regression: externally deleted photos marked missing by a rescan disappear from
+    GET /api/v1/photos, GET /api/v1/shoots, and GET /api/v1/library/folders counts, while
+    GET /api/v1/photos?include_missing=true still exposes them."""
+    day = settings.media_root / "2025" / SHOOT
+    arw1 = _write_raw(day / "_NJS0001.ARW", 400, 300, seed=1)
+    _write_raw(day / "_NJS0002.ARW", 400, 300, seed=2)
+
+    assert client.post("/api/v1/jobs/scan", json={"mode": "ingest_only"}).status_code == 202
+    assert _work_one(runner, broker)["status"] == "done"
+    assert len(client.get("/api/v1/photos").json()["items"]) == 2
+
+    # Unlink one file externally and rescan
+    arw1.unlink()
+    assert client.post(
+        "/api/v1/jobs/scan", json={"target_dir": REL_DIR, "mode": "ingest_only"}
+    ).status_code == 202
+    summary = _work_one(runner, broker)
+    assert summary["status"] == "done" and summary["missing_marked"] == 1
+
+    active = client.get("/api/v1/photos").json()["items"]
+    assert [p["stem"] for p in active] == ["_NJS0002"]
+    all_including_missing = client.get(
+        "/api/v1/photos", params={"include_missing": True}
+    ).json()["items"]
+    assert [p["stem"] for p in all_including_missing] == ["_NJS0001", "_NJS0002"]
+
+    (shoot,) = client.get("/api/v1/shoots").json()
+    assert shoot["photo_count"] == 1
+    assert store.folder_progress_counts() == {REL_DIR: {"indexed_count": 1, "culled_count": 0}}
+    folders = client.get("/api/v1/library/folders").json()
+    folder = folders["years"][0]["folders"][0]
+    assert folder["file_count"] == 1 and folder["indexed_count"] == 1
