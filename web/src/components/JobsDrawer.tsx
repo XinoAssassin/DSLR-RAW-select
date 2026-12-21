@@ -85,6 +85,7 @@ interface QueueRow {
   message: string | null;
   error: string | null;
   createdAt: string | null;
+  known: boolean;
 }
 
 function pad(n: number): string {
@@ -187,6 +188,7 @@ export function JobsDrawer() {
         message: ev?.message || null,
         error: j.error,
         createdAt: j.created_at,
+        known: true,
       };
     });
     // events of jobs the list has not caught up with yet go on top
@@ -203,6 +205,7 @@ export function JobsDrawer() {
         message: ev.message || null,
         error: null,
         createdAt: null,
+        known: false,
       }));
     return [...fresh, ...out];
   }, [jobs, liveJobEvents]);
@@ -561,6 +564,7 @@ export function JobsDrawer() {
                 {rows.map((r) => {
                   const st = STATUS_META[r.status];
                   const pct = r.total > 0 ? Math.min(100, (100 * r.done) / r.total) : r.status === "done" ? 100 : 0;
+                  const targetLabel = r.targetDir ?? (r.known ? "全库" : `任务 ${r.id.slice(0, 8)}`);
                   return (
                     <li key={r.id} data-testid={`job-${r.id}`} className="space-y-1.5 rounded-[2px] border border-hairline bg-surface/60 p-2.5">
                       <div className="flex items-center gap-1.5">
@@ -570,8 +574,8 @@ export function JobsDrawer() {
                             {MODE_LABEL[r.mode]}
                           </span>
                         )}
-                        <span className="exif-mono min-w-0 flex-1 truncate text-[11px] text-ink-primary" title={r.targetDir ?? "全库"}>
-                          {r.targetDir ?? "全库"}
+                        <span className="exif-mono min-w-0 flex-1 truncate text-[11px] text-ink-primary" title={targetLabel}>
+                          {targetLabel}
                         </span>
                         <span className="exif-mono shrink-0 text-[10px] text-ink-muted">{formatJobTime(r.createdAt)}</span>
                         {r.status === "queued" && (

@@ -638,3 +638,63 @@ def test_multi_folder_scan_runs_shoot_by_shoot(
     messages = [ev.message for ev in events if ev.message]
     assert any("[1/2] 2025/2025-01-01" in m for m in messages)
     assert any("[2/2] 2025/2025-01-02" in m for m in messages)
+
+
+def test_list_jobs_surfaces_running_and_queued_ahead_of_history_for_large_batches(
+    client: TestClient, settings: Settings, store: InMemoryM0Store, broker: InMemoryJobBroker
+):
+    media = settings.media_root
+    for i in range(1, 46):
+        _touch(media / "2025" / f"shoot-{i:02d}" / f"IMG_{i:04d}.ARW")
+
+    r = client.post("/api/v1/jobs/scan", json={
+        "target_dir": "2025",
+        "mode": "ingest_only",
+        "split_by_shoot": True,
+        "order": "asc",
+    })
+    assert r.status_code == 202
+    job_ids = r.json()["job_ids"]
+    assert len(job_ids) == 45
+    _drain_broker_jobs(broker)
+
+    def both_views() -> tuple[list[dict], list[dict]]:
+        return (
+            store.list_jobs(limit=30),
+            client.get("/api/v1/jobs", params={"limit": 30}).json(),
+        )
+
+    # Oldest job (#1) starts running while #2..#45 remain queued
+    store.update_job_progress(job_ids[0], status="running")
+    for fetched in both_views():
+        assert len(fetched) == 30
+        assert fetched[0]["id"] == job_ids[0]
+        assert fetched[0]["status"] == "running"
+        assert all(j["status"] == "queued" for j in fetched[1:])
+
+    # #1 finishes done and #2 starts running
+    store.update_job_progress(job_ids[0], status="done")
+    store.update_job_progress(job_ids[1], status="running")
+    for fetched in both_views():
+        assert len(fetched) == 30
+        assert fetched[0]["id"] == job_ids[1]
+        assert fetched[0]["status"] == "running"
+        assert all(j["status"] == "queued" for j in fetched[1:])
+        assert job_ids[0] not in [j["id"] for j in fetched]
+
+    # Even when newer jobs become terminal (done/cancelled/failed), queued jobs still come first
+    store.cancel_job(job_ids[20])
+    store.update_job_progress(job_ids[21], status="failed", error="synthetic")
+    for jid in job_ids[22:]:
+        store.update_job_progress(jid, status="done")
+
+    for fetched in both_views():
+        assert len(fetched) == 30
+        assert fetched[0]["id"] == job_ids[1]
+        assert fetched[0]["status"] == "running"
+        queued_slice = fetched[1:19]
+        assert [j["id"] for j in queued_slice] == list(reversed(job_ids[2:20]))
+        assert all(j["status"] == "queued" for j in queued_slice)
+        terminal_slice = fetched[19:]
+        assert all(j["status"] in ("done", "cancelled", "failed") for j in terminal_slice)
+        assert [j["id"] for j in terminal_slice] == list(reversed(job_ids[34:45]))

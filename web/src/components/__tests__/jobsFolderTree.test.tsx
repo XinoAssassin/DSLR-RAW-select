@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "../../api/client";
 import type {
+  JobEvent,
   JobRecord,
   LibraryFolderItem,
   LibraryFoldersResponse,
@@ -107,13 +108,17 @@ function scanResponse(over: Partial<ScanResponse> = {}): ScanResponse {
   return { job_id: "0123456789abcdef", status: "queued", target_dir: null, retry_failed: false, mode: "cull", ...over };
 }
 
+let emitJobEvent: (ev: JobEvent) => void = () => {};
+
 beforeEach(() => {
   vi.clearAllMocks();
+  emitJobEvent = () => {};
   vi.mocked(api.listShoots).mockResolvedValue([]);
   vi.mocked(api.listPhotos).mockResolvedValue({ items: [], limit: 400, offset: 0, next_offset: null });
   vi.mocked(api.listJobs).mockResolvedValue([]);
   vi.mocked(api.listPendingLrRejects).mockResolvedValue([]);
-  vi.mocked(api.subscribeJobEvents).mockImplementation((_onEvent, onConnectionChange) => {
+  vi.mocked(api.subscribeJobEvents).mockImplementation((onEvent, onConnectionChange) => {
+    emitJobEvent = onEvent;
     onConnectionChange?.(true);
     return () => {};
   });
@@ -388,5 +393,110 @@ describe("JobsDrawer queue cancellation", () => {
     expect(toast).toHaveTextContent("job is running");
     await waitFor(() => expect(q1).toHaveTextContent("运行中"));
     expect(within(drawer).queryByRole("button", { name: /取消全部排队/ })).not.toBeInTheDocument();
+  });
+});
+
+describe("JobsDrawer live SSE queue handling", () => {
+  it("labels unhydrated SSE events with their short job id rather than 全库, while real full-library jobs keep 全库", async () => {
+    vi.mocked(api.listJobs).mockResolvedValue([
+      job("full-lib-1234", { status: "running", target_dir: null }),
+    ]);
+    const drawer = await openDrawer();
+    const knownRow = await within(drawer).findByTestId("job-full-lib-1234");
+    const knownLabel = within(knownRow).getByText("全库");
+    expect(knownLabel).toHaveAttribute("title", "全库");
+
+    act(() => {
+      emitJobEvent({
+        job_id: "abcdef12-3456-7890",
+        status: "running",
+        stage: "decode_half",
+        done: 3,
+        total: 10,
+        message: "",
+        job_status: "running",
+      });
+    });
+
+    const freshRow = await within(drawer).findByTestId("job-abcdef12-3456-7890");
+    const freshLabel = within(freshRow).getByText("任务 abcdef12");
+    expect(freshLabel).toHaveAttribute("title", "任务 abcdef12");
+    expect(within(freshRow).queryByText("全库")).not.toBeInTheDocument();
+  });
+
+  it("polls listJobs once for an unknown running job and once on done, ignoring repeated running ticks", async () => {
+    vi.mocked(api.listJobs).mockResolvedValue([]);
+    await openDrawer();
+    expect(api.listJobs).toHaveBeenCalledTimes(1);
+    expect(api.listJobs).toHaveBeenCalledWith(200);
+
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        emitJobEvent({
+          job_id: "unknown-job-123456",
+          status: "running",
+          stage: "decode_half",
+          done: 1,
+          total: 10,
+          message: "",
+          job_status: "running",
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(api.listJobs).toHaveBeenCalledTimes(2);
+
+      // Subsequent running ticks for the same unknown job_id must not re-trigger listJobs
+      act(() => {
+        emitJobEvent({
+          job_id: "unknown-job-123456",
+          status: "running",
+          stage: "decode_half",
+          done: 2,
+          total: 10,
+          message: "",
+          job_status: "running",
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      act(() => {
+        emitJobEvent({
+          job_id: "unknown-job-123456",
+          status: "running",
+          stage: "cull",
+          done: 5,
+          total: 10,
+          message: "",
+          job_status: "running",
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(api.listJobs).toHaveBeenCalledTimes(2);
+
+      // Terminal event triggers listJobs once again
+      act(() => {
+        emitJobEvent({
+          job_id: "unknown-job-123456",
+          status: "succeeded",
+          stage: null,
+          done: 10,
+          total: 10,
+          message: "",
+          job_status: "done",
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(api.listJobs).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

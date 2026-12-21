@@ -937,8 +937,15 @@ class InMemoryM0Store:
     def list_jobs(self, limit: int = 50, *, status: str | None = None) -> list[dict]:
         st = normalize_job_status(status) if status is not None else None
         with self._lock:
-            rows = sorted((r for r in self._jobs.values() if st is None or r["status"] == st),
-                          key=lambda r: r["_seq"], reverse=True)
+            rows = sorted(
+                (r for r in self._jobs.values() if st is None or r["status"] == st),
+                key=lambda r: (
+                    r["status"] == JobStatus.RUNNING.value,
+                    r["status"] == JobStatus.QUEUED.value,
+                    r["_seq"],
+                ),
+                reverse=True,
+            )
             return [_view(r, JOB_COLUMNS) for r in rows[:max(0, limit)]]
 
     def cancel_job(self, job_id: Any) -> dict:

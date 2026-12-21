@@ -715,7 +715,8 @@ class JobRepository(_Repo):
     def list_recent(self, limit: int = 50, status: str | None = None) -> list[JobRow]:
         rows = self._all(
             f"""SELECT {_JOB_COLS} FROM jobs WHERE (%s::text IS NULL OR status = %s)
-                ORDER BY created_at DESC LIMIT %s""", (status, status, limit))
+                ORDER BY (status = 'running') DESC, (status = 'queued') DESC, created_at DESC
+                LIMIT %s""", (status, status, limit))
         return [_from_row(JobRow, r) for r in rows]
 
     def start(self, job_id: uuid.UUID | str, total_count: int | None = None) -> bool:

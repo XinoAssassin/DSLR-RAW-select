@@ -121,7 +121,7 @@ export interface ShootTierCounts {
 
 export const PHOTO_PAGE_SIZE = 400;
 export const SEARCH_LIMIT = 80;
-export const JOBS_LIMIT = 30;
+export const JOBS_LIMIT = 200;
 export const TOAST_DURATION_MS = 4200;
 export const THUMB_SIZE_MIN = 140;
 export const THUMB_SIZE_MAX = 320;
@@ -573,10 +573,30 @@ export function useDarkroomStore(): DarkroomStore {
   const [sseConnected, setSseConnected] = useState(false);
   const [pendingLrRejects, setPendingLrRejects] = useState<LrPendingReject[]>([]);
   const jobsRef = useLatest(jobs);
+  const refreshedUnknownRef = useRef<Set<string>>(new Set());
 
   const loadJobs = useCallback(async () => {
     try {
-      setJobs(await api.listJobs(JOBS_LIMIT));
+      const nextJobs = await api.listJobs(JOBS_LIMIT);
+      setJobs(nextJobs);
+      const terminalIds = new Set<string>();
+      for (const j of nextJobs) {
+        if (j.status === "done" || j.status === "failed" || j.status === "cancelled") {
+          terminalIds.add(j.id);
+        }
+      }
+      if (terminalIds.size > 0) {
+        setLiveJobEvents((cur) => {
+          let next: Record<string, JobEvent> | null = null;
+          for (const id of Object.keys(cur)) {
+            if (terminalIds.has(id)) {
+              if (!next) next = { ...cur };
+              delete next[id];
+            }
+          }
+          return next ?? cur;
+        });
+      }
     } catch {
       // the jobs drawer keeps its last list; the SSE dot shows whether the server is there
     }
@@ -613,7 +633,20 @@ export function useDarkroomStore(): DarkroomStore {
       setLiveJobEvents((cur) => ({ ...cur, [ev.job_id]: ev }));
       const terminal = ev.job_status === "done" || ev.job_status === "failed";
       const known = jobsRef.current.some((j) => j.id === ev.job_id);
-      if (terminal || ev.job_status === "cancelled" || !known) schedule("jobs", () => void loadJobs());
+      if (terminal || ev.job_status === "cancelled") {
+        refreshedUnknownRef.current.delete(`${ev.job_id}:queued`);
+        refreshedUnknownRef.current.delete(`${ev.job_id}:running`);
+        schedule("jobs", () => void loadJobs());
+      } else if (!known) {
+        const unknownKey = `${ev.job_id}:${ev.job_status}`;
+        if (!refreshedUnknownRef.current.has(unknownKey)) {
+          if (refreshedUnknownRef.current.size > 1000) {
+            refreshedUnknownRef.current.clear();
+          }
+          refreshedUnknownRef.current.add(unknownKey);
+          schedule("jobs", () => void loadJobs());
+        }
+      }
       if (terminal) {
         schedule("data", () => {
           void loadShootsRef.current();

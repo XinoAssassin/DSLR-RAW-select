@@ -916,6 +916,15 @@ def test_job_repository_statements():
     assert conn.ran("UPDATE jobs SET done_count") == [(5, None, "ingest", job_id)]
     assert conn.ran("UPDATE jobs SET status = %s") == [
         ("done", None, job_id), ("failed", "exiftool died", job_id), ("cancelled", None, job_id)]
+    assert jobs.list_recent(limit=30) == []
+    select_sql, select_params = next(
+        (sql, params) for sql, params in conn.log if sql.startswith("SELECT ")
+    )
+    assert (
+        "ORDER BY (status = 'running') DESC, (status = 'queued') DESC, created_at DESC"
+        in select_sql
+    )
+    assert select_params == (None, None, 30)
     with pytest.raises(ValueError):
         jobs.finish(job_id, status="exploded")
 
